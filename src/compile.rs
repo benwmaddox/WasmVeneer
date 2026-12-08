@@ -8,10 +8,14 @@ use crate::ast::*;
 use crate::instr;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use crate::instr::Space;
+use crate::parser::default_name;
 use wasm_encoder::{
-    BlockType, CodeSection, ConstExpr, EntityType, ExportKind, ExportSection, Function,
-    FunctionSection, GlobalSection, GlobalType, Ieee32, Ieee64, ImportSection, IndirectNameMap,
-    Instruction as I, MemorySection, MemoryType, NameMap, NameSection, TypeSection, ValType,
+    BlockType, CodeSection, ConstExpr, DataCountSection, DataSection, ElementSection, Elements,
+    EntityType, ExportKind as WExportKind, ExportSection, Function, FunctionSection, GlobalSection,
+    GlobalType, HeapType, Ieee32, Ieee64, ImportSection, IndirectNameMap, Instruction as I,
+    MemorySection, MemoryType, NameMap, NameSection, RefType, StartSection, TableSection,
+    TableType, TypeSection, ValType,
 };
 
 type R<T> = Result<T, String>;
@@ -26,8 +30,8 @@ pub fn compile(m: &Module) -> R<Vec<u8>> {
 }
 
 /// The source type of an instruction's result: comparisons give bool.
-fn op_result(name: &str, row: &instr::Row) -> R<Option<Ty>> {
-    match row.results {
+fn op_result(name: &str, sig: &instr::Sig) -> R<Option<Ty>> {
+    match sig.results.as_slice() {
         [] => Ok(None),
         [v] if instr::returns_bool(name) && *v == Val::I32 => Ok(Some(Ty::Bool)),
         [v] => Ok(Some(Ty::from_val(*v))),
@@ -83,192 +87,332 @@ struct GlobalInfo {
 struct Compiler {
     funcs: HashMap<String, FuncInfo>,
     globals: HashMap<String, GlobalInfo>,
+    /// Every named module item, for names in instruction immediates.
+    spaces: HashMap<(Space, String), u32>,
     memories: u32,
     types: Vec<(Vec<Val>, Vec<Val>)>,
+    /// Types and function types, for instructions whose types depend on the module.
+    mt: instr::ModTypes,
+    /// Set when a function uses memory.init or data.drop, which need the data count section.
+    uses_data_count: std::cell::Cell<bool>,
+}
+
+fn sig_of(params: &[Ty], results: &[Ty]) -> (Vec<Val>, Vec<Val>) {
+    (
+        params.iter().map(|t| t.val()).collect(),
+        results.iter().map(|t| t.val()).collect(),
+    )
+}
+
+/// Collects the name section, leaving out names the decompiler would give anyway.
+#[derive(Default)]
+struct Names {
+    maps: Vec<(u8, NameMap)>,
+}
+
+impl Names {
+    fn add(&mut self, sub: u8, names: impl Iterator<Item = (u32, String, String)>) {
+        let mut map = NameMap::new();
+        let mut n = 0;
+        for (k, name, default) in names {
+            if name != default {
+                map.append(k, &name);
+                n += 1;
+            }
+        }
+        if n > 0 {
+            self.maps.push((sub, map));
+        }
+    }
 }
 
 impl Compiler {
-    fn type_index(&mut self, params: &[Param], result: Option<Ty>) -> u32 {
-        let sig = (
-            params.iter().map(|p| p.ty.val()).collect::<Vec<_>>(),
-            result.map(|t| t.val()).into_iter().collect::<Vec<_>>(),
+    fn bind(&mut self, space: Space, name: &str, index: u32) -> R<()> {
+        if self.spaces.insert((space, name.to_string()), index).is_some() {
+            return Err(format!("{} '{name}' is defined twice", space.word()));
+        }
+        Ok(())
+    }
+
+    fn lookup(&self, space: Space, name: &str) -> R<u32> {
+        self.spaces
+            .get(&(space, name.to_string()))
+            .copied()
+            .ok_or_else(|| format!("unknown {} '{name}'", space.word()))
+    }
+
+    /// The type index for a function signature: the named type when given,
+    /// otherwise the first equal type, added at the end when there is none.
+    fn func_type(&mut self, what: &str, ty: &Option<String>, params: &[Param], result: Option<Ty>) -> R<u32> {
+        let sig = sig_of(
+            &params.iter().map(|p| p.ty).collect::<Vec<_>>(),
+            &result.into_iter().collect::<Vec<_>>(),
         );
+        if let Some(t) = ty {
+            let i = self.lookup(Space::Type, t)?;
+            if self.types[i as usize] != sig {
+                return Err(format!("fn {what}: its parameters and result do not match type {t}"));
+            }
+            return Ok(i);
+        }
         if let Some(i) = self.types.iter().position(|t| *t == sig) {
-            return i as u32;
+            return Ok(i as u32);
         }
         self.types.push(sig);
-        (self.types.len() - 1) as u32
+        Ok((self.types.len() - 1) as u32)
+    }
+
+    /// Compiles a constant expression: a global's value or a segment offset.
+    fn const_expr(&self, what: &str, e: &Expr, ty: Ty) -> R<ConstExpr> {
+        let mut fc = FnCompiler::konst(self, what);
+        fc.emit_as(e, ty)?;
+        Ok(ConstExpr::extended(fc.out))
+    }
+
+    /// An element entry written as an expression: `ref.func[f]()`, `ref.null[func]()` or a global.
+    fn elem_expr(&self, e: &Expr) -> R<ConstExpr> {
+        let bad = || Err(format!("an element entry must be ref.func[f](), ref.null[func]() or a global, found {e:?}"));
+        Ok(match e {
+            Expr::Op { name, imms, keys, args } if keys.is_empty() && args.is_empty() && imms.len() == 1 => {
+                match (name.as_str(), &imms[0]) {
+                    ("ref.func", Imm::Word(f)) => ConstExpr::ref_func(self.lookup(Space::Func, f)?),
+                    ("ref.null", Imm::Word(k)) if k == "func" || k == "extern" => {
+                        let ty = if k == "func" { HeapType::FUNC } else { HeapType::EXTERN };
+                        ConstExpr::ref_null(ty)
+                    }
+                    _ => return bad(),
+                }
+            }
+            Expr::Var(g) => ConstExpr::global_get(self.lookup(Space::Global, g)?),
+            _ => return bad(),
+        })
     }
 
     fn module(mut self, m: &Module) -> R<Vec<u8>> {
-        let imports: Vec<&Import> = m
-            .items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Import(x) => Some(x),
-                _ => None,
-            })
-            .collect();
-        let funcs: Vec<&Func> = m
-            .items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Func(x) => Some(x),
-                _ => None,
-            })
-            .collect();
-        let globals: Vec<&Global> = m
-            .items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Global(x) => Some(x),
-                _ => None,
-            })
-            .collect();
-        let memories: Vec<&Memory> = m
-            .items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Memory(x) => Some(x),
-                _ => None,
-            })
-            .collect();
+        let mut imports: Vec<&Import> = vec![];
+        let mut funcs: Vec<&Func> = vec![];
+        let mut globals: Vec<&Global> = vec![];
+        let mut memories: Vec<&Memory> = vec![];
+        let mut tables: Vec<&Table> = vec![];
+        let mut types: Vec<&TypeDef> = vec![];
+        let mut datas: Vec<&Data> = vec![];
+        let mut elems: Vec<&Elem> = vec![];
+        let mut start: Option<&String> = None;
+        let mut data_count = false;
+        for item in &m.items {
+            match item {
+                Item::Import(x) => imports.push(x),
+                Item::Func(x) => funcs.push(x),
+                Item::Global(x) => globals.push(x),
+                Item::Memory(x) => memories.push(x),
+                Item::Table(x) => tables.push(x),
+                Item::Type(x) => types.push(x),
+                Item::Data(x) => datas.push(x),
+                Item::Elem(x) => elems.push(x),
+                Item::Start(f) => {
+                    if start.replace(f).is_some() {
+                        return Err("a module has at most one start function".into());
+                    }
+                }
+                Item::DataCount => data_count = true,
+                Item::Export(_) => {}
+            }
+        }
+        // Each index space lists imported items first.
+        let by_import = |a: &ImportFrom| if a.is_some() { 0 } else { 1 };
+        globals.sort_by_key(|g| by_import(&g.import));
+        memories.sort_by_key(|x| by_import(&x.import));
+        tables.sort_by_key(|x| by_import(&x.import));
         self.memories = memories.len() as u32;
 
-        // Function index space: imports first, then definitions.
+        for (k, t) in types.iter().enumerate() {
+            self.bind(Space::Type, &t.name, k as u32)?;
+            self.types.push(sig_of(&t.params, &t.results));
+        }
         let sigs = imports
             .iter()
             .map(|i| (&i.name, &i.params, i.result))
             .chain(funcs.iter().map(|f| (&f.name, &f.params, f.result)));
         for (index, (name, params, result)) in sigs.enumerate() {
+            self.bind(Space::Func, name, index as u32)?;
             let info = FuncInfo {
                 index: index as u32,
                 params: params.iter().map(|p| p.ty).collect(),
                 result,
             };
-            if self.funcs.insert(name.clone(), info).is_some() {
-                return Err(format!("function '{name}' is defined twice"));
-            }
+            self.funcs.insert(name.clone(), info);
         }
         for (index, g) in globals.iter().enumerate() {
-            let info = GlobalInfo {
-                index: index as u32,
-                ty: g.ty,
-                mutable: g.mutable,
-            };
-            if self.globals.insert(g.name.clone(), info).is_some() {
-                return Err(format!("global '{}' is defined twice", g.name));
-            }
+            self.bind(Space::Global, &g.name, index as u32)?;
+            let info = GlobalInfo { index: index as u32, ty: g.ty, mutable: g.mutable };
+            self.globals.insert(g.name.clone(), info);
+        }
+        for (k, x) in memories.iter().enumerate() {
+            self.bind(Space::Memory, &x.name, k as u32)?;
+        }
+        for (k, x) in tables.iter().enumerate() {
+            self.bind(Space::Table, &x.name, k as u32)?;
+        }
+        for (k, x) in datas.iter().enumerate() {
+            self.bind(Space::Data, &x.name, k as u32)?;
+        }
+        for (k, x) in elems.iter().enumerate() {
+            self.bind(Space::Elem, &x.name, k as u32)?;
         }
 
-        let mut import_sec = ImportSection::new();
+        // Function types: imports, then definitions.
+        let mut import_types = HashMap::new();
         for i in &imports {
-            let t = self.type_index(&i.params, i.result);
-            import_sec.import(&i.module, &i.field, EntityType::Function(t));
+            let t = self.func_type(&i.name, &i.ty, &i.params, i.result)?;
+            import_types.insert(i.name.clone(), t);
         }
         let mut func_sec = FunctionSection::new();
+        let mut func_types: Vec<u32> = imports.iter().map(|i| import_types[&i.name]).collect();
         for f in &funcs {
-            let t = self.type_index(&f.params, f.result);
+            let t = self.func_type(&f.name, &f.ty, &f.params, f.result)?;
             func_sec.function(t);
+            func_types.push(t);
+        }
+        self.mt = instr::ModTypes { types: self.types.clone(), funcs: func_types };
+
+        let table_type = |t: &Table| TableType {
+            element_type: if t.elem == RefKind::Func { RefType::FUNCREF } else { RefType::EXTERNREF },
+            table64: false,
+            minimum: t.min,
+            maximum: t.max,
+            shared: false,
+        };
+        let memory_type = |mm: &Memory| MemoryType {
+            minimum: mm.min,
+            maximum: mm.max,
+            memory64: false,
+            shared: mm.shared,
+            page_size_log2: None,
+        };
+        let global_type = |g: &Global| GlobalType {
+            val_type: val_type(g.ty.val()),
+            mutable: g.mutable,
+            shared: false,
+        };
+
+        // Imports, in the order they are written.
+        let mut import_sec = ImportSection::new();
+        let mut n_imports = 0;
+        for item in &m.items {
+            let (from, ty): (&(String, String), EntityType) = match item {
+                Item::Import(i) => {
+                    n_imports += 1;
+                    import_sec.import(&i.module, &i.field, EntityType::Function(import_types[&i.name]));
+                    continue;
+                }
+                Item::Memory(x) if x.import.is_some() => (x.import.as_ref().unwrap(), memory_type(x).into()),
+                Item::Table(x) if x.import.is_some() => (x.import.as_ref().unwrap(), table_type(x).into()),
+                Item::Global(x) if x.import.is_some() => (x.import.as_ref().unwrap(), global_type(x).into()),
+                _ => continue,
+            };
+            n_imports += 1;
+            import_sec.import(&from.0, &from.1, ty);
         }
 
+        let mut table_sec = TableSection::new();
+        for t in tables.iter().filter(|t| t.import.is_none()) {
+            table_sec.table(table_type(t));
+        }
         let mut mem_sec = MemorySection::new();
-        for mm in &memories {
-            mem_sec.memory(MemoryType {
-                minimum: mm.min,
-                maximum: mm.max,
-                memory64: false,
-                shared: mm.shared,
-                page_size_log2: None,
-            });
+        for mm in memories.iter().filter(|x| x.import.is_none()) {
+            mem_sec.memory(memory_type(mm));
+        }
+        let mut global_sec = GlobalSection::new();
+        for g in globals.iter().filter(|g| g.import.is_none()) {
+            let init = g.init.as_ref().ok_or_else(|| format!("global '{}' needs a value", g.name))?;
+            let init = self.const_expr(&format!("global {}", g.name), init, g.ty)?;
+            global_sec.global(global_type(g), &init);
         }
 
-        let mut global_sec = GlobalSection::new();
-        for g in &globals {
-            let init = match &g.init {
-                Expr::Lit(v, suffix) => {
-                    let lt = v.ty(*suffix);
-                    if lt != g.ty {
-                        return Err(format!(
-                            "global '{}' is {}, but its value is {}{}",
-                            g.name,
-                            g.ty.name(),
-                            lt.name(),
-                            literal_hint(&g.init, g.ty)
-                        ));
-                    }
-                    match lit_instr(v, g.ty)? {
-                        I::I32Const(x) => ConstExpr::i32_const(x),
-                        I::I64Const(x) => ConstExpr::i64_const(x),
-                        I::F32Const(x) => ConstExpr::f32_const(x),
-                        I::F64Const(x) => ConstExpr::f64_const(x),
-                        _ => unreachable!(),
-                    }
+        // Exports, in the order they are written.
+        let mut exports = ExportSection::new();
+        // Each item's first export name: the decompiler's default name for it.
+        let mut first_export: HashMap<(Space, u32), String> = HashMap::new();
+        for item in &m.items {
+            let (name, kind, target, space) = match item {
+                Item::Func(f) if f.export.is_some() => (f.export.as_ref().unwrap(), WExportKind::Func, &f.name, Space::Func),
+                Item::Global(g) if g.export.is_some() => (g.export.as_ref().unwrap(), WExportKind::Global, &g.name, Space::Global),
+                Item::Memory(x) if x.export.is_some() => (x.export.as_ref().unwrap(), WExportKind::Memory, &x.name, Space::Memory),
+                Item::Table(x) if x.export.is_some() => (x.export.as_ref().unwrap(), WExportKind::Table, &x.name, Space::Table),
+                Item::Export(e) => {
+                    let (kind, space) = match e.kind {
+                        ExportKind::Func => (WExportKind::Func, Space::Func),
+                        ExportKind::Global => (WExportKind::Global, Space::Global),
+                        ExportKind::Memory => (WExportKind::Memory, Space::Memory),
+                        ExportKind::Table => (WExportKind::Table, Space::Table),
+                    };
+                    (&e.name, kind, &e.target, space)
                 }
-                Expr::Op {
-                    name,
-                    imms,
-                    keys,
-                    args,
-                } if name == "v128.const" && args.is_empty() => {
-                    if g.ty != Ty::V128 {
-                        return Err(format!(
-                            "global '{}' is {}, but its value is v128",
-                            g.name,
-                            g.ty.name()
-                        ));
-                    }
-                    match instr::build(name, imms, keys)
-                        .map_err(|e| format!("global '{}': {e}", g.name))?
-                    {
-                        I::V128Const(x) => ConstExpr::v128_const(x),
-                        _ => unreachable!(),
-                    }
+                _ => continue,
+            };
+            let idx = self.lookup(space, target)?;
+            first_export.entry((space, idx)).or_insert_with(|| name.clone());
+            exports.export(name, kind, idx);
+        }
+
+        let mut elem_sec = ElementSection::new();
+        for e in &elems {
+            let fidx;
+            let exprs;
+            let items = match &e.items {
+                ElemItems::Funcs(fs) => {
+                    fidx = fs.iter().map(|f| self.lookup(Space::Func, f)).collect::<R<Vec<u32>>>()?;
+                    Elements::Functions(Cow::Borrowed(&fidx))
                 }
-                _ => {
-                    return Err(format!(
-                        "global '{}': the initial value must be a literal",
-                        g.name
-                    ));
+                ElemItems::Exprs(kind, es) => {
+                    exprs = es.iter().map(|x| self.elem_expr(x)).collect::<R<Vec<_>>>()?;
+                    let rt = if *kind == RefKind::Func { RefType::FUNCREF } else { RefType::EXTERNREF };
+                    Elements::Expressions(rt, Cow::Borrowed(&exprs))
                 }
             };
-            global_sec.global(
-                GlobalType {
-                    val_type: val_type(g.ty.val()),
-                    mutable: g.mutable,
-                    shared: false,
-                },
-                &init,
-            );
+            match &e.mode {
+                ElemMode::Passive => elem_sec.passive(items),
+                ElemMode::Declared => elem_sec.declared(items),
+                ElemMode::Active { table, explicit, offset } => {
+                    let ti = self.lookup(Space::Table, table)?;
+                    let t = if *explicit {
+                        Some(ti)
+                    } else if ti == 0 {
+                        None
+                    } else {
+                        return Err(format!(
+                            "elem {}: only the first table has wasm's short form; write `elem table {table}[...]`",
+                            e.name
+                        ));
+                    };
+                    let offset = self.const_expr(&format!("elem {}", e.name), offset, Ty::Int)?;
+                    elem_sec.active(t, &offset, items)
+                }
+            };
         }
 
-        let mut exports = ExportSection::new();
-        for (i, mm) in memories.iter().enumerate() {
-            if let Some(e) = &mm.export {
-                exports.export(e, ExportKind::Memory, i as u32);
-            }
-        }
-        for (i, g) in globals.iter().enumerate() {
-            if let Some(e) = &g.export {
-                exports.export(e, ExportKind::Global, i as u32);
-            }
-        }
-        for f in &funcs {
-            if let Some(e) = &f.export {
-                exports.export(e, ExportKind::Func, self.funcs[&f.name].index);
+        let mut data_sec = DataSection::new();
+        for d in &datas {
+            match &d.active {
+                None => {
+                    data_sec.passive(d.bytes.iter().copied());
+                }
+                Some((mem, offset)) => {
+                    let mi = self.lookup(Space::Memory, mem)?;
+                    let offset = self.const_expr(&format!("data {}", d.name), offset, Ty::Int)?;
+                    data_sec.active(mi, &offset, d.bytes.iter().copied());
+                }
             }
         }
 
         let mut code = CodeSection::new();
-        // The name section leaves out names the decompiler would give anyway
-        // (p0, l3, f7, g2, export and import names), so it holds only chosen names.
         let mut local_names = IndirectNameMap::new();
-        let mut any_names = false;
+        let mut any_locals = false;
         for i in &imports {
             let (names, n) = local_name_map(&i.params, &[]);
             if n > 0 {
                 local_names.append(self.funcs[&i.name].index, &names);
-                any_names = true;
+                any_locals = true;
             }
         }
         for f in &funcs {
@@ -277,74 +421,115 @@ impl Compiler {
             let (names, n) = local_name_map(&f.params, &f.locals);
             if n > 0 {
                 local_names.append(self.funcs[&f.name].index, &names);
-                any_names = true;
+                any_locals = true;
             }
         }
 
-        let mut types = TypeSection::new();
+        let mut type_sec = TypeSection::new();
         for (p, r) in &self.types {
-            types.ty().function(
-                p.iter().map(|v| val_type(*v)),
-                r.iter().map(|v| val_type(*v)),
-            );
+            type_sec
+                .ty()
+                .function(p.iter().map(|v| val_type(*v)), r.iter().map(|v| val_type(*v)));
         }
 
-        let mut func_names = NameMap::new();
-        let defaults = imports
+        // The name section holds only names the decompiler would not give anyway.
+        let mut names = Names::default();
+        let nimp = imports.len();
+        let fdefaults = imports
             .iter()
             .map(|i| (&i.name, Some(i.field.clone())))
-            .chain(funcs.iter().map(|f| (&f.name, f.export.clone())));
-        let mut n_funcs = 0;
-        for (k, (name, given)) in defaults.enumerate() {
-            if given.as_deref() != Some(name.as_str()) && *name != format!("f{k}") {
-                func_names.append(k as u32, name);
-                n_funcs += 1;
+            .chain(funcs.iter().enumerate().map(|(k, f)| {
+                (&f.name, first_export.get(&(Space::Func, (nimp + k) as u32)).cloned())
+            }));
+        names.add(
+            1,
+            fdefaults.enumerate().map(|(k, (name, given))| {
+                let default = match given {
+                    Some(g) if g == *name => g,
+                    _ => format!("f{k}"),
+                };
+                (k as u32, name.clone(), default)
+            }),
+        );
+        names.add(
+            7,
+            globals.iter().enumerate().map(|(k, g)| {
+                let default = match first_export.get(&(Space::Global, k as u32)) {
+                    Some(e) if *e == g.name => e.clone(),
+                    _ => format!("g{k}"),
+                };
+                (k as u32, g.name.clone(), default)
+            }),
+        );
+        names.add(4, types.iter().enumerate().map(|(k, t)| (k as u32, t.name.clone(), format!("T{k}"))));
+        names.add(5, tables.iter().enumerate().map(|(k, t)| (k as u32, t.name.clone(), default_name("tbl", k as u32))));
+        names.add(6, memories.iter().enumerate().map(|(k, x)| (k as u32, x.name.clone(), default_name("mem", k as u32))));
+        names.add(8, elems.iter().enumerate().map(|(k, x)| (k as u32, x.name.clone(), default_name("e", k as u32))));
+        names.add(9, datas.iter().enumerate().map(|(k, x)| (k as u32, x.name.clone(), default_name("d", k as u32))));
+        // Subsections go in id order: functions 1, locals 2, then the rest.
+        let mut name_sec = NameSection::new();
+        let any_names = any_locals || !names.maps.is_empty();
+        names.maps.sort_by_key(|(sub, _)| *sub);
+        let mut locals_done = !any_locals;
+        for (sub, map) in &names.maps {
+            if *sub > 2 && !locals_done {
+                name_sec.locals(&local_names);
+                locals_done = true;
+            }
+            match sub {
+                1 => name_sec.functions(map),
+                4 => name_sec.types(map),
+                5 => name_sec.tables(map),
+                6 => name_sec.memories(map),
+                7 => name_sec.globals(map),
+                8 => name_sec.elements(map),
+                9 => name_sec.data(map),
+                _ => unreachable!(),
             }
         }
-        let mut global_names = NameMap::new();
-        let mut n_globals = 0;
-        for (k, g) in globals.iter().enumerate() {
-            if g.export.as_deref() != Some(g.name.as_str()) && g.name != format!("g{k}") {
-                global_names.append(k as u32, &g.name);
-                n_globals += 1;
-            }
+        if !locals_done {
+            name_sec.locals(&local_names);
         }
-        let mut names = NameSection::new();
-        if n_funcs > 0 {
-            names.functions(&func_names);
-        }
-        if any_names {
-            names.locals(&local_names);
-        }
-        if n_globals > 0 {
-            names.globals(&global_names);
-        }
-        let any_names = n_funcs > 0 || any_names || n_globals > 0;
 
         let mut module = wasm_encoder::Module::new();
         if !self.types.is_empty() {
-            module.section(&types);
+            module.section(&type_sec);
         }
-        if !imports.is_empty() {
+        if n_imports > 0 {
             module.section(&import_sec);
         }
         if !funcs.is_empty() {
             module.section(&func_sec);
         }
-        if !memories.is_empty() {
+        if !table_sec.is_empty() {
+            module.section(&table_sec);
+        }
+        if !mem_sec.is_empty() {
             module.section(&mem_sec);
         }
-        if !globals.is_empty() {
+        if !global_sec.is_empty() {
             module.section(&global_sec);
         }
         if !exports.is_empty() {
             module.section(&exports);
         }
+        if let Some(f) = start {
+            module.section(&StartSection { function_index: self.lookup(Space::Func, f)? });
+        }
+        if !elem_sec.is_empty() {
+            module.section(&elem_sec);
+        }
+        if data_count || self.uses_data_count.get() {
+            module.section(&DataCountSection { count: datas.len() as u32 });
+        }
         if !funcs.is_empty() {
             module.section(&code);
         }
+        if !data_sec.is_empty() {
+            module.section(&data_sec);
+        }
         if any_names {
-            module.section(&names);
+            module.section(&name_sec);
         }
         Ok(module.finish())
     }
@@ -463,6 +648,18 @@ struct FnCompiler<'a> {
 }
 
 impl<'a> FnCompiler<'a> {
+    /// A compiler for a constant expression: no locals, only globals.
+    fn konst(m: &'a Compiler, what: &str) -> Self {
+        FnCompiler {
+            m,
+            fname: what.to_string(),
+            vars: HashMap::new(),
+            result: None,
+            frames: vec![],
+            out: vec![],
+        }
+    }
+
     fn new(m: &'a Compiler, f: &Func) -> R<Self> {
         let mut vars = HashMap::new();
         let all = f
@@ -546,12 +743,12 @@ impl<'a> FnCompiler<'a> {
                 Some(f) => f.result,
                 None => return self.err(format!("unknown function '{n}'")),
             },
-            Expr::Op { name, args, .. } => match name.as_str() {
+            Expr::Op { name, imms, keys, args } => match name.as_str() {
                 "select" if !args.is_empty() => self.infer(&args[0])?,
-                _ => match instr::row(name) {
-                    Some(row) => op_result(name, row).or_else(|e| self.err(e))?,
-                    None => return self.err(format!("unknown instruction '{name}'")),
-                },
+                _ => {
+                    let (_, sig) = self.build_op(name, imms, keys)?;
+                    op_result(name, &sig).or_else(|e| self.err(e))?
+                }
             },
             Expr::If { then, els, .. } => match els {
                 None => None,
@@ -793,8 +990,7 @@ impl<'a> FnCompiler<'a> {
                     });
                 } else {
                     self.emit(b)?;
-                    self.out
-                        .push(instr::build(&name, &[], &[]).expect("binop table"));
+                    self.out.push(instr::plain(&name).expect("binop table"));
                 }
                 Ok(Some(if op.is_compare() { Ty::Bool } else { lt }))
             }
@@ -803,8 +999,7 @@ impl<'a> FnCompiler<'a> {
                 let instr = cast_instr(from, *to).or_else(|m| self.err(m))?;
                 self.emit(x)?;
                 if let Some(name) = instr {
-                    self.out
-                        .push(instr::build(name, &[], &[]).expect("cast table"));
+                    self.out.push(instr::plain(name).expect("cast table"));
                 }
                 Ok(Some(*to))
             }
@@ -874,11 +1069,17 @@ impl<'a> FnCompiler<'a> {
         }
     }
 
+    /// Builds an instruction call, resolving names in its brackets.
+    fn build_op(&self, name: &str, imms: &[Imm], keys: &[(String, Imm)]) -> R<(I<'static>, instr::Sig)> {
+        let resolve = |s: Space, n: &str| self.m.spaces.get(&(s, n.to_string())).copied();
+        instr::build(name, imms, keys, &resolve, &self.m.mt).or_else(|e| self.err(e))
+    }
+
     fn emit_op(
         &mut self,
         name: &str,
         imms: &[Imm],
-        keys: &[(String, u64)],
+        keys: &[(String, Imm)],
         args: &[Expr],
     ) -> R<Option<Ty>> {
         if name == "select" {
@@ -895,41 +1096,25 @@ impl<'a> FnCompiler<'a> {
             self.out.push(I::Select);
             return Ok(Some(t));
         }
-        let Some(row) = instr::row(name) else {
-            return self.err(if instr::is_special(name) {
-                format!("{name} cannot be written as an instruction call yet")
-            } else {
-                format!("unknown instruction '{name}'")
-            });
-        };
-        if args.len() != row.params.len() {
+        if instr::row(name).is_some_and(|r| r.mem) && self.m.memories == 0 {
+            return self.err(format!("{name} needs a memory; add `memory 1;`"));
+        }
+        let (instr, sig) = self.build_op(name, imms, keys)?;
+        if args.len() != sig.params.len() {
             return self.err(format!(
                 "{name} takes {} arguments, given {}",
-                row.params.len(),
+                sig.params.len(),
                 args.len()
             ));
         }
-        if row.mem {
-            for (k, v) in keys {
-                if matches!(k.as_str(), "mem" | "dst_mem" | "src_mem")
-                    && *v >= self.m.memories as u64
-                {
-                    return self.err(format!(
-                        "{name}: {k}={v}, but the module has {} memories",
-                        self.m.memories
-                    ));
-                }
-            }
-            if self.m.memories == 0 {
-                return self.err(format!("{name} needs a memory; add `memory 1;`"));
-            }
+        if matches!(name, "memory.init" | "data.drop") {
+            self.m.uses_data_count.set(true);
         }
-        let instr = instr::build(name, imms, keys).or_else(|e| self.err(e))?;
-        for (a, p) in args.iter().zip(row.params) {
+        for (a, p) in args.iter().zip(&sig.params) {
             self.emit_arg(name, a, *p)?;
         }
         self.out.push(instr);
-        op_result(name, row).or_else(|e| self.err(e))
+        op_result(name, &sig).or_else(|e| self.err(e))
     }
 
     /// Emits a block's statements, then its tail as a value of type `want`.

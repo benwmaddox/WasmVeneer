@@ -10,7 +10,8 @@ pub enum Tok {
         float: bool,
         suffix: Option<String>,
     },
-    Str(String),
+    /// The bytes of a string literal; `\ff` escapes give any byte.
+    Str(Vec<u8>),
     /// A block label such as `'outer` (stored without the quote).
     Label(String),
     Punct(&'static str),
@@ -160,7 +161,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
             }
         } else if c == '"' {
             bump!();
-            let mut s = String::new();
+            let mut s: Vec<u8> = Vec::new();
             loop {
                 match chars.get(i) {
                     None | Some('\n') => return Err(format!("{tl}:{tc}: unterminated string")),
@@ -171,15 +172,29 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                     Some('\\') => {
                         bump!();
                         let e = chars.get(i).copied().unwrap_or('\\');
-                        s.push(match e {
-                            'n' => '\n',
-                            't' => '\t',
-                            other => other,
-                        });
+                        let hex = |c: Option<&char>| c.and_then(|c| c.to_digit(16));
+                        match e {
+                            'n' => s.push(b'\n'),
+                            't' => s.push(b'\t'),
+                            'r' => s.push(b'\r'),
+                            '"' | '\'' | '\\' => s.push(e as u8),
+                            _ => match (hex(chars.get(i)), hex(chars.get(i + 1))) {
+                                (Some(h), Some(l)) => {
+                                    s.push((h * 16 + l) as u8);
+                                    bump!();
+                                }
+                                _ => {
+                                    return Err(format!(
+                                        "{tl}:{tc}: unknown escape '\\{e}' in a string"
+                                    ));
+                                }
+                            },
+                        }
                         bump!();
                     }
                     Some(&ch) => {
-                        s.push(ch);
+                        let mut buf = [0u8; 4];
+                        s.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                         bump!();
                     }
                 }

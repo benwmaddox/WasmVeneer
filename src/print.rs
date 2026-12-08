@@ -36,7 +36,19 @@ fn export_prefix(export: &Option<String>, default: &str) -> String {
     }
 }
 
-fn quote(s: &str) -> String {
+fn import_prefix(from: &ImportFrom) -> String {
+    match from {
+        None => String::new(),
+        Some((m, f)) => format!("import {} {} ", quote(m), quote(f)),
+    }
+}
+
+fn type_suffix(ty: &Option<String>) -> String {
+    ty.as_ref().map_or(String::new(), |t| format!(" as {t}"))
+}
+
+/// A name as a string literal: control characters as `\xx` escapes.
+pub fn quote(s: &str) -> String {
     let mut o = String::from("\"");
     for c in s.chars() {
         match c {
@@ -44,7 +56,25 @@ fn quote(s: &str) -> String {
             '\\' => o.push_str("\\\\"),
             '\n' => o.push_str("\\n"),
             '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => o.push_str(&format!("\\{:02x}", c as u32)),
             c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+/// Bytes as a string literal: printable ASCII as it is, anything else as `\xx`.
+pub fn quote_bytes(b: &[u8]) -> String {
+    let mut o = String::from("\"");
+    for &c in b {
+        match c {
+            b'"' => o.push_str("\\\""),
+            b'\\' => o.push_str("\\\\"),
+            b'\n' => o.push_str("\\n"),
+            b'\t' => o.push_str("\\t"),
+            0x20..=0x7e => o.push(c as char),
+            _ => o.push_str(&format!("\\{c:02x}")),
         }
     }
     o.push('"');
@@ -73,20 +103,47 @@ impl Printer {
 
     fn item(&mut self, item: &Item) {
         match item {
+            Item::Type(ty) => {
+                let ps: Vec<&str> = ty.params.iter().map(|t| t.name()).collect();
+                let rs: Vec<&str> = ty.results.iter().map(|t| t.name()).collect();
+                let r = match rs.len() {
+                    0 => String::new(),
+                    1 => format!(" : {}", rs[0]),
+                    _ => format!(" : ({})", rs.join(", ")),
+                };
+                self.line(&format!("type {} = fn({}){r};", ty.name, ps.join(", ")));
+            }
             Item::Memory(m) => {
                 let max = m.max.map_or(String::new(), |x| format!(", {x}"));
                 let shared = if m.shared { " shared" } else { "" };
+                let name = if m.name == "mem" { String::new() } else { format!("{} ", m.name) };
                 self.line(&format!(
-                    "{}memory {}{max}{shared};",
+                    "{}{}memory {name}{}{max}{shared};",
+                    import_prefix(&m.import),
                     export_prefix(&m.export, "memory"),
                     m.min
                 ));
             }
+            Item::Table(tb) => {
+                let max = tb.max.map_or(String::new(), |x| format!(", {x}"));
+                self.line(&format!(
+                    "{}{}table {} : {}[{}{max}];",
+                    import_prefix(&tb.import),
+                    export_prefix(&tb.export, &tb.name),
+                    tb.name,
+                    tb.elem.name(),
+                    tb.min
+                ));
+            }
             Item::Global(g) => {
                 let mt = if g.mutable { "mut " } else { "" };
-                let init = self.expr(&g.init, 0);
+                let init = match &g.init {
+                    Some(e) => format!(" = {}", self.expr(e, 0)),
+                    None => String::new(),
+                };
                 self.line(&format!(
-                    "{}global {mt}{} {} = {init};",
+                    "{}{}global {mt}{} {}{init};",
+                    import_prefix(&g.import),
                     export_prefix(&g.export, &g.name),
                     g.ty.name(),
                     g.name
@@ -94,21 +151,23 @@ impl Printer {
             }
             Item::Import(i) => {
                 self.line(&format!(
-                    "import {} {} fn {}({}){};",
+                    "import {} {} fn {}({}){}{};",
                     quote(&i.module),
                     quote(&i.field),
                     i.name,
                     params(&i.params),
-                    result(i.result)
+                    result(i.result),
+                    type_suffix(&i.ty)
                 ));
             }
             Item::Func(f) => {
                 self.line(&format!(
-                    "{}fn {}({}){} {{",
+                    "{}fn {}({}){}{} {{",
                     export_prefix(&f.export, &f.name),
                     f.name,
                     params(&f.params),
-                    result(f.result)
+                    result(f.result),
+                    type_suffix(&f.ty)
                 ));
                 self.indent += 1;
                 for l in &f.locals {
@@ -122,6 +181,61 @@ impl Printer {
                 self.indent -= 1;
                 self.line("}");
             }
+            Item::Data(d) => {
+                let head = match &d.active {
+                    None => format!("data {} =", d.name),
+                    Some((mem, offset)) => {
+                        let off = self.expr(offset, 0);
+                        if d.name.starts_with('d') && d.name[1..].parse::<u32>().is_ok() {
+                            format!("data {mem}[{off}] =")
+                        } else {
+                            format!("data {} {mem}[{off}] =", d.name)
+                        }
+                    }
+                };
+                let chunks: Vec<String> = if d.bytes.is_empty() {
+                    vec![quote_bytes(&[])]
+                } else {
+                    d.bytes.chunks(48).map(quote_bytes).collect()
+                };
+                if chunks.len() == 1 {
+                    self.line(&format!("{head} {};", chunks[0]));
+                } else {
+                    self.line(&head);
+                    self.indent += 1;
+                    let last = chunks.len() - 1;
+                    for (k, c) in chunks.iter().enumerate() {
+                        self.line(&format!("{c}{}", if k == last { ";" } else { "" }));
+                    }
+                    self.indent -= 1;
+                }
+            }
+            Item::Elem(e) => {
+                let default = e.name.starts_with('e') && e.name[1..].parse::<u32>().is_ok();
+                let head = match &e.mode {
+                    ElemMode::Passive => format!("elem {} =", e.name),
+                    ElemMode::Declared => "elem declare =".to_string(),
+                    ElemMode::Active { table, explicit, offset } => {
+                        let off = self.expr(offset, 0);
+                        let name = if default { String::new() } else { format!("{} ", e.name) };
+                        let marker = if *explicit { "table " } else { "" };
+                        format!("elem {name}{marker}{table}[{off}] =")
+                    }
+                };
+                let body = match &e.items {
+                    ElemItems::Funcs(fs) => format!("[{}]", fs.join(", ")),
+                    ElemItems::Exprs(kind, es) => {
+                        let xs: Vec<String> = es.iter().map(|x| self.expr(x, 0)).collect();
+                        format!("{} [{}]", kind.name(), xs.join(", "))
+                    }
+                };
+                self.line(&format!("{head} {body};"));
+            }
+            Item::Start(f) => self.line(&format!("start {f};")),
+            Item::Export(e) => {
+                self.line(&format!("export {} {} {};", quote(&e.name), e.kind.word(), e.target))
+            }
+            Item::DataCount => self.line("data count;"),
         }
     }
 
@@ -246,14 +360,12 @@ impl Printer {
                 let m = if imms.is_empty() && keys.is_empty() {
                     String::new()
                 } else {
-                    let mut parts: Vec<String> = imms
-                        .iter()
-                        .map(|i| match i {
-                            Imm::Num(n) => n.to_string(),
-                            Imm::Word(w) => w.clone(),
-                        })
-                        .collect();
-                    parts.extend(keys.iter().map(|(k, v)| format!("{k}={v}")));
+                    let imm = |i: &Imm| match i {
+                        Imm::Num(n) => n.to_string(),
+                        Imm::Word(w) => w.clone(),
+                    };
+                    let mut parts: Vec<String> = imms.iter().map(imm).collect();
+                    parts.extend(keys.iter().map(|(k, v)| format!("{k}={}", imm(v))));
                     format!("[{}]", parts.join(", "))
                 };
                 (format!("{name}{m}({})", self.args(args)), 12)

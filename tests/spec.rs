@@ -92,7 +92,7 @@ fn spec_suite_round_trips() {
     wast_files(root, &mut files);
     files.sort();
     let (mut total, mut same, mut differ) = (0, 0, 0);
-    let mut reasons: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    let mut reasons: BTreeMap<String, (usize, String, String)> = BTreeMap::new();
     let mut per_file: Vec<(String, usize, usize)> = Vec::new();
     for f in &files {
         let name = f
@@ -111,7 +111,14 @@ fn spec_suite_round_trips() {
             let result = std::panic::catch_unwind(|| -> Result<bool, String> {
                 let src = wasmveneer::decompile_bytes(&wasm)?;
                 let back = wasmveneer::compile_source(&src, wasmveneer::Mode::Exact)
-                    .map_err(|e| format!("recompile: {e}"))?;
+                    .map_err(|e| {
+                        if std::env::var("SPEC_DUMP").is_ok() {
+                            std::fs::create_dir_all("target/spec-diff").ok();
+                            let stem = name.replace('/', "_");
+                            std::fs::write(format!("target/spec-diff/{stem}.{n}.err.vn"), &src).ok();
+                        }
+                        format!("recompile: {e}")
+                    })?;
                 let a = wasmveneer::without_custom_sections(&wasm)?;
                 let b = wasmveneer::without_custom_sections(&back)?;
                 if a == b {
@@ -160,11 +167,11 @@ fn spec_suite_round_trips() {
                     differ += 1;
                     reasons
                         .entry("bytes differ after round trip".into())
-                        .or_insert((0, name.clone()))
+                        .or_insert((0, name.clone(), String::new()))
                         .0 += 1;
                 }
-                Ok(Err(e)) => reasons.entry(reason(&e)).or_insert((0, name.clone())).0 += 1,
-                Err(_) => reasons.entry("panic".into()).or_insert((0, name.clone())).0 += 1,
+                Ok(Err(e)) => reasons.entry(reason(&e)).or_insert((0, name.clone(), e.chars().take(300).collect())).0 += 1,
+                Err(_) => reasons.entry("panic".into()).or_insert((0, name.clone(), String::new())).0 += 1,
             }
         }
         total += n;
@@ -185,8 +192,12 @@ fn spec_suite_round_trips() {
     let mut rs: Vec<_> = reasons.into_iter().collect();
     rs.sort_by(|a, b| b.1.0.cmp(&a.1.0));
     eprintln!("\nWhy the rest fail (count, first file, reason):");
-    for (r, (n, file)) in rs.iter().take(40) {
+    let verbose = std::env::var("SPEC_VERBOSE").is_ok();
+    for (r, (n, file, full)) in rs.iter().take(40) {
         eprintln!("{n:6}  {file:32}  {r}");
+        if verbose && !full.is_empty() {
+            eprintln!("          e.g. {full}");
+        }
     }
     let full: Vec<_> = per_file
         .iter()
@@ -200,7 +211,7 @@ fn spec_suite_round_trips() {
     );
     // Raise this as phases land, so a change that loses ground fails.
     if filter.is_none() {
-        assert!(same >= 1273, "spec round trips fell to {same} (was 1273)");
+        assert!(same >= 1903, "spec round trips fell to {same} (was 1903)");
     }
     std::fs::write(
         "target/spec-report.txt",

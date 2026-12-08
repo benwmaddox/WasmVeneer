@@ -70,3 +70,24 @@ export names) out of the name section; the Stasis game recompiles to 7,772 bytes
   type-section order and unused types (phase 2), or dead code dropped on purpose. 43 more differ only
   in padded LEB128 encodings, which nothing can keep.
 - Not yet: memory64 (address types change instruction typing), float lanes in `v128.const`.
+
+## Status in phase 2 (2026-12-08)
+
+Done:
+- Types: `type T = fn(int, int) : int;`, and `fn f(...) : int as T` picks a type entry.
+- Imports of every kind (fn, memory, table, global), with the exact import order kept.
+- Tables (`table tbl : funcref[1, 10];`) and elements:
+  - active: `elem tbl[0] = [f, g];` (`elem table tbl[0]` for wasm's explicit-index form)
+  - passive: `elem e1 = [f];`
+  - declared: `elem declare = [f];`
+  - expression items: `funcref [ref.func[f](), ref.null[func]()]`
+- Data: `data mem[16] = "hello\00";`, passive `data d1 = "hi";`, and `data count;`.
+- `start f;` and standalone exports (`export "name" fn f;`) for export orders the prefix style can't
+  express. An item's default name is still its first export, in either style.
+- Instruction immediates that point at module items must be names (`mem=scratch`, `call_indirect[T]`).
+  Numbers are refused.
+
+Spec suite: 1903 of 2570 valid modules round-trip (74.0%), 144 of 278 files fully.
+
+Still to do in phase 2: multiple results and block params; `br`/`br_if`/`br_table` carrying values;
+`br` to the function body or an `if`; tables with an initial value; custom sections (dropped now).

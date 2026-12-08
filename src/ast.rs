@@ -96,28 +96,81 @@ pub struct Module {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
+    /// `type BinOp = fn(int, int) : int;`
+    Type(TypeDef),
     Memory(Memory),
+    Table(Table),
     Global(Global),
+    /// An imported function: `import "env" "log" fn log(int x);`
     Import(Import),
     Func(Func),
+    Data(Data),
+    Elem(Elem),
+    /// `start init;`
+    Start(String),
+    /// `export "name" fn f;`: an export written apart from its item.
+    Export(Export),
+    /// `data count;`: the data count section, which bulk memory instructions need.
+    DataCount,
+}
+
+/// Where an imported item comes from: `import "env" "memory" memory 1;`
+pub type ImportFrom = Option<(String, String)>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypeDef {
+    pub name: String,
+    pub params: Vec<Ty>,
+    pub results: Vec<Ty>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Memory {
+    pub name: String,
     pub export: Option<String>,
+    pub import: ImportFrom,
     pub min: u64,
     pub max: Option<u64>,
     /// Shared between threads (needs a max).
     pub shared: bool,
 }
 
+/// What a table holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefKind {
+    Func,
+    Extern,
+}
+
+impl RefKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            RefKind::Func => "funcref",
+            RefKind::Extern => "externref",
+        }
+    }
+}
+
+/// `table ops : funcref[4];` or `table ops : funcref[4, 8];`
+#[derive(Clone, Debug, PartialEq)]
+pub struct Table {
+    pub name: String,
+    pub export: Option<String>,
+    pub import: ImportFrom,
+    pub elem: RefKind,
+    pub min: u64,
+    pub max: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Global {
     pub export: Option<String>,
+    pub import: ImportFrom,
     pub mutable: bool,
     pub ty: Ty,
     pub name: String,
-    pub init: Expr,
+    /// None for an imported global.
+    pub init: Option<Expr>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -125,8 +178,70 @@ pub struct Import {
     pub module: String,
     pub field: String,
     pub name: String,
+    /// `as T`: the function's type, when it must be a particular type entry.
+    pub ty: Option<String>,
     pub params: Vec<Param>,
     pub result: Option<Ty>,
+}
+
+/// `data memory[16] = "hi";` (active) or `data greeting = "hi";` (passive).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Data {
+    pub name: String,
+    /// Active: the memory and the offset expression.
+    pub active: Option<(String, Expr)>,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ElemMode {
+    Passive,
+    /// `elem declare = [f];`: declares functions for `ref.func`.
+    Declared,
+    /// `elem tbl[0] = ...`: the table and offset. `explicit` is wasm's longer
+    /// encoding that names the table index, written `elem table tbl[0] = ...`.
+    Active { table: String, explicit: bool, offset: Expr },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ElemItems {
+    /// `[f, g]`: function names.
+    Funcs(Vec<String>),
+    /// `funcref [ref.func[f](), ref.null[func]()]`: one expression per entry.
+    Exprs(RefKind, Vec<Expr>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Elem {
+    pub name: String,
+    pub mode: ElemMode,
+    pub items: ElemItems,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportKind {
+    Func,
+    Table,
+    Memory,
+    Global,
+}
+
+impl ExportKind {
+    pub fn word(self) -> &'static str {
+        match self {
+            ExportKind::Func => "fn",
+            ExportKind::Table => "table",
+            ExportKind::Memory => "memory",
+            ExportKind::Global => "global",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Export {
+    pub name: String,
+    pub kind: ExportKind,
+    pub target: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -139,6 +254,8 @@ pub struct Param {
 pub struct Func {
     pub export: Option<String>,
     pub name: String,
+    /// `as T`: the function's type, when it must be a particular type entry.
+    pub ty: Option<String>,
     pub params: Vec<Param>,
     pub result: Option<Ty>,
     /// Locals are declared at the top of the function body, before any statement.
@@ -315,7 +432,7 @@ pub enum Expr {
         imms: Vec<Imm>,
         /// Named immediates that default when left out: `offset=`, `align=` (bytes),
         /// `mem=`, `dst_mem=`, `src_mem=`.
-        keys: Vec<(String, u64)>,
+        keys: Vec<(String, Imm)>,
         args: Vec<Expr>,
     },
     /// `(x := e)`: store into a local and also produce the value.

@@ -493,7 +493,11 @@ fn immediate_errors_are_clear() {
         ),
         (
             "memory 1; fn f() : int { i32.load[mem=1](0) }",
-            "mem=1, but the module has 1 memories",
+            "mem takes a memory name, found 1",
+        ),
+        (
+            "memory 1; fn f() : int { i32.load[mem=mem1](0) }",
+            "unknown memory 'mem1'",
         ),
         ("fn f() : int { i32.add[3](1, 2) }", "too many immediates"),
         (

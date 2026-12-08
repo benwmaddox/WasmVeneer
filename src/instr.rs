@@ -7,7 +7,11 @@
 //! Immediates are positional, in the order the binary format lists them, except
 //! these named ones, which may be left out:
 //! - `offset=` (default 0) and `align=` (in bytes; default natural) on loads and stores
-//! - `mem=`, `dst_mem=`, `src_mem=`: memory indexes (default 0)
+//! - `mem=`, `dst_mem=`, `src_mem=`: memories (default the first)
+//! - `table=`, `dst_table=`, `src_table=`: tables (default the first)
+//!
+//! An immediate that picks a module item (a function, type, table, memory,
+//! global, data or element segment) is written with the item's name.
 
 use crate::ast::{Imm, Val};
 pub use crate::op_table::Row;
@@ -16,6 +20,64 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 use wasm_encoder::reencode::{Reencode, RoundtripReencoder};
 use wasmparser::{MemArg, MemArgTarget, Operator, Ordering};
+
+type R<T> = Result<T, String>;
+
+/// The kinds of module items an immediate can name.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Space {
+    Func,
+    Table,
+    Memory,
+    Global,
+    Type,
+    Data,
+    Elem,
+    Tag,
+}
+
+impl Space {
+    pub fn word(self) -> &'static str {
+        match self {
+            Space::Func => "function",
+            Space::Table => "table",
+            Space::Memory => "memory",
+            Space::Global => "global",
+            Space::Type => "type",
+            Space::Data => "data segment",
+            Space::Elem => "element segment",
+            Space::Tag => "tag",
+        }
+    }
+}
+
+/// Turns names into indexes (compiling).
+pub type Resolve<'a> = &'a dyn Fn(Space, &str) -> Option<u32>;
+/// Turns indexes into names (decompiling); None prints the number.
+pub type NameOf<'a> = &'a dyn Fn(Space, u32) -> Option<String>;
+
+/// What an immediate field is: which space it names, and whether it is a
+/// named immediate (`key=`) that defaults to the first item.
+fn field_space(field: &str) -> Option<(Space, Option<&'static str>)> {
+    Some(match field {
+        "mem" => (Space::Memory, Some("mem")),
+        "dst_mem" => (Space::Memory, Some("dst_mem")),
+        "src_mem" => (Space::Memory, Some("src_mem")),
+        "table" | "table_index" => (Space::Table, Some("table")),
+        "dst_table" => (Space::Table, Some("dst_table")),
+        "src_table" => (Space::Table, Some("src_table")),
+        "data_index" => (Space::Data, None),
+        "elem_index" => (Space::Elem, None),
+        "function_index" => (Space::Func, None),
+        "global_index" => (Space::Global, None),
+        "tag_index" => (Space::Tag, None),
+        "type_index" | "struct_type_index" | "array_type_index" | "array_type_index_dst"
+        | "array_type_index_src" | "cont_type_index" | "argument_index" | "func_type_index" => {
+            (Space::Type, None)
+        }
+        _ => return None,
+    })
+}
 
 fn by_name() -> &'static HashMap<&'static str, &'static Row> {
     static M: OnceLock<HashMap<&'static str, &'static Row>> = OnceLock::new();
@@ -32,7 +94,7 @@ pub fn row(name: &str) -> Option<&'static Row> {
     by_name().get(name).copied()
 }
 
-/// True for an instruction wasm has but WasmVeneer cannot write as a call yet.
+/// True for an instruction wasm has whose types depend on the module.
 pub fn is_special(name: &str) -> bool {
     SPECIAL.iter().any(|(_, n)| *n == name)
 }
@@ -47,6 +109,16 @@ pub fn variant_name(variant: &str) -> Option<&'static str> {
             .filter(|n| !n.is_empty())
     })
 }
+
+/// Special instructions that can be written as instruction calls.
+const CALLABLE_SPECIALS: &[(&str, &str)] = &[
+    ("call_indirect", "CallIndirect"),
+    ("return_call", "ReturnCall"),
+    ("return_call_indirect", "ReturnCallIndirect"),
+    ("table.init", "TableInit"),
+    ("table.copy", "TableCopy"),
+    ("table.size", "TableSize"),
+];
 
 /// True for comparisons and lane tests, whose 0-or-1 i32 result WasmVeneer types as `bool`.
 pub fn returns_bool(name: &str) -> bool {
@@ -77,17 +149,59 @@ pub fn returns_bool(name: &str) -> bool {
         )
 }
 
+/// What the module says about its items, for instructions whose types depend on it.
+#[derive(Default, Clone)]
+pub struct ModTypes {
+    pub types: Vec<(Vec<Val>, Vec<Val>)>,
+    /// Each function's type index, imports first.
+    pub funcs: Vec<u32>,
+}
+
+/// An instruction's argument and result types, and whether code after it can run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sig {
+    pub params: Vec<Val>,
+    pub results: Vec<Val>,
+    /// True for instructions that never fall through, such as `return_call`.
+    pub ends: bool,
+}
+
+/// The types of an instruction, or None when it is not supported as a call.
+pub fn sig(op: &Operator, m: &ModTypes) -> Option<Sig> {
+    let plain = |p: &[Val], r: &[Val]| Sig { params: p.to_vec(), results: r.to_vec(), ends: false };
+    if let Some(row) = row_of(op) {
+        return Some(plain(row.params, row.results));
+    }
+    let ty = |t: u32| m.types.get(t as usize);
+    Some(match op {
+        Operator::CallIndirect { type_index, .. } => {
+            let (p, r) = ty(*type_index)?;
+            plain(&[p.as_slice(), &[Val::I32]].concat(), r)
+        }
+        Operator::ReturnCallIndirect { type_index, .. } => {
+            let (p, _) = ty(*type_index)?;
+            Sig { params: [p.as_slice(), &[Val::I32]].concat(), results: vec![], ends: true }
+        }
+        Operator::ReturnCall { function_index } => {
+            let (p, _) = ty(*m.funcs.get(*function_index as usize)?)?;
+            Sig { params: p.clone(), results: vec![], ends: true }
+        }
+        Operator::TableInit { .. } | Operator::TableCopy { .. } => plain(&[Val::I32; 3], &[]),
+        Operator::TableSize { .. } => plain(&[], &[Val::I32]),
+        _ => return None,
+    })
+}
+
 /// Reads immediates out of a call's brackets.
 struct Cursor<'a> {
     name: &'a str,
     pos: &'a [Imm],
     next: usize,
-    keys: &'a [(String, u64)],
+    keys: &'a [(String, Imm)],
     used: Vec<&'a str>,
     natural: u32,
+    resolve: Resolve<'a>,
 }
-
-type R<T> = Result<T, String>;
 
 impl<'a> Cursor<'a> {
     fn num(&mut self, what: &str) -> R<i128> {
@@ -118,12 +232,33 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn key(&mut self, key: &'a str) -> Option<u64> {
-        let v = self.keys.iter().find(|(k, _)| k == key).map(|(_, v)| *v);
+    fn key(&mut self, key: &'a str) -> Option<&'a Imm> {
+        let v = self.keys.iter().find(|(k, _)| k == key).map(|(_, v)| v);
         if v.is_some() {
             self.used.push(key);
         }
         v
+    }
+
+    fn key_num(&mut self, key: &'a str) -> R<Option<u64>> {
+        match self.key(key) {
+            None => Ok(None),
+            Some(Imm::Num(n)) => fit(self.name, key, *n).map(Some),
+            Some(Imm::Word(w)) => Err(format!("{}: {key}= takes a number, found '{w}'", self.name)),
+        }
+    }
+
+    /// An index into `space`, written as a name or a number.
+    fn index(&self, space: Space, what: &str, imm: &Imm) -> R<u32> {
+        match imm {
+            Imm::Num(n) => Err(format!(
+                "{}: {what} takes a {} name, found {n}",
+                self.name,
+                space.word()
+            )),
+            Imm::Word(w) => (self.resolve)(space, w)
+                .ok_or_else(|| format!("{}: unknown {} '{w}'", self.name, space.word())),
+        }
     }
 
     fn finish(&self) -> R<()> {
@@ -141,7 +276,25 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn fit<T: TryFrom<i128>>(name: &str, field: &str, v: i128) -> R<T> {
+/// Collects immediates while describing a parsed instruction.
+struct Out<'a> {
+    pos: Vec<Imm>,
+    keys: Vec<(String, Imm)>,
+    natural: u32,
+    name_of: NameOf<'a>,
+}
+
+impl Out<'_> {
+    fn index(&self, space: Space, i: u32) -> Imm {
+        match (self.name_of)(space, i) {
+            Some(n) => Imm::Word(n),
+            None => Imm::Num(i as i128),
+        }
+    }
+}
+
+fn fit<T: TryFrom<i128>>(name: &str, field: &str, v: impl Into<i128>) -> R<T> {
+    let v = v.into();
     T::try_from(v).map_err(|_| format!("{name}: {v} is out of range for {field}"))
 }
 
@@ -150,43 +303,45 @@ trait FromImm: Sized {
 }
 
 trait ToImm {
-    /// Adds this immediate to `pos` or `keys`; false when not supported yet.
-    fn to_imm(
-        &self,
-        field: &'static str,
-        natural: u32,
-        pos: &mut Vec<Imm>,
-        keys: &mut Vec<(String, u64)>,
-    ) -> bool;
-}
-
-fn is_mem_field(field: &str) -> bool {
-    matches!(field, "mem" | "dst_mem" | "src_mem")
+    /// Adds this immediate to the output; false when not supported yet.
+    fn to_imm(&self, field: &'static str, out: &mut Out) -> bool;
 }
 
 impl FromImm for u32 {
     fn from_imm(field: &'static str, c: &mut Cursor) -> R<Self> {
-        if is_mem_field(field) {
-            return fit(c.name, field, c.key(field).unwrap_or(0) as i128);
+        match field_space(field) {
+            Some((space, Some(key))) => match c.key(key) {
+                None => Ok(0),
+                Some(imm) => c.index(space, key, imm),
+            },
+            Some((space, None)) => {
+                let imm = c.pos.get(c.next).ok_or_else(|| {
+                    format!("{}: missing immediate {field} in [...]", c.name)
+                })?;
+                c.next += 1;
+                c.index(space, field, imm)
+            }
+            None => {
+                let n = c.num(field)?;
+                fit(c.name, field, n)
+            }
         }
-        let n = c.num(field)?;
-        fit(c.name, field, n)
     }
 }
 impl ToImm for u32 {
-    fn to_imm(
-        &self,
-        field: &'static str,
-        _: u32,
-        pos: &mut Vec<Imm>,
-        keys: &mut Vec<(String, u64)>,
-    ) -> bool {
-        if is_mem_field(field) {
-            if *self != 0 {
-                keys.push((field.to_string(), *self as u64));
+    fn to_imm(&self, field: &'static str, out: &mut Out) -> bool {
+        match field_space(field) {
+            Some((space, Some(key))) => {
+                if *self != 0 {
+                    let v = out.index(space, *self);
+                    out.keys.push((key.to_string(), v));
+                }
             }
-        } else {
-            pos.push(Imm::Num(*self as i128));
+            Some((space, None)) => {
+                let v = out.index(space, *self);
+                out.pos.push(v);
+            }
+            None => out.pos.push(Imm::Num(*self as i128)),
         }
         true
     }
@@ -201,8 +356,8 @@ macro_rules! plain_number {
             }
         }
         impl ToImm for $t {
-            fn to_imm(&self, _: &'static str, _: u32, pos: &mut Vec<Imm>, _: &mut Vec<(String, u64)>) -> bool {
-                pos.push(Imm::Num(*self as i128));
+            fn to_imm(&self, _: &'static str, out: &mut Out) -> bool {
+                out.pos.push(Imm::Num(*self as i128));
                 true
             }
         }
@@ -244,14 +399,8 @@ impl FromImm for u8 {
     }
 }
 impl ToImm for u8 {
-    fn to_imm(
-        &self,
-        _: &'static str,
-        _: u32,
-        pos: &mut Vec<Imm>,
-        _: &mut Vec<(String, u64)>,
-    ) -> bool {
-        pos.push(Imm::Num(*self as i128));
+    fn to_imm(&self, _: &'static str, out: &mut Out) -> bool {
+        out.pos.push(Imm::Num(*self as i128));
         true
     }
 }
@@ -274,14 +423,8 @@ impl FromImm for [u8; 16] {
     }
 }
 impl ToImm for [u8; 16] {
-    fn to_imm(
-        &self,
-        _: &'static str,
-        _: u32,
-        pos: &mut Vec<Imm>,
-        _: &mut Vec<(String, u64)>,
-    ) -> bool {
-        pos.extend(self.iter().map(|b| Imm::Num(*b as i128)));
+    fn to_imm(&self, _: &'static str, out: &mut Out) -> bool {
+        out.pos.extend(self.iter().map(|b| Imm::Num(*b as i128)));
         true
     }
 }
@@ -308,29 +451,22 @@ impl FromImm for wasmparser::V128 {
             let n = c.num(field)?;
             let (lo, hi) = (-(1i128 << (bits - 1)), (1i128 << bits) - 1);
             if n < lo || n > hi {
-                return Err(format!("{}: {n} does not fit in a {bits}-bit lane", c.name));
+                return Err(format!(
+                    "{}: {n} does not fit in a {bits}-bit lane",
+                    c.name
+                ));
             }
-            let mask = if bits == 128 {
-                u128::MAX
-            } else {
-                (1u128 << bits) - 1
-            };
+            let mask = (1u128 << bits) - 1;
             v |= ((n as u128) & mask) << (lane * bits);
         }
         Ok(wasmparser::V128::from(v))
     }
 }
 impl ToImm for wasmparser::V128 {
-    fn to_imm(
-        &self,
-        _: &'static str,
-        _: u32,
-        pos: &mut Vec<Imm>,
-        _: &mut Vec<(String, u64)>,
-    ) -> bool {
-        pos.push(Imm::Word("i32x4".into()));
+    fn to_imm(&self, _: &'static str, out: &mut Out) -> bool {
+        out.pos.push(Imm::Word("i32x4".into()));
         let b = self.bytes();
-        pos.extend(
+        out.pos.extend(
             b.chunks(4)
                 .map(|l| Imm::Num(i32::from_le_bytes([l[0], l[1], l[2], l[3]]) as i128)),
         );
@@ -355,15 +491,9 @@ impl FromImm for Ordering {
     }
 }
 impl ToImm for Ordering {
-    fn to_imm(
-        &self,
-        _: &'static str,
-        _: u32,
-        pos: &mut Vec<Imm>,
-        _: &mut Vec<(String, u64)>,
-    ) -> bool {
+    fn to_imm(&self, _: &'static str, out: &mut Out) -> bool {
         if let Ordering::AcqRel = self {
-            pos.push(Imm::Word("acqrel".into()));
+            out.pos.push(Imm::Word("acqrel".into()));
         }
         true
     }
@@ -371,10 +501,12 @@ impl ToImm for Ordering {
 
 impl FromImm for MemArg {
     fn from_imm(_: &'static str, c: &mut Cursor) -> R<Self> {
-        let offset = c.key("offset").unwrap_or(0);
-        let align = match c.key("align") {
+        let offset = c.key_num("offset")?.unwrap_or(0);
+        let align = match c.key_num("align")? {
             None => c.natural,
-            Some(a) if a.is_power_of_two() && a.trailing_zeros() <= c.natural => a.trailing_zeros(),
+            Some(a) if a.is_power_of_two() && a.trailing_zeros() <= c.natural => {
+                a.trailing_zeros()
+            }
             Some(a) => {
                 return Err(format!(
                     "{}: align={a} must be a power of two no larger than {}",
@@ -383,8 +515,10 @@ impl FromImm for MemArg {
                 ));
             }
         };
-        let mem = c.key("mem").unwrap_or(0);
-        let mem = fit(c.name, "mem", mem as i128)?;
+        let mem = match c.key("mem") {
+            None => 0,
+            Some(imm) => c.index(Space::Memory, "mem", imm)?,
+        };
         Ok(MemArg {
             align: align as u8,
             max_align: c.natural as u8,
@@ -395,13 +529,7 @@ impl FromImm for MemArg {
     }
 }
 impl ToImm for MemArg {
-    fn to_imm(
-        &self,
-        _: &'static str,
-        natural: u32,
-        _: &mut Vec<Imm>,
-        keys: &mut Vec<(String, u64)>,
-    ) -> bool {
+    fn to_imm(&self, _: &'static str, out: &mut Out) -> bool {
         let MemArgTarget::Memory(mem) = self.target else {
             return false;
         };
@@ -409,20 +537,20 @@ impl ToImm for MemArg {
             return false;
         }
         if self.offset != 0 {
-            keys.push(("offset".into(), self.offset));
+            out.keys.push(("offset".into(), Imm::Num(self.offset as i128)));
         }
-        if self.align as u32 != natural {
-            keys.push(("align".into(), 1u64 << self.align));
+        if self.align as u32 != out.natural {
+            out.keys.push(("align".into(), Imm::Num(1i128 << self.align)));
         }
         if mem != 0 {
-            keys.push(("mem".into(), mem as u64));
+            let v = out.index(Space::Memory, mem);
+            out.keys.push(("mem".into(), v));
         }
         true
     }
 }
 
-/// Immediate kinds that need module-level names (types, tables, functions,
-/// labels): those instructions are written with their own syntax instead.
+/// Immediate kinds written with their own syntax, not in an instruction call.
 macro_rules! not_yet {
     ($($t:ty),*) => {$(
         impl FromImm for $t {
@@ -431,7 +559,7 @@ macro_rules! not_yet {
             }
         }
         impl ToImm for $t {
-            fn to_imm(&self, _: &'static str, _: u32, _: &mut Vec<Imm>, _: &mut Vec<(String, u64)>) -> bool {
+            fn to_imm(&self, _: &'static str, _: &mut Out) -> bool {
                 false
             }
         }
@@ -457,13 +585,7 @@ impl<'a> FromImm for wasmparser::BrTable<'a> {
     }
 }
 impl ToImm for wasmparser::BrTable<'_> {
-    fn to_imm(
-        &self,
-        _: &'static str,
-        _: u32,
-        _: &mut Vec<Imm>,
-        _: &mut Vec<(String, u64)>,
-    ) -> bool {
+    fn to_imm(&self, _: &'static str, _: &mut Out) -> bool {
         false
     }
 }
@@ -477,64 +599,73 @@ macro_rules! build_and_describe {
             }
         }
 
-        /// The variant name and immediates of a parsed instruction.
-        pub fn describe(op: &Operator, natural: u32) -> Option<(&'static str, Vec<Imm>, Vec<(String, u64)>)> {
-            #[allow(unused_mut, unused_variables)]
+        fn describe_with(op: &Operator, out: &mut Out) -> Option<&'static str> {
+            #[allow(unused_variables)]
             match op {
                 $(Operator::$op $({ $($arg),* })? => {
-                    let mut pos = Vec::new();
-                    let mut keys = Vec::new();
-                    let ok = true $($(&& ToImm::to_imm($arg, stringify!($arg), natural, &mut pos, &mut keys))*)?;
-                    ok.then_some((stringify!($op), pos, keys))
+                    let ok = true $($(&& ToImm::to_imm($arg, stringify!($arg), out))*)?;
+                    ok.then_some(stringify!($op))
                 })*
                 _ => None,
+            }
+        }
+
+        fn variant_of(op: &Operator) -> &'static str {
+            match op {
+                $(Operator::$op { .. } => stringify!($op),)*
+                _ => "",
             }
         }
     };
 }
 wasmparser::for_each_operator!(build_and_describe);
 
-/// Builds the instruction `name[imms; keys]` for the encoder.
+/// The text name and immediates of a parsed instruction, with items named by `name_of`.
+pub fn describe(
+    op: &Operator,
+    name_of: NameOf,
+) -> Option<(&'static str, Vec<Imm>, Vec<(String, Imm)>)> {
+    let variant = variant_of(op);
+    let name = variant_name(variant)?;
+    let natural = row(name).map_or(0, |r| r.align);
+    let mut out = Out { pos: vec![], keys: vec![], natural, name_of };
+    describe_with(op, &mut out)?;
+    Some((name, out.pos, out.keys))
+}
+
+/// Builds the instruction `name[imms; keys]` for the encoder, with its types.
 pub fn build(
     name: &str,
     imms: &[Imm],
-    keys: &[(String, u64)],
-) -> R<wasm_encoder::Instruction<'static>> {
-    let row = row(name).ok_or_else(|| {
-        if is_special(name) {
-            format!("{name} is not supported as an instruction call yet")
-        } else {
-            format!("unknown instruction '{name}'")
-        }
-    })?;
-    let mut c = Cursor {
-        name,
-        pos: imms,
-        next: 0,
-        keys,
-        used: vec![],
-        natural: row.align,
+    keys: &[(String, Imm)],
+    resolve: Resolve,
+    m: &ModTypes,
+) -> R<(wasm_encoder::Instruction<'static>, Sig)> {
+    let (variant, natural) = match row(name) {
+        Some(r) => (r.variant, r.align),
+        None => match CALLABLE_SPECIALS.iter().find(|(n, _)| *n == name) {
+            Some((_, v)) => (*v, 0),
+            None if is_special(name) => {
+                return Err(format!("{name} cannot be written as an instruction call yet"));
+            }
+            None => return Err(format!("unknown instruction '{name}'")),
+        },
     };
-    let op = build_operator(row.variant, &mut c)?;
+    let mut c = Cursor { name, pos: imms, next: 0, keys, used: vec![], natural, resolve };
+    let op = build_operator(variant, &mut c)?;
     c.finish()?;
-    RoundtripReencoder
-        .instruction(op)
-        .map_err(|e| format!("{name}: {e}"))
+    let s = sig(&op, m).ok_or_else(|| format!("{name}: its immediates do not fit this module"))?;
+    let i = RoundtripReencoder.instruction(op).map_err(|e| format!("{name}: {e}"))?;
+    Ok((i, s))
+}
+
+/// Builds an instruction that takes no immediates, such as `i32.add`.
+pub fn plain(name: &str) -> R<wasm_encoder::Instruction<'static>> {
+    let no = |_: Space, _: &str| None;
+    build(name, &[], &[], &no, &ModTypes::default()).map(|x| x.0)
 }
 
 /// The table row for a parsed instruction.
 pub fn row_of(op: &Operator) -> Option<&'static Row> {
-    let (variant, _, _) = describe(op, 0)?;
-    by_variant().get(variant).copied()
-}
-
-/// Wasm value types of a row as source types, for messages.
-pub fn val_name(v: Val) -> &'static str {
-    match v {
-        Val::I32 => "i32",
-        Val::I64 => "i64",
-        Val::F32 => "f32",
-        Val::F64 => "f64",
-        Val::V128 => "v128",
-    }
+    by_variant().get(variant_of(op)).copied()
 }

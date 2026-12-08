@@ -8,8 +8,8 @@
 //! does not fit the source syntax exactly is an error, not a guess.
 
 use crate::ast::*;
-use crate::instr;
-use crate::parser::is_keyword;
+use crate::instr::{self, Space};
+use crate::parser::{default_name, is_keyword};
 use std::collections::{HashMap, HashSet};
 use wasmparser::{
     BlockType as WBlockType, ExternalKind, FunctionBody, KnownCustom, Name, Operator, Parser,
@@ -19,268 +19,524 @@ use wasmparser::{
 type R<T> = Result<T, String>;
 
 pub fn decompile(bytes: &[u8]) -> R<Module> {
-    wasmparser::Validator::new()
+    wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all())
         .validate_all(bytes)
         .map_err(|e| format!("invalid wasm: {e}"))?;
 
     let mut types: Vec<(Vec<Val>, Vec<Val>)> = Vec::new();
-    let mut imports: Vec<(String, String, u32)> = Vec::new();
+    let mut imports: Vec<(String, String, TypeRef)> = Vec::new();
     let mut func_types: Vec<u32> = Vec::new();
-    let mut memories: Vec<(u64, Option<u64>, bool)> = Vec::new();
-    let mut globals: Vec<(Ty, bool, Expr)> = Vec::new();
-    let mut exports: HashMap<(u8, u32), String> = HashMap::new();
+    let mut tables: Vec<wasmparser::TableType> = Vec::new();
+    let mut memories: Vec<wasmparser::MemoryType> = Vec::new();
+    let mut globals: Vec<(wasmparser::GlobalType, wasmparser::ConstExpr)> = Vec::new();
+    let mut exports: Vec<(String, ExternalKind, u32)> = Vec::new();
+    let mut start: Option<u32> = None;
+    let mut elems: Vec<wasmparser::Element> = Vec::new();
+    let mut datas: Vec<wasmparser::Data> = Vec::new();
+    let mut data_count = false;
     let mut bodies: Vec<FunctionBody> = Vec::new();
-    let mut fn_names: HashMap<u32, String> = HashMap::new();
+    let mut names: HashMap<(Space, u32), String> = HashMap::new();
     let mut local_names: HashMap<u32, HashMap<u32, String>> = HashMap::new();
-    let mut global_names: HashMap<u32, String> = HashMap::new();
+    let e = |e: wasmparser::BinaryReaderError| e.to_string();
 
     for payload in Parser::new(0).parse_all(bytes) {
-        match payload.map_err(|e| e.to_string())? {
+        match payload.map_err(e)? {
             Payload::Version { .. } | Payload::End(_) | Payload::CodeSectionStart { .. } => {}
             Payload::TypeSection(r) => {
                 for ft in r.into_iter_err_on_gc_types() {
-                    let ft = ft.map_err(|e| e.to_string())?;
+                    let ft = ft.map_err(e)?;
                     let p = ft.params().iter().map(|v| val(*v)).collect::<R<Vec<_>>>()?;
-                    let rs = ft
-                        .results()
-                        .iter()
-                        .map(|v| val(*v))
-                        .collect::<R<Vec<_>>>()?;
-                    if rs.len() > 1 {
-                        return Err(
-                            "functions with more than one result are not supported yet".into()
-                        );
-                    }
+                    let rs = ft.results().iter().map(|v| val(*v)).collect::<R<Vec<_>>>()?;
                     types.push((p, rs));
                 }
             }
             Payload::ImportSection(r) => {
                 for imp in r.into_imports() {
-                    let imp = imp.map_err(|e| e.to_string())?;
-                    match imp.ty {
-                        TypeRef::Func(t) => {
-                            imports.push((imp.module.to_string(), imp.name.to_string(), t))
-                        }
-                        other => {
-                            return Err(format!(
-                                "import {}.{}: only function imports are supported yet (found {other:?})",
-                                imp.module, imp.name
-                            ));
-                        }
-                    }
+                    let imp = imp.map_err(e)?;
+                    imports.push((imp.module.to_string(), imp.name.to_string(), imp.ty));
                 }
             }
             Payload::FunctionSection(r) => {
                 for t in r {
-                    func_types.push(t.map_err(|e| e.to_string())?);
+                    func_types.push(t.map_err(e)?);
+                }
+            }
+            Payload::TableSection(r) => {
+                for t in r {
+                    let t = t.map_err(e)?;
+                    if !matches!(t.init, wasmparser::TableInit::RefNull) {
+                        return Err("tables with an initial value are not supported yet".into());
+                    }
+                    tables.push(t.ty);
                 }
             }
             Payload::MemorySection(r) => {
                 for m in r {
-                    let m = m.map_err(|e| e.to_string())?;
-                    if m.memory64 || m.page_size_log2.is_some() {
-                        return Err(
-                            "64-bit memories and custom page sizes are not supported yet".into(),
-                        );
-                    }
-                    memories.push((m.initial, m.maximum, m.shared));
+                    memories.push(m.map_err(e)?);
                 }
             }
             Payload::GlobalSection(r) => {
                 for g in r {
-                    let g = g.map_err(|e| e.to_string())?;
-                    let ty = Ty::from_val(val(g.ty.content_type)?);
-                    let mut ops = g.init_expr.get_operators_reader();
-                    let op = ops.read().map_err(|e| e.to_string())?;
-                    let init = match &op {
-                        Operator::V128Const { .. } => {
-                            let (_, imms, _) = instr::describe(&op, 0).ok_or("bad v128.const")?;
-                            Expr::Op {
-                                name: "v128.const".into(),
-                                imms,
-                                keys: vec![],
-                                args: vec![],
-                            }
-                        }
-                        _ => const_lit(&op).ok_or(
-                            "global initial values other than a constant are not supported yet",
-                        )?,
-                    };
-                    if !matches!(ops.read().map_err(|e| e.to_string())?, Operator::End) {
-                        return Err(
-                            "global initial values other than a constant are not supported yet"
-                                .into(),
-                        );
-                    }
-                    globals.push((ty, g.ty.mutable, init));
+                    let g = g.map_err(e)?;
+                    globals.push((g.ty, g.init_expr));
                 }
             }
             Payload::ExportSection(r) => {
-                for e in r {
-                    let e = e.map_err(|e| e.to_string())?;
-                    let kind = match e.kind {
-                        ExternalKind::Func => 0,
-                        ExternalKind::Memory => 1,
-                        ExternalKind::Global => 2,
-                        other => {
-                            return Err(format!(
-                                "export '{}': {other:?} exports are not supported yet",
-                                e.name
-                            ));
-                        }
-                    };
-                    if exports
-                        .insert((kind, e.index), e.name.to_string())
-                        .is_some()
-                    {
-                        return Err(format!(
-                            "export '{}': exporting one item under two names is not supported yet",
-                            e.name
-                        ));
-                    }
+                for x in r {
+                    let x = x.map_err(e)?;
+                    exports.push((x.name.to_string(), x.kind, x.index));
+                }
+            }
+            Payload::StartSection { func, .. } => start = Some(func),
+            Payload::ElementSection(r) => {
+                for x in r {
+                    elems.push(x.map_err(e)?);
+                }
+            }
+            Payload::DataCountSection { .. } => data_count = true,
+            Payload::DataSection(r) => {
+                for x in r {
+                    datas.push(x.map_err(e)?);
                 }
             }
             Payload::CodeSectionEntry(body) => bodies.push(body),
             Payload::CustomSection(r) => {
-                if let KnownCustom::Name(nr) = r.as_known() {
-                    for n in nr {
-                        // Names are optional; a malformed name section is ignored, not fatal.
-                        let Ok(n) = n else { break };
-                        match n {
-                            Name::Function(map) => {
-                                for x in map.into_iter().flatten() {
-                                    fn_names.insert(x.index, x.name.to_string());
+                let KnownCustom::Name(nr) = r.as_known() else {
+                    // Other custom sections (producers, debug info) are left out for now.
+                    continue;
+                };
+                for n in nr {
+                    // Names are optional; a malformed name section is ignored, not fatal.
+                    let Ok(n) = n else { break };
+                    let (space, map) = match n {
+                        Name::Function(m) => (Space::Func, m),
+                        Name::Global(m) => (Space::Global, m),
+                        Name::Memory(m) => (Space::Memory, m),
+                        Name::Table(m) => (Space::Table, m),
+                        Name::Type(m) => (Space::Type, m),
+                        Name::Data(m) => (Space::Data, m),
+                        Name::Element(m) => (Space::Elem, m),
+                        Name::Tag(m) => (Space::Tag, m),
+                        Name::Local(imap) => {
+                            for f in imap.into_iter().flatten() {
+                                let m = local_names.entry(f.index).or_default();
+                                for x in f.names.flatten() {
+                                    m.insert(x.index, x.name.to_string());
                                 }
                             }
-                            Name::Global(map) => {
-                                for x in map.into_iter().flatten() {
-                                    global_names.insert(x.index, x.name.to_string());
-                                }
-                            }
-                            Name::Local(imap) => {
-                                for f in imap.into_iter().flatten() {
-                                    let m = local_names.entry(f.index).or_default();
-                                    for x in f.names.flatten() {
-                                        m.insert(x.index, x.name.to_string());
-                                    }
-                                }
-                            }
-                            _ => {}
+                            continue;
                         }
+                        _ => continue,
+                    };
+                    for x in map.into_iter().flatten() {
+                        names.insert((space, x.index), x.name.to_string());
                     }
                 }
-            }
-            Payload::TableSection(_) => return Err("tables are not supported yet".into()),
-            Payload::ElementSection(_) => {
-                return Err("element segments are not supported yet".into());
-            }
-            Payload::DataSection(_) | Payload::DataCountSection { .. } => {
-                return Err("data segments are not supported yet".into());
-            }
-            Payload::StartSection { .. } => {
-                return Err("a start function is not supported yet".into());
             }
             Payload::TagSection(_) => return Err("exception tags are not supported yet".into()),
             other => return Err(format!("unsupported section: {other:?}")),
         }
     }
 
-    // Function names, imports first.
-    let mut fnamer = Namer::default();
-    let sigs: Vec<u32> = imports
-        .iter()
-        .map(|i| i.2)
-        .chain(func_types.iter().copied())
-        .collect();
-    let mut funcs: Vec<FnSig> = Vec::new();
-    for (idx, t) in sigs.iter().enumerate() {
-        let idx = idx as u32;
-        let wanted = fn_names
-            .get(&idx)
-            .cloned()
-            .or_else(|| exports.get(&(0, idx)).cloned())
-            .or_else(|| (idx < imports.len() as u32).then(|| imports[idx as usize].1.clone()))
-            .unwrap_or_else(|| format!("f{idx}"));
-        let (p, r) = &types[*t as usize];
-        funcs.push(FnSig {
-            name: fnamer.fresh(&wanted),
-            params: p.clone(),
-            result: r.first().copied(),
-        });
-    }
-
-    let mut gnamer = Namer::default();
-    let mut gnames = Vec::new();
-    for idx in 0..globals.len() as u32 {
-        let wanted = global_names
-            .get(&idx)
-            .cloned()
-            .or_else(|| exports.get(&(2, idx)).cloned())
-            .unwrap_or_else(|| format!("g{idx}"));
-        gnames.push(gnamer.fresh(&wanted));
-    }
-
-    let gtys: Vec<Ty> = globals.iter().map(|g| g.0).collect();
-    let mut items = Vec::new();
-    for (idx, (min, max, shared)) in memories.into_iter().enumerate() {
-        items.push(Item::Memory(Memory {
-            export: exports.get(&(1, idx as u32)).cloned(),
-            min,
-            max,
-            shared,
-        }));
-    }
-    for (idx, (ty, mutable, init)) in globals.into_iter().enumerate() {
-        let name = gnames[idx].clone();
-        items.push(Item::Global(Global {
-            export: exports.get(&(2, idx as u32)).cloned(),
-            mutable,
-            ty,
-            name,
-            init,
-        }));
-    }
-    let no_names = HashMap::new();
-    for (idx, (module, field, _)) in imports.iter().enumerate() {
-        if let Some(e) = exports.get(&(0, idx as u32)) {
-            return Err(format!(
-                "export '{e}': exporting an imported function is not supported yet"
-            ));
+    // Index spaces: imports first.
+    let mut imp_funcs: Vec<(usize, u32)> = vec![];
+    let mut imp_tables = vec![];
+    let mut imp_mems = vec![];
+    let mut imp_globals = vec![];
+    for (k, (_, _, ty)) in imports.iter().enumerate() {
+        match ty {
+            TypeRef::Func(t) => imp_funcs.push((k, *t)),
+            TypeRef::Table(t) => imp_tables.push((k, *t)),
+            TypeRef::Memory(t) => imp_mems.push((k, *t)),
+            TypeRef::Global(t) => imp_globals.push((k, *t)),
+            other => return Err(format!("{other:?} imports are not supported yet")),
         }
-        let sig = &funcs[idx];
-        let names = local_names.get(&(idx as u32)).unwrap_or(&no_names);
-        let mut vnamer = gnamer.clone();
-        let params = sig
-            .params
-            .iter()
-            .enumerate()
-            .map(|(k, v)| Param {
-                ty: Ty::from_val(*v),
-                name: vnamer.fresh(names.get(&(k as u32)).map_or(&format!("p{k}"), |s| s)),
-            })
-            .collect();
-        items.push(Item::Import(Import {
-            module: module.clone(),
-            field: field.clone(),
-            name: sig.name.clone(),
-            params,
-            result: sig.result.map(Ty::from_val),
-        }));
+    }
+    let all_tables: Vec<wasmparser::TableType> =
+        imp_tables.iter().map(|x| x.1).chain(tables.iter().copied()).collect();
+    let all_mems: Vec<wasmparser::MemoryType> =
+        imp_mems.iter().map(|x| x.1).chain(memories.iter().copied()).collect();
+    let all_global_tys: Vec<wasmparser::GlobalType> =
+        imp_globals.iter().map(|x| x.1).chain(globals.iter().map(|g| g.0)).collect();
+    let all_func_types: Vec<u32> =
+        imp_funcs.iter().map(|x| x.1).chain(func_types.iter().copied()).collect();
+
+    // Exports go on their items (`export fn f`) when the section lists them
+    // the way the compiler writes them: memories, tables, globals, then
+    // functions, each in index order, each at most once, none imported.
+    // Otherwise they are written as their own lines, in section order.
+    let space_rank = |k: ExternalKind| match k {
+        ExternalKind::Memory => 0,
+        ExternalKind::Table => 1,
+        ExternalKind::Global => 2,
+        ExternalKind::Func => 3,
+        _ => 9,
+    };
+    let imported = |k: ExternalKind, i: u32| match k {
+        ExternalKind::Func => (i as usize) < imp_funcs.len(),
+        ExternalKind::Table => (i as usize) < imp_tables.len(),
+        ExternalKind::Memory => (i as usize) < imp_mems.len(),
+        ExternalKind::Global => (i as usize) < imp_globals.len(),
+        _ => true,
+    };
+    let prefix_exports = exports.iter().all(|(_, k, i)| !imported(*k, *i) && space_rank(*k) < 9)
+        && exports
+            .windows(2)
+            .all(|w| (space_rank(w[0].1), w[0].2) < (space_rank(w[1].1), w[1].2));
+    // An item's default name is its first export's name, whichever way exports are written.
+    let mut export_of: HashMap<(u8, u32), String> = HashMap::new();
+    for (n, k, i) in &exports {
+        export_of.entry((space_rank(*k), *i)).or_insert_with(|| n.clone());
+    }
+    // In the prefix style each item carries its own export.
+    let prefix_export = |rank: u8, i: u32| if prefix_exports { export_of.get(&(rank, i)).cloned() } else { None };
+
+    // Names: from the name section, else the export or import name, else a default.
+    let mut namers: HashMap<Space, Namer> = HashMap::new();
+    let mut name_item = |names: &mut HashMap<(Space, u32), String>, s: Space, i: u32, fallback: String| {
+        let wanted = names.get(&(s, i)).cloned().unwrap_or(fallback);
+        let n = namers.entry(s).or_default().fresh(&wanted);
+        names.insert((s, i), n);
+    };
+    for (k, _) in types.iter().enumerate() {
+        name_item(&mut names, Space::Type, k as u32, format!("T{k}"));
+    }
+    for (i, _) in all_func_types.iter().enumerate() {
+        let i = i as u32;
+        let fallback = imp_funcs
+            .get(i as usize)
+            .map(|(k, _)| imports[*k].1.clone())
+            .or_else(|| export_of.get(&(3, i)).cloned())
+            .unwrap_or_else(|| format!("f{i}"));
+        name_item(&mut names, Space::Func, i, fallback);
+    }
+    for i in 0..all_global_tys.len() as u32 {
+        let fallback = export_of.get(&(2, i)).cloned().unwrap_or_else(|| format!("g{i}"));
+        name_item(&mut names, Space::Global, i, fallback);
+    }
+    for i in 0..all_mems.len() as u32 {
+        name_item(&mut names, Space::Memory, i, default_name("mem", i));
+    }
+    for i in 0..all_tables.len() as u32 {
+        name_item(&mut names, Space::Table, i, default_name("tbl", i));
+    }
+    for i in 0..datas.len() as u32 {
+        name_item(&mut names, Space::Data, i, default_name("d", i));
+    }
+    for i in 0..elems.len() as u32 {
+        name_item(&mut names, Space::Elem, i, default_name("e", i));
+    }
+    let name = |s: Space, i: u32| names[&(s, i)].clone();
+
+    let mut funcs: Vec<FnSig> = Vec::new();
+    for (i, t) in all_func_types.iter().enumerate() {
+        let (p, r) = &types[*t as usize];
+        if r.len() > 1 {
+            return Err("functions with more than one result are not supported yet".into());
+        }
+        funcs.push(FnSig { name: name(Space::Func, i as u32), params: p.clone(), result: r.first().copied() });
+    }
+    let mut gvals = Vec::new();
+    for (i, g) in all_global_tys.iter().enumerate() {
+        if g.shared {
+            return Err("shared globals are not supported yet".into());
+        }
+        gvals.push((name(Space::Global, i as u32), Ty::from_val(val(g.content_type)?)));
     }
     let ctx = Ctx {
         funcs,
-        globals: gnames.iter().cloned().zip(gtys).collect(),
+        globals: gvals,
+        mt: instr::ModTypes { types: types.clone(), funcs: all_func_types.clone() },
+        names: names.clone(),
+        used_types: std::cell::Cell::new(false),
     };
-    for (k, body) in bodies.iter().enumerate() {
-        let idx = (imports.len() + k) as u32;
-        let names = local_names.get(&idx).unwrap_or(&no_names);
-        let f = decompile_func(&ctx, idx, body, names, gnamer.clone())?;
-        items.push(Item::Func(Func {
-            export: exports.get(&(0, idx)).cloned(),
-            ..f
-        }));
+    // Local names avoid every global name.
+    let mut gnamer = Namer::default();
+    for (n, _) in &ctx.globals {
+        gnamer.used.insert(n.clone());
     }
-    Ok(Module { items })
+
+    let ref_kind = |r: wasmparser::RefType| -> R<RefKind> {
+        if r == wasmparser::RefType::FUNCREF {
+            Ok(RefKind::Func)
+        } else if r == wasmparser::RefType::EXTERNREF {
+            Ok(RefKind::Extern)
+        } else {
+            Err(format!("reference type {r:?} is not supported yet"))
+        }
+    };
+    let table_item = |i: u32, t: &wasmparser::TableType, import: ImportFrom| -> R<Table> {
+        if t.table64 || t.shared {
+            return Err("64-bit and shared tables are not supported yet".into());
+        }
+        Ok(Table {
+            name: name(Space::Table, i),
+            export: prefix_export(1, i),
+            import,
+            elem: ref_kind(t.element_type)?,
+            min: t.initial,
+            max: t.maximum,
+        })
+    };
+    let memory_item = |i: u32, m: &wasmparser::MemoryType, import: ImportFrom| -> R<Memory> {
+        if m.memory64 || m.page_size_log2.is_some() {
+            return Err("64-bit memories and custom page sizes are not supported yet".into());
+        }
+        Ok(Memory {
+            name: name(Space::Memory, i),
+            export: prefix_export(0, i),
+            import,
+            min: m.initial,
+            max: m.maximum,
+            shared: m.shared,
+        })
+    };
+
+    let mut type_items = Vec::new();
+    let mut items = Vec::new();
+    let no_names = HashMap::new();
+    let (mut fi, mut ti, mut mi, mut gi) = (0u32, 0u32, 0u32, 0u32);
+    for (module, field, ty) in &imports {
+        let from = Some((module.clone(), field.clone()));
+        match ty {
+            TypeRef::Func(_) => {
+                let sig = &ctx.funcs[fi as usize];
+                let lnames = local_names.get(&fi).unwrap_or(&no_names);
+                let mut vnamer = gnamer.clone();
+                let params = sig
+                    .params
+                    .iter()
+                    .enumerate()
+                    .map(|(k, v)| Param {
+                        ty: Ty::from_val(*v),
+                        name: vnamer.fresh(lnames.get(&(k as u32)).map_or(&format!("p{k}"), |s| s)),
+                    })
+                    .collect();
+                items.push(Item::Import(Import {
+                    module: module.clone(),
+                    field: field.clone(),
+                    name: sig.name.clone(),
+                    ty: None,
+                    params,
+                    result: sig.result.map(Ty::from_val),
+                }));
+                fi += 1;
+            }
+            TypeRef::Table(t) => {
+                items.push(Item::Table(table_item(ti, t, from)?));
+                ti += 1;
+            }
+            TypeRef::Memory(m) => {
+                items.push(Item::Memory(memory_item(mi, m, from)?));
+                mi += 1;
+            }
+            TypeRef::Global(g) => {
+                let (n, t) = ctx.globals[gi as usize].clone();
+                items.push(Item::Global(Global {
+                    export: None,
+                    import: from,
+                    mutable: g.mutable,
+                    ty: t,
+                    name: n,
+                    init: None,
+                }));
+                gi += 1;
+            }
+            _ => unreachable!(),
+        }
+    }
+    for m in &memories {
+        items.push(Item::Memory(memory_item(mi, m, None)?));
+        mi += 1;
+    }
+    for t in &tables {
+        items.push(Item::Table(table_item(ti, t, None)?));
+        ti += 1;
+    }
+    for (_, init) in &globals {
+        let (n, t) = ctx.globals[gi as usize].clone();
+        let g = all_global_tys[gi as usize];
+        let init = const_expr(&ctx, init, t, &format!("global {n}"))?;
+        items.push(Item::Global(Global {
+            export: prefix_export(2, gi),
+            import: None,
+            mutable: g.mutable,
+            ty: t,
+            name: n,
+            init: Some(init),
+        }));
+        gi += 1;
+    }
+    if !prefix_exports {
+        for (n, k, i) in &exports {
+            let (kind, space) = match k {
+                ExternalKind::Func => (ExportKind::Func, Space::Func),
+                ExternalKind::Table => (ExportKind::Table, Space::Table),
+                ExternalKind::Memory => (ExportKind::Memory, Space::Memory),
+                ExternalKind::Global => (ExportKind::Global, Space::Global),
+                other => return Err(format!("{other:?} exports are not supported yet")),
+            };
+            items.push(Item::Export(Export { name: n.clone(), kind, target: name(space, *i) }));
+        }
+    }
+    let n_imp = imp_funcs.len();
+    let mut func_items = Vec::new();
+    for (k, body) in bodies.iter().enumerate() {
+        let idx = (n_imp + k) as u32;
+        let lnames = local_names.get(&idx).unwrap_or(&no_names);
+        let f = decompile_func(&ctx, idx, body, lnames, gnamer.clone())?;
+        func_items.push(Func { export: prefix_export(3, idx), ..f });
+    }
+    let mut elem_items = Vec::new();
+    for (k, el) in elems.iter().enumerate() {
+        let what = format!("elem {}", name(Space::Elem, k as u32));
+        let mode = match &el.kind {
+            wasmparser::ElementKind::Passive => ElemMode::Passive,
+            wasmparser::ElementKind::Declared => ElemMode::Declared,
+            wasmparser::ElementKind::Active { table_index, offset_expr } => {
+                let off = const_expr(&ctx, offset_expr, Ty::Int, &what)?;
+                ElemMode::Active {
+                    table: name(Space::Table, table_index.unwrap_or(0)),
+                    explicit: table_index.is_some(),
+                    offset: off,
+                }
+            }
+        };
+        let items_ = match &el.items {
+            wasmparser::ElementItems::Functions(r) => {
+                let mut fs = Vec::new();
+                for f in r.clone() {
+                    fs.push(name(Space::Func, f.map_err(e)?));
+                }
+                ElemItems::Funcs(fs)
+            }
+            wasmparser::ElementItems::Expressions(rt, r) => {
+                let mut es = Vec::new();
+                for x in r.clone() {
+                    es.push(elem_expr(&ctx, &x.map_err(e)?)?);
+                }
+                ElemItems::Exprs(ref_kind(*rt)?, es)
+            }
+        };
+        elem_items.push(Item::Elem(Elem { name: name(Space::Elem, k as u32), mode, items: items_ }));
+    }
+    let mut data_items = Vec::new();
+    for (k, d) in datas.iter().enumerate() {
+        let dname = name(Space::Data, k as u32);
+        let active = match &d.kind {
+            wasmparser::DataKind::Passive => None,
+            wasmparser::DataKind::Active { memory_index, offset_expr } => {
+                let off = const_expr(&ctx, offset_expr, Ty::Int, &format!("data {dname}"))?;
+                Some((name(Space::Memory, *memory_index), off))
+            }
+        };
+        data_items.push(Item::Data(Data { name: dname, active, bytes: d.data.to_vec() }));
+    }
+
+    // Type declarations, when instructions name types or the type section is
+    // not the one the compiler would write from the functions alone.
+    let mut default_types: Vec<&(Vec<Val>, Vec<Val>)> = Vec::new();
+    for t in &all_func_types {
+        let sig = &types[*t as usize];
+        if !default_types.contains(&sig) {
+            default_types.push(sig);
+        }
+    }
+    let declare = ctx.used_types.get() || default_types.len() != types.len()
+        || default_types.iter().zip(&types).any(|(a, b)| *a != b);
+    if declare {
+        for (k, (p, r)) in types.iter().enumerate() {
+            type_items.push(Item::Type(TypeDef {
+                name: name(Space::Type, k as u32),
+                params: p.iter().map(|v| Ty::from_val(*v)).collect(),
+                results: r.iter().map(|v| Ty::from_val(*v)).collect(),
+            }));
+        }
+        // A function names its type only when it is not the first equal one.
+        let first = |t: u32| types.iter().position(|x| *x == types[t as usize]).unwrap() as u32;
+        let mut fk = 0usize;
+        for it in items.iter_mut() {
+            if let Item::Import(i) = it {
+                let t = all_func_types[fk];
+                if first(t) != t {
+                    i.ty = Some(name(Space::Type, t));
+                }
+                fk += 1;
+            }
+        }
+        for (k, f) in func_items.iter_mut().enumerate() {
+            let t = all_func_types[n_imp + k];
+            if first(t) != t {
+                f.ty = Some(name(Space::Type, t));
+            }
+        }
+    }
+
+    let mut out = type_items;
+    out.extend(items);
+    out.extend(func_items.into_iter().map(Item::Func));
+    out.extend(elem_items);
+    out.extend(data_items);
+    if data_count {
+        out.push(Item::DataCount);
+    }
+    if let Some(s) = start {
+        out.push(Item::Start(name(Space::Func, s)));
+    }
+    Ok(Module { items: out })
+}
+
+/// A constant expression (a global's value, a segment offset) as source.
+fn const_expr(ctx: &Ctx, e: &wasmparser::ConstExpr, ty: Ty, what: &str) -> R<Expr> {
+    let mut d = FnDec {
+        ctx,
+        fname: what.to_string(),
+        vars: vec![],
+        result: Some(ty),
+        frames: vec![DFrame::new(DK::Func, String::new(), Some(ty))],
+        labels: 0,
+        done: None,
+        skip_depth: 0,
+        skipped: 0,
+    };
+    let mut r = e.get_operators_reader();
+    while !r.eof() {
+        let op = r.read().map_err(|e| format!("{what}: {e}"))?;
+        d.op(op)?;
+    }
+    let body = d.done.ok_or_else(|| format!("{what}: missing end"))?;
+    match (body.stmts.is_empty(), body.tail) {
+        (true, Some(t)) => Ok(*t),
+        _ => Err(format!("{what}: this constant expression is not supported yet")),
+    }
+}
+
+/// An element entry: `ref.func[f]()`, `ref.null[func]()` or a global.
+fn elem_expr(ctx: &Ctx, e: &wasmparser::ConstExpr) -> R<Expr> {
+    let mut r = e.get_operators_reader();
+    let op = r.read().map_err(|e| e.to_string())?;
+    let x = match op {
+        Operator::RefFunc { function_index } => Expr::Op {
+            name: "ref.func".into(),
+            imms: vec![Imm::Word(ctx.names[&(Space::Func, function_index)].clone())],
+            keys: vec![],
+            args: vec![],
+        },
+        Operator::RefNull { hty } => {
+            let k = match hty {
+                wasmparser::HeapType::FUNC => "func",
+                wasmparser::HeapType::EXTERN => "extern",
+                other => return Err(format!("ref.null {other:?} is not supported yet")),
+            };
+            Expr::Op { name: "ref.null".into(), imms: vec![Imm::Word(k.into())], keys: vec![], args: vec![] }
+        }
+        Operator::GlobalGet { global_index } => Expr::Var(ctx.globals[global_index as usize].0.clone()),
+        other => return Err(format!("element entry {other:?} is not supported yet")),
+    };
+    if !matches!(r.read().map_err(|e| e.to_string())?, Operator::End) {
+        return Err("element entries longer than one instruction are not supported yet".into());
+    }
+    Ok(x)
 }
 
 fn val(v: ValType) -> R<Val> {
@@ -382,6 +638,20 @@ struct FnSig {
 struct Ctx {
     funcs: Vec<FnSig>,
     globals: Vec<(String, Ty)>,
+    mt: instr::ModTypes,
+    /// The source name of every module item.
+    names: HashMap<(Space, u32), String>,
+    /// Set when an instruction names a type, so the types must be declared.
+    used_types: std::cell::Cell<bool>,
+}
+
+impl Ctx {
+    fn name_of(&self, s: Space, i: u32) -> Option<String> {
+        if s == Space::Type {
+            self.used_types.set(true);
+        }
+        self.names.get(&(s, i)).cloned()
+    }
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -522,6 +792,7 @@ fn decompile_func(
     Ok(Func {
         export: None,
         name: fname,
+        ty: None,
         params,
         result,
         locals,
@@ -909,47 +1180,31 @@ impl<'a> FnDec<'a> {
                         _ => Ty::Double,
                     };
                     self.push(lit, t);
-                } else if let Some(row) = instr::row_of(other) {
-                    let Some((_, imms, keys)) = instr::describe(other, row.align) else {
+                } else if let Some(sig) = instr::sig(other, &self.ctx.mt) {
+                    let name_of = |s: instr::Space, i: u32| self.ctx.name_of(s, i);
+                    let Some((name, imms, keys)) = instr::describe(other, &name_of) else {
                         return self.err(format!("instruction {other:?} is not supported yet"));
                     };
-                    let args = self.pop_n(row.params.len())?;
-                    let scalar = matches!(
-                        row.name.split('.').next(),
-                        Some("i32" | "i64" | "f32" | "f64")
-                    );
-                    if imms.is_empty()
-                        && keys.is_empty()
-                        && scalar
-                        && row.results.len() == 1
-                        && !row.mem
-                    {
-                        let (e, t) = simple_expr(row.name, row.results[0], args);
+                    let args = self.pop_n(sig.params.len())?;
+                    let scalar = matches!(name.split('.').next(), Some("i32" | "i64" | "f32" | "f64"));
+                    let mem = instr::row(name).is_some_and(|r| r.mem);
+                    if imms.is_empty() && keys.is_empty() && scalar && sig.results.len() == 1 && !mem {
+                        let (e, t) = simple_expr(name, sig.results[0], args);
                         self.push(e, t);
                     } else {
-                        if row.results.len() > 1 {
+                        if sig.results.len() > 1 {
                             return self.err(format!(
-                                "{} gives more than one value, which is not supported yet",
-                                row.name
+                                "{name} gives more than one value, which is not supported yet"
                             ));
                         }
                         let args = args.into_iter().map(|(e, t)| to_int(e, t)).collect();
-                        let ty = row.results.first().map(|v| {
-                            if instr::returns_bool(row.name) {
-                                Ty::Bool
-                            } else {
-                                Ty::from_val(*v)
-                            }
+                        let ty = sig.results.first().map(|v| {
+                            if instr::returns_bool(name) { Ty::Bool } else { Ty::from_val(*v) }
                         });
-                        self.produce(
-                            Expr::Op {
-                                name: row.name.into(),
-                                imms,
-                                keys,
-                                args,
-                            },
-                            ty,
-                        )?;
+                        self.produce(Expr::Op { name: name.into(), imms, keys, args }, ty)?;
+                        if sig.ends {
+                            self.top().dead = true;
+                        }
                     }
                 } else {
                     return self.err(format!("instruction {other:?} is not supported yet"));

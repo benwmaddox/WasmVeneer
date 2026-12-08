@@ -5,13 +5,35 @@ use crate::lexer::{Tok, Token, lex};
 
 pub fn parse(src: &str) -> Result<Module, String> {
     let toks = lex(src)?;
-    let mut p = Parser { toks, pos: 0 };
+    let mut p = Parser { toks, pos: 0, memories: 0, datas: 0, elems: 0 };
     p.module()
 }
 
 struct Parser {
     toks: Vec<Token>,
     pos: usize,
+    /// Counts for default names: memories `mem`, `mem1`; data `d0`; elements `e0`.
+    memories: u32,
+    datas: u32,
+    elems: u32,
+}
+
+/// The name an unnamed item gets: `mem`, `mem1`, ... or `d0`, `d1`, ...
+pub fn default_name(base: &str, k: u32) -> String {
+    match base {
+        "mem" | "tbl" if k == 0 => base.to_string(),
+        _ => format!("{base}{k}"),
+    }
+}
+
+fn export_kind(w: &str) -> Option<ExportKind> {
+    Some(match w {
+        "fn" => ExportKind::Func,
+        "table" => ExportKind::Table,
+        "memory" => ExportKind::Memory,
+        "global" => ExportKind::Global,
+        _ => return None,
+    })
 }
 
 const STMT_KEYWORDS: &[&str] = &[
@@ -117,6 +139,11 @@ impl Parser {
     }
 
     fn string(&mut self) -> R<String> {
+        let b = self.bytes()?;
+        String::from_utf8(b).or_else(|_| self.err("a name must be valid UTF-8"))
+    }
+
+    fn bytes(&mut self) -> R<Vec<u8>> {
         match self.peek().clone() {
             Tok::Str(s) => {
                 self.next();
@@ -169,6 +196,21 @@ impl Parser {
     }
 
     fn item(&mut self) -> R<Item> {
+        if self.is_kw("export") && matches!(self.peek_at(1), Tok::Str(_)) {
+            // `export "name" fn f;`: an export written apart from its item.
+            if let Tok::Ident(k) = self.peek_at(2).clone()
+                && let Some(kind) = export_kind(&k)
+                && matches!(self.peek_at(3), Tok::Ident(_))
+                && matches!(self.peek_at(4), Tok::Punct(";"))
+            {
+                self.next();
+                let name = self.string()?;
+                self.next();
+                let target = self.ident()?;
+                self.expect_punct(";")?;
+                return Ok(Item::Export(Export { name, kind, target }));
+            }
+        }
         let mut export: Option<Option<String>> = None;
         if self.eat_kw("export") {
             export = Some(if let Tok::Str(_) = self.peek() {
@@ -177,13 +219,25 @@ impl Parser {
                 None
             });
         }
+        let mut import: ImportFrom = None;
+        if self.is_kw("import") {
+            if export.is_some() {
+                return self.err("an import is exported with `export \"name\" fn f;` on its own line");
+            }
+            self.next();
+            let module = self.string()?;
+            let field = self.string()?;
+            import = Some((module, field));
+        }
+        let named = |e: Option<Option<String>>, name: &str| e.map(|e| e.unwrap_or_else(|| name.to_string()));
         if self.eat_kw("memory") {
-            let min = self.uint()?;
-            let max = if self.eat_punct(",") {
-                Some(self.uint()?)
-            } else {
-                None
+            let name = match self.peek() {
+                Tok::Ident(_) => self.ident()?,
+                _ => default_name("mem", self.memories),
             };
+            self.memories += 1;
+            let min = self.uint()?;
+            let max = if self.eat_punct(",") { Some(self.uint()?) } else { None };
             let shared = matches!(self.peek(), Tok::Ident(w) if w == "shared");
             if shared {
                 self.next();
@@ -192,90 +246,213 @@ impl Parser {
                 }
             }
             self.expect_punct(";")?;
-            let export = export.map(|e| e.unwrap_or_else(|| "memory".to_string()));
-            return Ok(Item::Memory(Memory {
-                export,
-                min,
-                max,
-                shared,
-            }));
+            let export = named(export, "memory");
+            return Ok(Item::Memory(Memory { name, export, import, min, max, shared }));
+        }
+        if self.eat_kw("table") {
+            let name = self.ident()?;
+            self.expect_punct(":")?;
+            let elem = self.ref_kind()?;
+            self.expect_punct("[")?;
+            let min = self.uint()?;
+            let max = if self.eat_punct(",") { Some(self.uint()?) } else { None };
+            self.expect_punct("]")?;
+            self.expect_punct(";")?;
+            let export = named(export, &name);
+            return Ok(Item::Table(Table { name, export, import, elem, min, max }));
         }
         if self.eat_kw("global") {
             let mutable = self.eat_kw("mut");
             let ty = self.ty()?;
             let name = self.ident()?;
-            self.expect_punct("=")?;
-            let init = self.expr()?;
-            self.expect_punct(";")?;
-            let export = export.map(|e| e.unwrap_or_else(|| name.clone()));
-            return Ok(Item::Global(Global {
-                export,
-                mutable,
-                ty,
-                name,
-                init,
-            }));
-        }
-        if self.is_kw("import") {
-            if export.is_some() {
-                return self.err("an import cannot be exported");
-            }
-            self.next();
-            let module = self.string()?;
-            let field = self.string()?;
-            self.expect_kw("fn")?;
-            let name = self.ident()?;
-            let params = self.params()?;
-            let result = if self.eat_punct(":") {
-                Some(self.ty()?)
-            } else {
+            let init = if import.is_some() {
                 None
+            } else {
+                self.expect_punct("=")?;
+                Some(self.expr()?)
             };
             self.expect_punct(";")?;
-            return Ok(Item::Import(Import {
-                module,
-                field,
-                name,
-                params,
-                result,
-            }));
+            let export = named(export, &name);
+            return Ok(Item::Global(Global { export, import, mutable, ty, name, init }));
         }
         if self.eat_kw("fn") {
             let name = self.ident()?;
             let params = self.params()?;
-            let result = if self.eat_punct(":") {
-                Some(self.ty()?)
-            } else {
-                None
-            };
+            let result = if self.eat_punct(":") { Some(self.ty()?) } else { None };
+            let ty = if self.eat_kw("as") { Some(self.ident()?) } else { None };
+            if let Some((module, field)) = import {
+                self.expect_punct(";")?;
+                return Ok(Item::Import(Import { module, field, name, ty, params, result }));
+            }
             self.expect_punct("{")?;
             let mut locals = Vec::new();
             while let Some(ty) = self.peek_ty() {
                 self.next();
                 let name = self.ident()?;
-                let init = if self.eat_punct("=") {
-                    Some(self.expr()?)
-                } else {
-                    None
-                };
+                let init = if self.eat_punct("=") { Some(self.expr()?) } else { None };
                 self.expect_punct(";")?;
                 locals.push(Local { ty, name, init });
             }
             let body = self.block_rest()?;
-            let export = export.map(|e| e.unwrap_or_else(|| name.clone()));
-            return Ok(Item::Func(Func {
-                export,
-                name,
-                params,
-                result,
-                locals,
-                body,
-            }));
+            let export = named(export, &name);
+            return Ok(Item::Func(Func { export, name, ty, params, result, locals, body }));
+        }
+        if import.is_some() {
+            return self.err(format!("expected fn, memory, table or global after import, found {}", describe(self.peek())));
+        }
+        if export.is_some() {
+            return self.err(format!("expected fn, memory, table or global after export, found {}", describe(self.peek())));
+        }
+        if self.eat_kw("type") {
+            let name = self.ident()?;
+            self.expect_punct("=")?;
+            self.expect_kw("fn")?;
+            self.expect_punct("(")?;
+            let mut params = Vec::new();
+            if !self.eat_punct(")") {
+                loop {
+                    params.push(self.ty()?);
+                    if self.eat_punct(")") {
+                        break;
+                    }
+                    self.expect_punct(",")?;
+                }
+            }
+            let mut results = Vec::new();
+            if self.eat_punct(":") {
+                if self.eat_punct("(") {
+                    if !self.eat_punct(")") {
+                        loop {
+                            results.push(self.ty()?);
+                            if self.eat_punct(")") {
+                                break;
+                            }
+                            self.expect_punct(",")?;
+                        }
+                    }
+                } else {
+                    results.push(self.ty()?);
+                }
+            }
+            self.expect_punct(";")?;
+            return Ok(Item::Type(TypeDef { name, params, results }));
+        }
+        if self.eat_kw("start") {
+            let f = self.ident()?;
+            self.expect_punct(";")?;
+            return Ok(Item::Start(f));
+        }
+        if self.eat_kw("data") {
+            if matches!(self.peek(), Tok::Ident(w) if w == "count") && matches!(self.peek_at(1), Tok::Punct(";")) {
+                self.next();
+                self.next();
+                return Ok(Item::DataCount);
+            }
+            let first = self.ident()?;
+            let (name, active) = if self.eat_punct("=") {
+                (first, None)
+            } else {
+                let (name, mem) = if matches!(self.peek(), Tok::Ident(_)) {
+                    (first, self.ident()?)
+                } else {
+                    (default_name("d", self.datas), first)
+                };
+                self.expect_punct("[")?;
+                let offset = self.expr()?;
+                self.expect_punct("]")?;
+                self.expect_punct("=")?;
+                (name, Some((mem, offset)))
+            };
+            self.datas += 1;
+            let mut bytes = self.bytes()?;
+            while let Tok::Str(_) = self.peek() {
+                bytes.extend(self.bytes()?);
+            }
+            self.expect_punct(";")?;
+            return Ok(Item::Data(Data { name, active, bytes }));
+        }
+        if self.eat_kw("elem") {
+            let k = self.elems;
+            self.elems += 1;
+            let (name, mode) = if self.eat_kw("declare") {
+                self.expect_punct("=")?;
+                (default_name("e", k), ElemMode::Declared)
+            } else {
+                // [name] [table] tbl[offset], or name alone for a passive segment.
+                let mut name = None;
+                if !self.is_kw("table") {
+                    let first = self.ident()?;
+                    if self.eat_punct("=") {
+                        let items = self.elem_items()?;
+                        self.expect_punct(";")?;
+                        return Ok(Item::Elem(Elem { name: first, mode: ElemMode::Passive, items }));
+                    }
+                    if matches!(self.peek(), Tok::Punct("[")) {
+                        self.pos -= 1;
+                    } else {
+                        name = Some(first);
+                    }
+                }
+                let explicit = self.eat_kw("table");
+                let table = self.ident()?;
+                self.expect_punct("[")?;
+                let offset = self.expr()?;
+                self.expect_punct("]")?;
+                self.expect_punct("=")?;
+                (name.unwrap_or_else(|| default_name("e", k)), ElemMode::Active { table, explicit, offset })
+            };
+            let items = self.elem_items()?;
+            self.expect_punct(";")?;
+            return Ok(Item::Elem(Elem { name, mode, items }));
         }
         self.err(format!(
-            "expected fn, import, memory or global, found {}",
+            "expected fn, import, memory, table, global, type, data, elem or start, found {}",
             describe(self.peek())
         ))
+    }
+
+    fn elem_items(&mut self) -> R<ElemItems> {
+        Ok(if self.eat_punct("[") {
+                let mut fs = Vec::new();
+                if !self.eat_punct("]") {
+                    loop {
+                        fs.push(self.ident()?);
+                        if self.eat_punct("]") {
+                            break;
+                        }
+                        self.expect_punct(",")?;
+                    }
+                }
+                ElemItems::Funcs(fs)
+            } else {
+                let kind = self.ref_kind()?;
+                self.expect_punct("[")?;
+                let mut es = Vec::new();
+                if !self.eat_punct("]") {
+                    loop {
+                        es.push(self.expr()?);
+                        if self.eat_punct("]") {
+                            break;
+                        }
+                        self.expect_punct(",")?;
+                    }
+                }
+                ElemItems::Exprs(kind, es)
+            })
+    }
+
+    fn ref_kind(&mut self) -> R<RefKind> {
+        match self.peek().clone() {
+            Tok::Ident(w) if w == "funcref" => {
+                self.next();
+                Ok(RefKind::Func)
+            }
+            Tok::Ident(w) if w == "externref" => {
+                self.next();
+                Ok(RefKind::Extern)
+            }
+            t => self.err(format!("expected funcref or externref, found {}", describe(&t))),
+        }
     }
 
     fn params(&mut self) -> R<Vec<Param>> {
@@ -588,7 +765,11 @@ impl Parser {
             });
         }
         match self.peek().clone() {
-            Tok::Ident(name) if name.contains('.') || name == "select" => {
+            Tok::Ident(name)
+                if name.contains('.')
+                    || name == "select"
+                    || matches!(self.peek_at(1), Tok::Punct("[")) =>
+            {
                 self.next();
                 let (imms, keys) = if self.eat_punct("[") {
                     self.immediates()?
@@ -640,9 +821,9 @@ impl Parser {
 
     /// The inside of `[...]` after an instruction name: positional immediates
     /// (numbers or words) and named ones such as `offset=16`.
-    fn immediates(&mut self) -> R<(Vec<Imm>, Vec<(String, u64)>)> {
+    fn immediates(&mut self) -> R<(Vec<Imm>, Vec<(String, Imm)>)> {
         let mut imms = Vec::new();
-        let mut keys: Vec<(String, u64)> = Vec::new();
+        let mut keys: Vec<(String, Imm)> = Vec::new();
         if self.eat_punct("]") {
             return Ok((imms, keys));
         }
@@ -652,13 +833,19 @@ impl Parser {
                 Tok::Ident(key) if matches!(self.peek_at(1), Tok::Punct("=")) && !neg => {
                     self.next();
                     self.next();
-                    let v = self.uint()?;
+                    let v = match self.peek().clone() {
+                        Tok::Ident(w) => {
+                            self.next();
+                            Imm::Word(w)
+                        }
+                        _ => Imm::Num(self.uint()? as i128),
+                    };
                     if !matches!(
                         key.as_str(),
-                        "offset" | "align" | "mem" | "dst_mem" | "src_mem"
+                        "offset" | "align" | "mem" | "dst_mem" | "src_mem" | "table" | "dst_table" | "src_table"
                     ) {
                         return self.err(format!(
-                            "unknown option '{key}=' (use offset, align, mem, dst_mem or src_mem)"
+                            "unknown option '{key}=' (use offset, align, mem, dst_mem, src_mem, table, dst_table or src_table)"
                         ));
                     }
                     if keys.iter().any(|(k, _)| *k == key) {
@@ -723,6 +910,12 @@ pub fn is_keyword(s: &str) -> bool {
             "fn" | "import"
                 | "export"
                 | "memory"
+                | "table"
+                | "type"
+                | "data"
+                | "elem"
+                | "start"
+                | "declare"
                 | "global"
                 | "mut"
                 | "if"
@@ -740,7 +933,7 @@ fn describe(t: &Tok) -> String {
     match t {
         Tok::Ident(s) => format!("'{s}'"),
         Tok::Num { text, .. } => format!("number {text}"),
-        Tok::Str(s) => format!("string \"{s}\""),
+        Tok::Str(s) => format!("string \"{}\"", String::from_utf8_lossy(s)),
         Tok::Label(s) => format!("label '{s}"),
         Tok::Punct(p) => format!("'{p}'"),
         Tok::Eof => "end of file".to_string(),

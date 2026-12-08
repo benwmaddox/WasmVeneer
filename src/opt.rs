@@ -775,14 +775,61 @@ fn rename_expr(
 // Tree shaking
 
 fn shake(m: &mut Module) {
-    let exported_any = m.items.iter().any(|i| match i {
-        Item::Func(f) => f.export.is_some(),
-        Item::Global(g) => g.export.is_some(),
-        Item::Memory(mm) => mm.export.is_some(),
-        Item::Import(_) => false,
-    });
-    if !exported_any {
-        // With nothing exported, nothing is reachable; keep the module as written.
+    // Roots: exports, the start function, table entries and anything a
+    // constant expression names. Without any, keep the module as written.
+    let mut roots: Vec<String> = Vec::new();
+    let mut root_globals: HashSet<String> = HashSet::new();
+    let mut const_exprs: Vec<&Expr> = Vec::new();
+    for i in &m.items {
+        match i {
+            Item::Func(f) if f.export.is_some() => roots.push(f.name.clone()),
+            Item::Global(g) => {
+                if g.export.is_some() || g.import.is_some() {
+                    root_globals.insert(g.name.clone());
+                }
+                const_exprs.extend(g.init.iter());
+            }
+            Item::Export(e) => match e.kind {
+                ExportKind::Func => roots.push(e.target.clone()),
+                ExportKind::Global => {
+                    root_globals.insert(e.target.clone());
+                }
+                _ => {}
+            },
+            Item::Start(f) => roots.push(f.clone()),
+            Item::Elem(e) => {
+                if let ElemMode::Active { offset, .. } = &e.mode {
+                    const_exprs.push(offset);
+                }
+                match &e.items {
+                    ElemItems::Funcs(fs) => roots.extend(fs.iter().cloned()),
+                    ElemItems::Exprs(_, es) => const_exprs.extend(es.iter()),
+                }
+            }
+            Item::Data(d) => const_exprs.extend(d.active.iter().map(|(_, off)| off)),
+            _ => {}
+        }
+    }
+    let names_in = |e: &Expr, out: &mut Vec<String>| {
+        walk_expr(e, &mut |n| match n {
+            Node::Expr(Expr::Var(x)) => out.push(x.clone()),
+            Node::Expr(Expr::Op { imms, .. }) => {
+                for i in imms {
+                    if let Imm::Word(w) = i {
+                        out.push(w.clone());
+                    }
+                }
+            }
+            _ => {}
+        });
+    };
+    let mut const_names = Vec::new();
+    for e in &const_exprs {
+        names_in(e, &mut const_names);
+    }
+    roots.extend(const_names.iter().cloned());
+    root_globals.extend(const_names.iter().cloned());
+    if roots.is_empty() && root_globals.is_empty() {
         return;
     }
     let funcs: HashMap<&String, &Func> = m
@@ -793,24 +840,32 @@ fn shake(m: &mut Module) {
             _ => None,
         })
         .collect();
-    let mut live: HashSet<String> = HashSet::new();
-    let mut work: Vec<String> = funcs
-        .values()
-        .filter(|f| f.export.is_some())
-        .map(|f| f.name.clone())
-        .collect();
-    live.extend(work.iter().cloned());
+    let mut live: HashSet<String> = roots.iter().cloned().collect();
+    let mut work: Vec<String> = roots;
     while let Some(n) = work.pop() {
         if let Some(f) = funcs.get(&n) {
-            for c in calls(f) {
+            let mut named = calls(f).into_iter().collect::<Vec<_>>();
+            // Functions named in immediates, such as return_call[f].
+            walk_func(f, &mut |node| {
+                if let Node::Expr(Expr::Op { imms, .. }) = node {
+                    for i in imms {
+                        if let Imm::Word(w) = i {
+                            named.push(w.clone());
+                        }
+                    }
+                }
+            });
+            for c in named {
                 if live.insert(c.clone()) {
                     work.push(c);
                 }
             }
         }
     }
-    let mut live_globals = HashSet::new();
-    let mut uses_memory = false;
+    let mut live_globals = root_globals;
+    let mut uses_memory = m.items.iter().any(|i| {
+        matches!(i, Item::Data(_)) || matches!(i, Item::Export(e) if e.kind == ExportKind::Memory)
+    });
     for n in &live {
         if let Some(f) = funcs.get(n) {
             live_globals.extend(global_uses(f));
@@ -826,7 +881,8 @@ fn shake(m: &mut Module) {
     m.items.retain(|i| match i {
         Item::Func(f) => live.contains(&f.name),
         Item::Import(im) => live.contains(&im.name),
-        Item::Global(g) => g.export.is_some() || live_globals.contains(&g.name),
-        Item::Memory(mm) => mm.export.is_some() || uses_memory,
+        Item::Global(g) => g.export.is_some() || g.import.is_some() || live_globals.contains(&g.name),
+        Item::Memory(mm) => mm.export.is_some() || mm.import.is_some() || uses_memory,
+        _ => true,
     });
 }
