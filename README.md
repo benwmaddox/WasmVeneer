@@ -69,6 +69,21 @@ export fn sum(int n) : int {
 Raw wasm structure is available too:
 `block 'L : int { ... br 'L value; ... }`, `loop 'L { ... }`, `br_if 'L c;`,
 `br_table ['a, 'b] 'default index;`, `unreachable;`, `nop;`, `(x := e)` (local.tee).
+Branches can carry values: `br_if 'L v if c` gives `v` when it does not jump, and
+`br_table ['a] 'b v, index;`. An `if` takes a label when a branch targets it
+(`if 'L c { ... }`), and `'fn` is the function body (`br 'fn v;`).
+
+**Stack values**: `let s = e;` keeps a value on the wasm stack, with no local.
+It is used once, in the order it was made, before other code in its statement:
+
+```
+let more = n > 9;   // computed first
+n = n / 10;         // then n changes
+br_if 'again more;  // then the earlier result is used
+```
+
+That is how optimizers such as wasm-opt shape code, so decompiled output uses it.
+The compiler refuses a `let` used twice, out of order, never, or inside a nested block.
 
 **Module items**:
 

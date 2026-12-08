@@ -9,7 +9,7 @@ use crate::instr;
 use crate::instr::Space;
 use crate::parser::default_name;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use wasm_encoder::{
     BlockType, CodeSection, ConstExpr, DataCountSection, DataSection, ElementSection, Elements,
     EntityType, ExportKind as WExportKind, ExportSection, Function, FunctionSection, GlobalSection,
@@ -21,7 +21,17 @@ use wasm_encoder::{
 type R<T> = Result<T, String>;
 
 pub fn compile(m: &Module) -> R<Vec<u8>> {
-    let bytes = Compiler::default().module(m)?;
+    compile_with(m, false)
+}
+
+/// `temps_as_locals` stores each `let` value in a local of its own, for the
+/// optimizer, whose rewrites may move or drop a use of one.
+pub fn compile_with(m: &Module, temps_as_locals: bool) -> R<Vec<u8>> {
+    let c = Compiler {
+        temps_as_locals,
+        ..Compiler::default()
+    };
+    let bytes = c.module(m)?;
     // Catch anything the type pass missed with wasm's own rules.
     wasmparser::Validator::new()
         .validate_all(&bytes)
@@ -95,6 +105,7 @@ struct Compiler {
     mt: instr::ModTypes,
     /// Set when a function uses memory.init or data.drop, which need the data count section.
     uses_data_count: std::cell::Cell<bool>,
+    temps_as_locals: bool,
 }
 
 fn sig_of(params: &[Ty], results: &[Ty]) -> (Vec<Val>, Vec<Val>) {
@@ -768,6 +779,15 @@ struct FnCompiler<'a> {
     result: Option<Ty>,
     frames: Vec<Frame>,
     out: Vec<I<'static>>,
+    /// `let` values: each one's type, and its local when they are lowered to locals.
+    temps: HashMap<String, (Ty, Option<u32>)>,
+    extra_locals: Vec<Ty>,
+    used_temps: HashSet<String>,
+    /// `let` values on the stack in the current block, bottom first.
+    pending: Vec<String>,
+    /// Where the current statement's code starts, and which pending values it used.
+    stmt_out: usize,
+    stmt_uses: Vec<usize>,
 }
 
 impl<'a> FnCompiler<'a> {
@@ -780,6 +800,12 @@ impl<'a> FnCompiler<'a> {
             result: None,
             frames: vec![],
             out: vec![],
+            temps: HashMap::new(),
+            extra_locals: vec![],
+            used_temps: HashSet::new(),
+            pending: vec![],
+            stmt_out: 0,
+            stmt_uses: vec![],
         }
     }
 
@@ -802,7 +828,143 @@ impl<'a> FnCompiler<'a> {
             result: f.result,
             frames: vec![],
             out: vec![],
+            temps: HashMap::new(),
+            extra_locals: vec![],
+            used_temps: HashSet::new(),
+            pending: vec![],
+            stmt_out: 0,
+            stmt_uses: vec![],
         })
+    }
+
+    /// Finds every `let` in source order and works out its type.
+    fn collect_temps(&mut self, b: &Block) -> R<()> {
+        for s in &b.stmts {
+            match s {
+                Stmt::Let(n, e) => {
+                    self.temps_in_expr(e)?;
+                    if self.vars.contains_key(n) || self.temps.contains_key(n) {
+                        return self.err(format!("'{n}' is declared twice"));
+                    }
+                    let Some(t) = self.infer(e)? else {
+                        return self.err(format!("let {n}: the expression gives no value"));
+                    };
+                    let local = if self.m.temps_as_locals {
+                        let i = (self.vars.len() + self.extra_locals.len()) as u32;
+                        self.extra_locals.push(t);
+                        Some(i)
+                    } else {
+                        None
+                    };
+                    self.temps.insert(n.clone(), (t, local));
+                }
+                Stmt::Expr(e) | Stmt::Assign(_, e) | Stmt::BrIf(_, e) => self.temps_in_expr(e)?,
+                Stmt::BrTable(_, _, v, e) => {
+                    if let Some(v) = v {
+                        self.temps_in_expr(v)?;
+                    }
+                    self.temps_in_expr(e)?;
+                }
+                Stmt::Return(Some(e)) | Stmt::Br(_, Some(e)) => self.temps_in_expr(e)?,
+                Stmt::While { cond, body, .. } => {
+                    self.temps_in_expr(cond)?;
+                    self.collect_temps(body)?;
+                }
+                Stmt::Return(None)
+                | Stmt::Br(_, None)
+                | Stmt::Break(_)
+                | Stmt::Continue(_)
+                | Stmt::Unreachable
+                | Stmt::Nop
+                | Stmt::Comment(_) => {}
+            }
+        }
+        if let Some(t) = &b.tail {
+            self.temps_in_expr(t)?;
+        }
+        Ok(())
+    }
+
+    fn temps_in_expr(&mut self, e: &Expr) -> R<()> {
+        match e {
+            Expr::Lit(..) | Expr::Var(_) => Ok(()),
+            Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Tee(_, x) => self.temps_in_expr(x),
+            Expr::Binary(_, a, b) => {
+                self.temps_in_expr(a)?;
+                self.temps_in_expr(b)
+            }
+            Expr::Call(_, args) | Expr::Op { args, .. } => {
+                args.iter().try_for_each(|a| self.temps_in_expr(a))
+            }
+            Expr::BrIf { value, cond, .. } => {
+                self.temps_in_expr(value)?;
+                self.temps_in_expr(cond)
+            }
+            Expr::If {
+                cond, then, els, ..
+            } => {
+                self.temps_in_expr(cond)?;
+                self.collect_temps(then)?;
+                if let Some(b) = els {
+                    self.collect_temps(b)?;
+                }
+                Ok(())
+            }
+            Expr::Block { body, .. } | Expr::Loop { body, .. } => self.collect_temps(body),
+        }
+    }
+
+    /// A use of a `let` value: nothing to emit, but it must be the next value
+    /// on the stack, before any other code in the statement.
+    fn use_temp(&mut self, n: &str) -> R<Option<Ty>> {
+        let (t, local) = self.temps[n];
+        if let Some(i) = local {
+            self.out.push(I::LocalGet(i));
+            return Ok(Some(t));
+        }
+        if !self.used_temps.insert(n.to_string()) {
+            return self.err(format!(
+                "'{n}' is used twice; a `let` value is used exactly once"
+            ));
+        }
+        let Some(i) = self.pending.iter().position(|p| p == n) else {
+            return self.err(format!(
+                "'{n}' is not on the stack here; a `let` value can't be used inside a nested block"
+            ));
+        };
+        if self.out.len() != self.stmt_out {
+            return self.err(format!(
+                "'{n}' is used after other code in the same statement; `let` values must come first"
+            ));
+        }
+        if let Some(&last) = self.stmt_uses.last()
+            && i != last + 1
+        {
+            return self.err(format!(
+                "'{n}' is used out of order; `let` values are used in the order they were made"
+            ));
+        }
+        self.stmt_uses.push(i);
+        Ok(Some(t))
+    }
+
+    /// Runs one statement (or a block's final value) with the `let` checks around it.
+    fn checked<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let saved = (self.stmt_out, std::mem::take(&mut self.stmt_uses));
+        self.stmt_out = self.out.len();
+        let r = f(self)?;
+        if let (Some(&first), Some(&last)) = (self.stmt_uses.first(), self.stmt_uses.last()) {
+            if last + 1 != self.pending.len() {
+                return self.err(format!(
+                    "'{}' is still on the stack above '{}'; use `let` values from the top down",
+                    self.pending[last + 1],
+                    self.pending[last]
+                ));
+            }
+            self.pending.truncate(first);
+        }
+        (self.stmt_out, self.stmt_uses) = saved;
+        Ok(r)
     }
 
     fn err<T>(&self, msg: impl AsRef<str>) -> R<T> {
@@ -810,6 +972,7 @@ impl<'a> FnCompiler<'a> {
     }
 
     fn run(mut self, f: &Func) -> R<Function> {
+        self.collect_temps(&f.body)?;
         for l in &f.locals {
             if let Some(init) = &l.init {
                 self.emit_as(init, l.ty)?;
@@ -826,8 +989,13 @@ impl<'a> FnCompiler<'a> {
         self.frames.pop();
 
         let mut runs: Vec<(u32, ValType)> = Vec::new();
-        for l in &f.locals {
-            let v = val_type(l.ty.val());
+        for t in f
+            .locals
+            .iter()
+            .map(|l| l.ty)
+            .chain(self.extra_locals.iter().copied())
+        {
+            let v = val_type(t.val());
             match runs.last_mut() {
                 Some((n, t)) if *t == v => *n += 1,
                 _ => runs.push((1, v)),
@@ -843,6 +1011,11 @@ impl<'a> FnCompiler<'a> {
 
     /// (is local, index, type, mutable)
     fn var(&self, name: &str) -> R<(bool, u32, Ty, bool)> {
+        if self.temps.contains_key(name) {
+            return self.err(format!(
+                "'{name}' is a `let` value on the stack; it can't be assigned"
+            ));
+        }
         if let Some((i, t)) = self.vars.get(name) {
             return Ok((true, *i, *t, true));
         }
@@ -858,6 +1031,7 @@ impl<'a> FnCompiler<'a> {
     fn infer(&self, e: &Expr) -> R<Option<Ty>> {
         Ok(match e {
             Expr::Lit(v, s) => Some(v.ty(*s)),
+            Expr::Var(n) if self.temps.contains_key(n) => Some(self.temps[n].0),
             Expr::Var(n) | Expr::Tee(n, _) => Some(self.var(n)?.2),
             Expr::Unary(UnOp::Neg, x) => self.infer(x)?,
             Expr::Unary(UnOp::Not, _) => Some(Ty::Bool),
@@ -1008,6 +1182,7 @@ impl<'a> FnCompiler<'a> {
                 self.out.push(i);
                 Ok(Some(t))
             }
+            Expr::Var(n) if self.temps.contains_key(n) => self.use_temp(n),
             Expr::Var(n) => {
                 let (local, i, t, _) = self.var(n)?;
                 self.out.push(if local {
@@ -1278,19 +1453,63 @@ impl<'a> FnCompiler<'a> {
 
     /// Emits a block's statements, then its tail as a value of type `want`.
     fn block(&mut self, b: &Block, want: Option<Ty>) -> R<()> {
+        // `let` values never cross into a block or out of it.
+        let outer = std::mem::take(&mut self.pending);
         for s in &b.stmts {
-            self.stmt(s)?;
+            self.checked(|c| c.stmt(s))?;
+            if let Stmt::Let(n, _) = s
+                && self.temps[n].1.is_none()
+            {
+                self.pending.push(n.clone());
+            }
         }
-        match (&b.tail, want) {
-            (Some(t), Some(ty)) => self.emit_as(t, ty),
+        self.checked(|c| match (&b.tail, want) {
+            (Some(t), Some(ty)) => c.emit_as(t, ty),
             (Some(t), None) => {
-                if self.emit(t)?.is_some() {
-                    self.out.push(I::Drop);
+                if c.emit(t)?.is_some() {
+                    c.out.push(I::Drop);
                 }
                 Ok(())
             }
             (None, _) => Ok(()),
+        })?;
+        // Values left on the stack are fine only where the end can't be reached.
+        let last = b
+            .stmts
+            .iter()
+            .rev()
+            .find(|s| !matches!(s, Stmt::Comment(_)));
+        // Instructions such as return_call leave the block too.
+        let op_leaves = match last {
+            Some(Stmt::Expr(Expr::Op {
+                name, imms, keys, ..
+            })) => self
+                .build_op(name, imms, keys)
+                .is_ok_and(|(_, sig)| sig.ends),
+            _ => false,
+        };
+        let jumps_away = b.tail.is_none()
+            && (op_leaves
+                || matches!(
+                    last,
+                    Some(
+                        Stmt::Br(..)
+                            | Stmt::BrTable(..)
+                            | Stmt::Return(_)
+                            | Stmt::Unreachable
+                            | Stmt::Break(_)
+                            | Stmt::Continue(_)
+                    )
+                ));
+        if let Some(n) = self.pending.first()
+            && !jumps_away
+        {
+            return self.err(format!(
+                "'{n}' is never used; a `let` value must be used once"
+            ));
         }
+        self.pending = outer;
+        Ok(())
     }
 
     fn find_frame(&self, pred: impl Fn(&Frame) -> bool, what: &str) -> R<(u32, Option<Ty>, Kind)> {
@@ -1314,6 +1533,13 @@ impl<'a> FnCompiler<'a> {
 
     fn stmt(&mut self, s: &Stmt) -> R<()> {
         match s {
+            Stmt::Let(n, e) => {
+                let t = self.temps[n].0;
+                self.emit_as(e, t)?;
+                if let Some(i) = self.temps[n].1 {
+                    self.out.push(I::LocalSet(i));
+                }
+            }
             Stmt::Expr(e) => {
                 if self.emit(e)?.is_some() {
                     self.out.push(I::Drop);

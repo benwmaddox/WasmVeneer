@@ -89,5 +89,16 @@ Done:
 
 Spec suite: 1903 of 2570 valid modules round-trip (74.0%), 144 of 278 files fully.
 
-Still to do in phase 2: multiple results and block params; `br`/`br_if`/`br_table` carrying values;
-`br` to the function body or an `if`; tables with an initial value; custom sections (dropped now).
+Then:
+- Branches carry values (`br_if 'L v if c`, `br_table [...] 'L v, i;`), ifs take labels, and
+  `'fn` names the function body.
+- Code that is not tree-shaped: `let s = e;` names a value left on the wasm stack (no local).
+  The compiler checks each is used once, in stack order; the optimizer lowers them to locals.
+  This answers the open question above without `asm {}`. Ben may want a different keyword.
+- Both wasm-opt builds of the parse_http_date entry round-trip to identical bytes.
+
+Spec suite: 1922 of 2570 (74.8%), 155 of 278 files fully. Most of the 40 that decompile but come
+back different drop dead code after a jump on purpose; 18 use the compact-imports proposal encoding.
+
+Still to do in phase 2: multiple results and block params; tables with an initial value; custom
+sections (dropped now); keeping dead code when an exact round trip is wanted.

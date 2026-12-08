@@ -50,9 +50,11 @@ fn walk_block<'a>(b: &'a Block, f: &mut dyn FnMut(Node<'a>)) {
 fn walk_stmt<'a>(s: &'a Stmt, f: &mut dyn FnMut(Node<'a>)) {
     f(Node::Stmt(s));
     match s {
-        Stmt::Expr(e) | Stmt::Assign(_, e) | Stmt::BrIf(_, e) | Stmt::BrTable(_, _, None, e) => {
-            walk_expr(e, f)
-        }
+        Stmt::Expr(e)
+        | Stmt::Assign(_, e)
+        | Stmt::Let(_, e)
+        | Stmt::BrIf(_, e)
+        | Stmt::BrTable(_, _, None, e) => walk_expr(e, f),
         Stmt::Return(Some(e)) | Stmt::Br(_, Some(e)) => walk_expr(e, f),
         Stmt::BrTable(_, _, Some(v), e) => {
             walk_expr(v, f);
@@ -118,6 +120,17 @@ fn size(func: &Func) -> usize {
     n
 }
 
+/// True when a function keeps values on the stack with `let`; those are not inlined.
+fn has_let(func: &Func) -> bool {
+    let mut found = false;
+    walk_func(func, &mut |n| {
+        if let Node::Stmt(Stmt::Let(..)) = n {
+            found = true;
+        }
+    });
+    found
+}
+
 /// Names a function reads or writes that are not its own params or locals.
 fn global_uses(func: &Func) -> HashSet<String> {
     let own: HashSet<&String> = func
@@ -126,13 +139,19 @@ fn global_uses(func: &Func) -> HashSet<String> {
         .map(|p| &p.name)
         .chain(func.locals.iter().map(|l| &l.name))
         .collect();
+    let mut lets = HashSet::new();
+    walk_func(func, &mut |n| {
+        if let Node::Stmt(Stmt::Let(x, _)) = n {
+            lets.insert(x.clone());
+        }
+    });
     let mut out = HashSet::new();
     walk_func(func, &mut |n| {
         let name = match n {
             Node::Expr(Expr::Var(x) | Expr::Tee(x, _)) | Node::Stmt(Stmt::Assign(x, _)) => x,
             _ => return,
         };
-        if !own.contains(name) {
+        if !own.contains(name) && !lets.contains(name) {
             out.insert(name.clone());
         }
     });
@@ -385,9 +404,11 @@ fn fold_block(b: &mut Block) {
 
 fn fold_stmt(s: &mut Stmt) {
     match s {
-        Stmt::Expr(e) | Stmt::Assign(_, e) | Stmt::BrIf(_, e) | Stmt::BrTable(_, _, None, e) => {
-            fold_expr(e)
-        }
+        Stmt::Expr(e)
+        | Stmt::Assign(_, e)
+        | Stmt::Let(_, e)
+        | Stmt::BrIf(_, e)
+        | Stmt::BrTable(_, _, None, e) => fold_expr(e),
         Stmt::Return(Some(e)) | Stmt::Br(_, Some(e)) => fold_expr(e),
         Stmt::While { cond, body, .. } => {
             fold_expr(cond);
@@ -449,6 +470,7 @@ fn inline(m: &mut Module) {
             .iter()
             .filter(|(n, f)| {
                 !recursive(n)
+                    && !has_let(f)
                     && (size(f) <= INLINE_SIZE
                         || (count.get(n.as_str()) == Some(&1) && f.export.is_none()))
             })
@@ -531,6 +553,7 @@ impl Inliner<'_> {
             match s {
                 Stmt::Expr(e)
                 | Stmt::Assign(_, e)
+                | Stmt::Let(_, e)
                 | Stmt::BrIf(_, e)
                 | Stmt::BrTable(_, _, None, e) => self.expr(e, in_loop),
                 Stmt::Return(Some(e)) | Stmt::Br(_, Some(e)) => self.expr(e, in_loop),
@@ -736,7 +759,7 @@ fn rename_block(
     for s in &mut b.stmts {
         match s {
             Stmt::Expr(e) => rename_expr(e, vars, labels, ret),
-            Stmt::Assign(n, e) => {
+            Stmt::Assign(n, e) | Stmt::Let(n, e) => {
                 var_name(vars, n);
                 rename_expr(e, vars, labels, ret);
             }

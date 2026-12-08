@@ -33,7 +33,8 @@ pub fn compile_source(src: &str, mode: Mode) -> Result<Vec<u8>, String> {
         Mode::Optimize => {
             let mut m = m;
             opt::optimize(&mut m);
-            compile::compile(&m).map_err(|e| format!("internal error in the optimizer: {e}"))
+            compile::compile_with(&m, true)
+                .map_err(|e| format!("internal error in the optimizer: {e}"))
         }
     }
 }

@@ -289,6 +289,9 @@ pub const FN_LABEL: &str = "fn";
 pub enum Stmt {
     Expr(Expr),
     Assign(String, Expr),
+    /// `let s = e;`: a value left on the wasm stack, with no local behind it.
+    /// It is used exactly once, and values are used in the order they were made.
+    Let(String, Expr),
     While {
         label: Option<String>,
         cond: Expr,

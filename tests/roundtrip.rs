@@ -563,3 +563,66 @@ fn immediate_errors_are_clear() {
         assert!(e.contains(want), "{src}\n  wanted: {want}\n  got:    {e}");
     }
 }
+
+#[test]
+fn let_values_stay_on_the_stack() {
+    // wasm-opt's shape: the loop test is computed, then n changes, then the test is used.
+    let src = r#"
+        export fn digits(int n) : int {
+          int count;
+          loop 'again {
+            let more = n > 9;
+            n = n / 10;
+            count = count + 1;
+            br_if 'again more;
+          }
+          count
+        }
+        export fn sub(int a, int b) : int {
+          let x = a;
+          let y = b;
+          nop;
+          x - y
+        }
+    "#;
+    let exact = compile(src);
+    let wat = wat_of(&exact);
+    assert!(
+        !wat.contains("local.tee"),
+        "a let must not use a local:\n{wat}"
+    );
+    assert_eq!(
+        wat.matches("(local ").count(),
+        1,
+        "only count is a local:\n{wat}"
+    );
+    check_roundtrip(&exact, |b| strip_custom(b), "let example");
+    for wasm in [exact, compile_opt(src)] {
+        let (mut s, i) = instance(&wasm);
+        assert_eq!(call!(s, i, "digits", (i32) -> i32, (0,)), 1);
+        assert_eq!(call!(s, i, "digits", (i32) -> i32, (12345,)), 5);
+        assert_eq!(call!(s, i, "sub", (i32, i32) -> i32, (10, 3)), 7);
+    }
+}
+
+#[test]
+fn let_values_used_wrongly_are_refused() {
+    let wrap = |body: &str| format!("fn f(int a, int b) : int {{ {body} }}");
+    let cases = [
+        // Swapped: the bytes would be the same as x - y, so this must not compile.
+        ("let x = a; let y = b; nop; y - x", "used out of order"),
+        ("let x = a; nop; x + x", "used twice"),
+        ("let x = a; nop; b", "never used"),
+        (
+            "let x = a; nop; block 'L : int { x }",
+            "can't be used inside a nested block",
+        ),
+        ("let x = a; nop; b + x", "after other code"),
+        ("let x = a; let y = b; nop; x", "still on the stack above"),
+        ("let x = a; x = 1; b", "can't be assigned"),
+    ];
+    for (body, want) in cases {
+        let e = compile_err(&wrap(body));
+        assert!(e.contains(want), "{body}: expected '{want}' in: {e}");
+    }
+}

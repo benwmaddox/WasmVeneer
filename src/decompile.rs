@@ -560,6 +560,8 @@ fn const_expr(ctx: &Ctx, e: &wasmparser::ConstExpr, ty: Ty, what: &str) -> R<Exp
         done: None,
         skip_depth: 0,
         skipped: 0,
+        namer: Namer::default(),
+        temps: HashSet::new(),
     };
     let mut r = e.get_operators_reader();
     while !r.eof() {
@@ -780,6 +782,9 @@ struct FnDec<'a> {
     /// how many instructions were skipped.
     skip_depth: u32,
     skipped: u32,
+    /// Names for `let` values, and which names are `let` values.
+    namer: Namer,
+    temps: HashSet<String>,
 }
 
 fn decompile_func(
@@ -833,6 +838,8 @@ fn decompile_func(
         done: None,
         skip_depth: 0,
         skipped: 0,
+        namer,
+        temps: HashSet::new(),
     };
     let mut reader = body.get_operators_reader().map_err(wrap)?;
     while !reader.eof() {
@@ -957,14 +964,22 @@ impl<'a> FnDec<'a> {
         Ok(v)
     }
 
-    /// Adds a statement. Values still waiting on the stack would run before it
-    /// in wasm but after it in source, so that is refused.
+    /// Adds a statement. Values still waiting on the stack ran before it in
+    /// wasm, so each becomes a `let`: it stays on the stack, named, in order.
     fn stmt(&mut self, s: Stmt) -> R<()> {
-        if !self.top().stack.is_empty() {
-            return self.err(
-                "a value is left on the stack across a statement, so the code is not tree-shaped; not supported yet",
-            );
+        let stack = std::mem::take(&mut self.top().stack);
+        let mut kept = Vec::with_capacity(stack.len());
+        for (e, t) in stack {
+            if matches!(&e, Expr::Var(n) if self.temps.contains(n)) {
+                kept.push((e, t));
+                continue;
+            }
+            let name = self.namer.fresh(&format!("s{}", self.temps.len()));
+            self.temps.insert(name.clone());
+            self.top().stmts.push(Stmt::Let(name.clone(), e));
+            kept.push((Expr::Var(name), t));
         }
+        self.top().stack = kept;
         self.top().stmts.push(s);
         Ok(())
     }
@@ -1008,6 +1023,10 @@ impl<'a> FnDec<'a> {
 
     fn finish(&self, f: &mut DFrame) -> R<Block> {
         let stmts = std::mem::take(&mut f.stmts);
+        // After a jump, `let` values left on the stack are simply never used.
+        if f.dead {
+            f.stack.clear();
+        }
         let tail = match f.ty {
             Some(want) if f.stack.len() == 1 => {
                 let (e, t) = f.stack.pop().unwrap();
@@ -1547,6 +1566,7 @@ fn visit(b: &mut Block, f: &mut dyn FnMut(&mut Stmt) -> bool) -> bool {
         let ok = match s {
             Stmt::Expr(e)
             | Stmt::Assign(_, e)
+            | Stmt::Let(_, e)
             | Stmt::BrIf(_, e)
             | Stmt::BrTable(_, _, None, e) => visit_expr(e, f),
             Stmt::Return(Some(e)) | Stmt::Br(_, Some(e)) => visit_expr(e, f),

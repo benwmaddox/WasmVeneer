@@ -43,6 +43,7 @@ fn export_kind(w: &str) -> Option<ExportKind> {
 }
 
 const STMT_KEYWORDS: &[&str] = &[
+    "let",
     "while",
     "break",
     "continue",
@@ -666,6 +667,11 @@ impl Parser {
                 } else {
                     Stmt::Return(Some(self.expr()?))
                 }
+            }
+            "let" => {
+                let name = self.ident()?;
+                self.expect_punct("=")?;
+                Stmt::Let(name, self.expr()?)
             }
             "br" => {
                 let l = self.label()?;
