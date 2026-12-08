@@ -110,12 +110,13 @@ fn spec_suite_round_trips() {
             let name = &name;
             let result = std::panic::catch_unwind(|| -> Result<bool, String> {
                 let src = wasmveneer::decompile_bytes(&wasm)?;
-                let back = wasmveneer::compile_source(&src, wasmveneer::Mode::Exact)
-                    .map_err(|e| {
+                let back =
+                    wasmveneer::compile_source(&src, wasmveneer::Mode::Exact).map_err(|e| {
                         if std::env::var("SPEC_DUMP").is_ok() {
                             std::fs::create_dir_all("target/spec-diff").ok();
                             let stem = name.replace('/', "_");
-                            std::fs::write(format!("target/spec-diff/{stem}.{n}.err.vn"), &src).ok();
+                            std::fs::write(format!("target/spec-diff/{stem}.{n}.err.vn"), &src)
+                                .ok();
                         }
                         format!("recompile: {e}")
                     })?;
@@ -170,8 +171,18 @@ fn spec_suite_round_trips() {
                         .or_insert((0, name.clone(), String::new()))
                         .0 += 1;
                 }
-                Ok(Err(e)) => reasons.entry(reason(&e)).or_insert((0, name.clone(), e.chars().take(300).collect())).0 += 1,
-                Err(_) => reasons.entry("panic".into()).or_insert((0, name.clone(), String::new())).0 += 1,
+                Ok(Err(e)) => {
+                    reasons
+                        .entry(reason(&e))
+                        .or_insert((0, name.clone(), e.chars().take(300).collect()))
+                        .0 += 1
+                }
+                Err(_) => {
+                    reasons
+                        .entry("panic".into())
+                        .or_insert((0, name.clone(), String::new()))
+                        .0 += 1
+                }
             }
         }
         total += n;
@@ -211,7 +222,7 @@ fn spec_suite_round_trips() {
     );
     // Raise this as phases land, so a change that loses ground fails.
     if filter.is_none() {
-        assert!(same >= 1903, "spec round trips fell to {same} (was 1903)");
+        assert!(same >= 1911, "spec round trips fell to {same} (was 1911)");
     }
     std::fs::write(
         "target/spec-report.txt",

@@ -49,6 +49,16 @@ pub fn to_wat(wasm: &[u8]) -> Result<String, String> {
     wasmprinter::print_bytes(wasm).map_err(|e| e.to_string())
 }
 
+/// Wat text with each line's byte offset, to find where a decompile error points.
+pub fn to_wat_with_offsets(wasm: &[u8]) -> Result<String, String> {
+    let mut out = String::new();
+    wasmprinter::Config::new()
+        .print_offsets(true)
+        .print(wasm, &mut wasmprinter::PrintFmtWrite(&mut out))
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
 /// Drops custom sections (such as names) so binaries from different tools
 /// compare by what they do.
 pub fn without_custom_sections(bytes: &[u8]) -> Result<Vec<u8>, String> {

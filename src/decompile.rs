@@ -46,7 +46,11 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
                 for ft in r.into_iter_err_on_gc_types() {
                     let ft = ft.map_err(e)?;
                     let p = ft.params().iter().map(|v| val(*v)).collect::<R<Vec<_>>>()?;
-                    let rs = ft.results().iter().map(|v| val(*v)).collect::<R<Vec<_>>>()?;
+                    let rs = ft
+                        .results()
+                        .iter()
+                        .map(|v| val(*v))
+                        .collect::<R<Vec<_>>>()?;
                     types.push((p, rs));
                 }
             }
@@ -152,14 +156,26 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
             other => return Err(format!("{other:?} imports are not supported yet")),
         }
     }
-    let all_tables: Vec<wasmparser::TableType> =
-        imp_tables.iter().map(|x| x.1).chain(tables.iter().copied()).collect();
-    let all_mems: Vec<wasmparser::MemoryType> =
-        imp_mems.iter().map(|x| x.1).chain(memories.iter().copied()).collect();
-    let all_global_tys: Vec<wasmparser::GlobalType> =
-        imp_globals.iter().map(|x| x.1).chain(globals.iter().map(|g| g.0)).collect();
-    let all_func_types: Vec<u32> =
-        imp_funcs.iter().map(|x| x.1).chain(func_types.iter().copied()).collect();
+    let all_tables: Vec<wasmparser::TableType> = imp_tables
+        .iter()
+        .map(|x| x.1)
+        .chain(tables.iter().copied())
+        .collect();
+    let all_mems: Vec<wasmparser::MemoryType> = imp_mems
+        .iter()
+        .map(|x| x.1)
+        .chain(memories.iter().copied())
+        .collect();
+    let all_global_tys: Vec<wasmparser::GlobalType> = imp_globals
+        .iter()
+        .map(|x| x.1)
+        .chain(globals.iter().map(|g| g.0))
+        .collect();
+    let all_func_types: Vec<u32> = imp_funcs
+        .iter()
+        .map(|x| x.1)
+        .chain(func_types.iter().copied())
+        .collect();
 
     // Exports go on their items (`export fn f`) when the section lists them
     // the way the compiler writes them: memories, tables, globals, then
@@ -179,25 +195,36 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
         ExternalKind::Global => (i as usize) < imp_globals.len(),
         _ => true,
     };
-    let prefix_exports = exports.iter().all(|(_, k, i)| !imported(*k, *i) && space_rank(*k) < 9)
+    let prefix_exports = exports
+        .iter()
+        .all(|(_, k, i)| !imported(*k, *i) && space_rank(*k) < 9)
         && exports
             .windows(2)
             .all(|w| (space_rank(w[0].1), w[0].2) < (space_rank(w[1].1), w[1].2));
     // An item's default name is its first export's name, whichever way exports are written.
     let mut export_of: HashMap<(u8, u32), String> = HashMap::new();
     for (n, k, i) in &exports {
-        export_of.entry((space_rank(*k), *i)).or_insert_with(|| n.clone());
+        export_of
+            .entry((space_rank(*k), *i))
+            .or_insert_with(|| n.clone());
     }
     // In the prefix style each item carries its own export.
-    let prefix_export = |rank: u8, i: u32| if prefix_exports { export_of.get(&(rank, i)).cloned() } else { None };
+    let prefix_export = |rank: u8, i: u32| {
+        if prefix_exports {
+            export_of.get(&(rank, i)).cloned()
+        } else {
+            None
+        }
+    };
 
     // Names: from the name section, else the export or import name, else a default.
     let mut namers: HashMap<Space, Namer> = HashMap::new();
-    let mut name_item = |names: &mut HashMap<(Space, u32), String>, s: Space, i: u32, fallback: String| {
-        let wanted = names.get(&(s, i)).cloned().unwrap_or(fallback);
-        let n = namers.entry(s).or_default().fresh(&wanted);
-        names.insert((s, i), n);
-    };
+    let mut name_item =
+        |names: &mut HashMap<(Space, u32), String>, s: Space, i: u32, fallback: String| {
+            let wanted = names.get(&(s, i)).cloned().unwrap_or(fallback);
+            let n = namers.entry(s).or_default().fresh(&wanted);
+            names.insert((s, i), n);
+        };
     for (k, _) in types.iter().enumerate() {
         name_item(&mut names, Space::Type, k as u32, format!("T{k}"));
     }
@@ -211,7 +238,10 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
         name_item(&mut names, Space::Func, i, fallback);
     }
     for i in 0..all_global_tys.len() as u32 {
-        let fallback = export_of.get(&(2, i)).cloned().unwrap_or_else(|| format!("g{i}"));
+        let fallback = export_of
+            .get(&(2, i))
+            .cloned()
+            .unwrap_or_else(|| format!("g{i}"));
         name_item(&mut names, Space::Global, i, fallback);
     }
     for i in 0..all_mems.len() as u32 {
@@ -234,19 +264,29 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
         if r.len() > 1 {
             return Err("functions with more than one result are not supported yet".into());
         }
-        funcs.push(FnSig { name: name(Space::Func, i as u32), params: p.clone(), result: r.first().copied() });
+        funcs.push(FnSig {
+            name: name(Space::Func, i as u32),
+            params: p.clone(),
+            result: r.first().copied(),
+        });
     }
     let mut gvals = Vec::new();
     for (i, g) in all_global_tys.iter().enumerate() {
         if g.shared {
             return Err("shared globals are not supported yet".into());
         }
-        gvals.push((name(Space::Global, i as u32), Ty::from_val(val(g.content_type)?)));
+        gvals.push((
+            name(Space::Global, i as u32),
+            Ty::from_val(val(g.content_type)?),
+        ));
     }
     let ctx = Ctx {
         funcs,
         globals: gvals,
-        mt: instr::ModTypes { types: types.clone(), funcs: all_func_types.clone() },
+        mt: instr::ModTypes {
+            types: types.clone(),
+            funcs: all_func_types.clone(),
+        },
         names: names.clone(),
         used_types: std::cell::Cell::new(false),
     };
@@ -376,7 +416,11 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
                 ExternalKind::Global => (ExportKind::Global, Space::Global),
                 other => return Err(format!("{other:?} exports are not supported yet")),
             };
-            items.push(Item::Export(Export { name: n.clone(), kind, target: name(space, *i) }));
+            items.push(Item::Export(Export {
+                name: n.clone(),
+                kind,
+                target: name(space, *i),
+            }));
         }
     }
     let n_imp = imp_funcs.len();
@@ -385,7 +429,10 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
         let idx = (n_imp + k) as u32;
         let lnames = local_names.get(&idx).unwrap_or(&no_names);
         let f = decompile_func(&ctx, idx, body, lnames, gnamer.clone())?;
-        func_items.push(Func { export: prefix_export(3, idx), ..f });
+        func_items.push(Func {
+            export: prefix_export(3, idx),
+            ..f
+        });
     }
     let mut elem_items = Vec::new();
     for (k, el) in elems.iter().enumerate() {
@@ -393,7 +440,10 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
         let mode = match &el.kind {
             wasmparser::ElementKind::Passive => ElemMode::Passive,
             wasmparser::ElementKind::Declared => ElemMode::Declared,
-            wasmparser::ElementKind::Active { table_index, offset_expr } => {
+            wasmparser::ElementKind::Active {
+                table_index,
+                offset_expr,
+            } => {
                 let off = const_expr(&ctx, offset_expr, Ty::Int, &what)?;
                 ElemMode::Active {
                     table: name(Space::Table, table_index.unwrap_or(0)),
@@ -418,19 +468,30 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
                 ElemItems::Exprs(ref_kind(*rt)?, es)
             }
         };
-        elem_items.push(Item::Elem(Elem { name: name(Space::Elem, k as u32), mode, items: items_ }));
+        elem_items.push(Item::Elem(Elem {
+            name: name(Space::Elem, k as u32),
+            mode,
+            items: items_,
+        }));
     }
     let mut data_items = Vec::new();
     for (k, d) in datas.iter().enumerate() {
         let dname = name(Space::Data, k as u32);
         let active = match &d.kind {
             wasmparser::DataKind::Passive => None,
-            wasmparser::DataKind::Active { memory_index, offset_expr } => {
+            wasmparser::DataKind::Active {
+                memory_index,
+                offset_expr,
+            } => {
                 let off = const_expr(&ctx, offset_expr, Ty::Int, &format!("data {dname}"))?;
                 Some((name(Space::Memory, *memory_index), off))
             }
         };
-        data_items.push(Item::Data(Data { name: dname, active, bytes: d.data.to_vec() }));
+        data_items.push(Item::Data(Data {
+            name: dname,
+            active,
+            bytes: d.data.to_vec(),
+        }));
     }
 
     // Type declarations, when instructions name types or the type section is
@@ -442,7 +503,8 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
             default_types.push(sig);
         }
     }
-    let declare = ctx.used_types.get() || default_types.len() != types.len()
+    let declare = ctx.used_types.get()
+        || default_types.len() != types.len()
         || default_types.iter().zip(&types).any(|(a, b)| *a != b);
     if declare {
         for (k, (p, r)) in types.iter().enumerate() {
@@ -507,7 +569,9 @@ fn const_expr(ctx: &Ctx, e: &wasmparser::ConstExpr, ty: Ty, what: &str) -> R<Exp
     let body = d.done.ok_or_else(|| format!("{what}: missing end"))?;
     match (body.stmts.is_empty(), body.tail) {
         (true, Some(t)) => Ok(*t),
-        _ => Err(format!("{what}: this constant expression is not supported yet")),
+        _ => Err(format!(
+            "{what}: this constant expression is not supported yet"
+        )),
     }
 }
 
@@ -528,9 +592,16 @@ fn elem_expr(ctx: &Ctx, e: &wasmparser::ConstExpr) -> R<Expr> {
                 wasmparser::HeapType::EXTERN => "extern",
                 other => return Err(format!("ref.null {other:?} is not supported yet")),
             };
-            Expr::Op { name: "ref.null".into(), imms: vec![Imm::Word(k.into())], keys: vec![], args: vec![] }
+            Expr::Op {
+                name: "ref.null".into(),
+                imms: vec![Imm::Word(k.into())],
+                keys: vec![],
+                args: vec![],
+            }
         }
-        Operator::GlobalGet { global_index } => Expr::Var(ctx.globals[global_index as usize].0.clone()),
+        Operator::GlobalGet { global_index } => {
+            Expr::Var(ctx.globals[global_index as usize].0.clone())
+        }
         other => return Err(format!("element entry {other:?} is not supported yet")),
     };
     if !matches!(r.read().map_err(|e| e.to_string())?, Operator::End) {
@@ -765,8 +836,8 @@ fn decompile_func(
     };
     let mut reader = body.get_operators_reader().map_err(wrap)?;
     while !reader.eof() {
-        let op = reader.read().map_err(wrap)?;
-        d.op(op)?;
+        let (op, at) = reader.read_with_offset().map_err(wrap)?;
+        d.op(op).map_err(|e| format!("{e} (at offset {at:#x})"))?;
     }
     let mut body = d
         .done
@@ -922,14 +993,16 @@ impl<'a> FnDec<'a> {
         l
     }
 
-    fn target(&self, depth: u32) -> R<(String, Option<Ty>)> {
+    fn target(&mut self, depth: u32) -> R<(String, Option<Ty>)> {
         let i = self.frames.len() - 1 - depth as usize;
+        if matches!(self.frames[i].kind, DK::If | DK::Else) && self.frames[i].label.is_empty() {
+            self.frames[i].label = self.new_label();
+        }
         let f = &self.frames[i];
         match f.kind {
-            DK::Block => Ok((f.label.clone(), f.ty)),
+            DK::Block | DK::If | DK::Else => Ok((f.label.clone(), f.ty)),
             DK::Loop => Ok((f.label.clone(), None)),
-            DK::Func => self.err("a branch to the function body itself is not supported yet"),
-            DK::If | DK::Else => self.err("a branch to an if block is not supported yet"),
+            DK::Func => Ok((FN_LABEL.to_string(), f.ty)),
         }
     }
 
@@ -1049,10 +1122,19 @@ impl<'a> FnDec<'a> {
                         {
                             return self.err("an if with a value where neither branch has one is not supported yet");
                         }
-                        if let Some(e) = logical(&cond, &then, els.as_ref(), f.then_ty, f.tail_ty) {
+                        let label = Some(f.label).filter(|l| !l.is_empty());
+                        if label.is_none()
+                            && let Some(e) =
+                                logical(&cond, &then, els.as_ref(), f.then_ty, f.tail_ty)
+                        {
                             return self.produce(e, Some(Ty::Bool));
                         }
-                        Expr::If { cond, then, els }
+                        Expr::If {
+                            label,
+                            cond,
+                            then,
+                            els,
+                        }
                     }
                 };
                 self.produce(expr, f.ty)?;
@@ -1071,11 +1153,20 @@ impl<'a> FnDec<'a> {
             }
             Operator::BrIf { relative_depth } => {
                 let (l, ty) = self.target(relative_depth)?;
-                if ty.is_some() {
-                    return self.err("br_if to a block with a value is not supported yet");
-                }
                 let (c, t) = self.pop()?;
-                self.stmt(Stmt::BrIf(l, cond(c, t)))?;
+                match ty {
+                    // The value stays on the stack when the branch is not taken.
+                    Some(want) => {
+                        let (v, vt) = self.pop()?;
+                        let e = Expr::BrIf {
+                            label: l,
+                            value: Box::new(fit(v, vt, want)),
+                            cond: Box::new(cond(c, t)),
+                        };
+                        self.push(e, want);
+                    }
+                    None => self.stmt(Stmt::BrIf(l, cond(c, t)))?,
+                }
             }
             Operator::BrTable { targets } => {
                 let mut ls = Vec::new();
@@ -1084,13 +1175,23 @@ impl<'a> FnDec<'a> {
                     ls.push(self.target(t)?);
                 }
                 let (def, dty) = self.target(targets.default())?;
-                if dty.is_some() || ls.iter().any(|(_, t)| t.is_some()) {
-                    return self.err("br_table to a block with a value is not supported yet");
+                if ls.iter().any(|(_, t)| *t != dty) {
+                    return self.err(
+                        "br_table targets that take different value types are not supported yet",
+                    );
                 }
                 let (idx, t) = self.pop()?;
+                let v = match dty {
+                    Some(want) => {
+                        let (v, vt) = self.pop()?;
+                        Some(fit(v, vt, want))
+                    }
+                    None => None,
+                };
                 self.stmt(Stmt::BrTable(
                     ls.into_iter().map(|x| x.0).collect(),
                     def,
+                    v,
                     to_int(idx, t),
                 ))?;
                 self.top().dead = true;
@@ -1186,9 +1287,15 @@ impl<'a> FnDec<'a> {
                         return self.err(format!("instruction {other:?} is not supported yet"));
                     };
                     let args = self.pop_n(sig.params.len())?;
-                    let scalar = matches!(name.split('.').next(), Some("i32" | "i64" | "f32" | "f64"));
+                    let scalar =
+                        matches!(name.split('.').next(), Some("i32" | "i64" | "f32" | "f64"));
                     let mem = instr::row(name).is_some_and(|r| r.mem);
-                    if imms.is_empty() && keys.is_empty() && scalar && sig.results.len() == 1 && !mem {
+                    if imms.is_empty()
+                        && keys.is_empty()
+                        && scalar
+                        && sig.results.len() == 1
+                        && !mem
+                    {
                         let (e, t) = simple_expr(name, sig.results[0], args);
                         self.push(e, t);
                     } else {
@@ -1199,9 +1306,21 @@ impl<'a> FnDec<'a> {
                         }
                         let args = args.into_iter().map(|(e, t)| to_int(e, t)).collect();
                         let ty = sig.results.first().map(|v| {
-                            if instr::returns_bool(name) { Ty::Bool } else { Ty::from_val(*v) }
+                            if instr::returns_bool(name) {
+                                Ty::Bool
+                            } else {
+                                Ty::from_val(*v)
+                            }
                         });
-                        self.produce(Expr::Op { name: name.into(), imms, keys, args }, ty)?;
+                        self.produce(
+                            Expr::Op {
+                                name: name.into(),
+                                imms,
+                                keys,
+                                args,
+                            },
+                            ty,
+                        )?;
                         if sig.ends {
                             self.top().dead = true;
                         }
@@ -1390,7 +1509,7 @@ fn try_while(l1: &str, body: &Block) -> Option<Stmt> {
     }
     let mentions = |s: &Stmt| match s {
         Stmt::Br(t, _) | Stmt::BrIf(t, _) => t == l1 || t == l2,
-        Stmt::BrTable(ts, d, _) => d == l1 || d == l2 || ts.iter().any(|t| t == l1 || t == l2),
+        Stmt::BrTable(ts, d, ..) => d == l1 || d == l2 || ts.iter().any(|t| t == l1 || t == l2),
         _ => false,
     };
     let mut cond_block = Block {
@@ -1426,10 +1545,12 @@ fn visit(b: &mut Block, f: &mut dyn FnMut(&mut Stmt) -> bool) -> bool {
             return false;
         }
         let ok = match s {
-            Stmt::Expr(e) | Stmt::Assign(_, e) | Stmt::BrIf(_, e) | Stmt::BrTable(_, _, e) => {
-                visit_expr(e, f)
-            }
+            Stmt::Expr(e)
+            | Stmt::Assign(_, e)
+            | Stmt::BrIf(_, e)
+            | Stmt::BrTable(_, _, None, e) => visit_expr(e, f),
             Stmt::Return(Some(e)) | Stmt::Br(_, Some(e)) => visit_expr(e, f),
+            Stmt::BrTable(_, _, Some(v), e) => visit_expr(v, f) && visit_expr(e, f),
             Stmt::While { cond, body, .. } => visit_expr(cond, f) && visit(body, f),
             _ => true,
         };
@@ -1449,9 +1570,10 @@ fn visit_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Stmt) -> bool) -> bool {
         Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Tee(_, x) => visit_expr(x, f),
         Expr::Binary(_, a, b) => visit_expr(a, f) && visit_expr(b, f),
         Expr::Call(_, args) | Expr::Op { args, .. } => args.iter_mut().all(|a| visit_expr(a, f)),
-        Expr::If { cond, then, els } => {
-            visit_expr(cond, f) && visit(then, f) && els.as_mut().is_none_or(|b| visit(b, f))
-        }
+        Expr::BrIf { value, cond, .. } => visit_expr(value, f) && visit_expr(cond, f),
+        Expr::If {
+            cond, then, els, ..
+        } => visit_expr(cond, f) && visit(then, f) && els.as_mut().is_none_or(|b| visit(b, f)),
         Expr::Block { body, .. } | Expr::Loop { body, .. } => visit(body, f),
     }
 }

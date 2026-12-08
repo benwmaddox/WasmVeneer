@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage:
   wasmveneer build <file.vn> [-o out.wasm] [--exact]   compile to a wasm binary
-  wasmveneer wat <file.vn|file.wasm> [--exact]        compile (or read) and print wat text
+  wasmveneer wat <file.vn|file.wasm> [--exact] [--offsets]   compile (or read) and print wat text
   wasmveneer decompile <file.wasm|file.wat>  print source for a wasm module
   wasmveneer roundtrip <file>                check source -> wasm -> source -> wasm gives the same bytes";
 
@@ -53,7 +53,11 @@ fn run(args: &[String]) -> Result<(), String> {
             } else {
                 read(file)?
             };
-            print!("{}", wasmveneer::to_wat(&wasm)?);
+            if rest.iter().any(|a| a == "--offsets") {
+                print!("{}", wasmveneer::to_wat_with_offsets(&wasm)?);
+            } else {
+                print!("{}", wasmveneer::to_wat(&wasm)?);
+            }
         }
         "decompile" => {
             print!(

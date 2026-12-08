@@ -200,7 +200,11 @@ pub enum ElemMode {
     Declared,
     /// `elem tbl[0] = ...`: the table and offset. `explicit` is wasm's longer
     /// encoding that names the table index, written `elem table tbl[0] = ...`.
-    Active { table: String, explicit: bool, offset: Expr },
+    Active {
+        table: String,
+        explicit: bool,
+        offset: Expr,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -277,6 +281,10 @@ pub struct Block {
     pub tail: Option<Box<Expr>>,
 }
 
+/// The label of a function's body: `br 'fn v;` leaves the function, like
+/// `return v;` but written as wasm's `br` to the outermost block.
+pub const FN_LABEL: &str = "fn";
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Stmt {
     Expr(Expr),
@@ -291,7 +299,8 @@ pub enum Stmt {
     Return(Option<Expr>),
     Br(String, Option<Expr>),
     BrIf(String, Expr),
-    BrTable(Vec<String>, String, Expr),
+    /// `br_table ['a, 'b] 'default idx;`, or `... 'default v, idx;` to carry a value.
+    BrTable(Vec<String>, String, Option<Expr>, Expr),
     Unreachable,
     Nop,
     /// A note for the reader, printed as `// text`. Compiles to nothing.
@@ -438,9 +447,17 @@ pub enum Expr {
     /// `(x := e)`: store into a local and also produce the value.
     Tee(String, Box<Expr>),
     If {
+        /// `if 'L c { ... }`: set when a branch jumps to the end of the if.
+        label: Option<String>,
         cond: Box<Expr>,
         then: Block,
         els: Option<Block>,
+    },
+    /// `br_if 'L v if c`: jumps to 'L carrying v when c holds, otherwise gives v.
+    BrIf {
+        label: String,
+        value: Box<Expr>,
+        cond: Box<Expr>,
     },
     Block {
         label: String,

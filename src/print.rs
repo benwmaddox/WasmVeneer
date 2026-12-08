@@ -56,7 +56,9 @@ pub fn quote(s: &str) -> String {
             '\\' => o.push_str("\\\\"),
             '\n' => o.push_str("\\n"),
             '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => o.push_str(&format!("\\{:02x}", c as u32)),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                o.push_str(&format!("\\{:02x}", c as u32))
+            }
             c => o.push(c),
         }
     }
@@ -116,7 +118,11 @@ impl Printer {
             Item::Memory(m) => {
                 let max = m.max.map_or(String::new(), |x| format!(", {x}"));
                 let shared = if m.shared { " shared" } else { "" };
-                let name = if m.name == "mem" { String::new() } else { format!("{} ", m.name) };
+                let name = if m.name == "mem" {
+                    String::new()
+                } else {
+                    format!("{} ", m.name)
+                };
                 self.line(&format!(
                     "{}{}memory {name}{}{max}{shared};",
                     import_prefix(&m.import),
@@ -215,9 +221,17 @@ impl Printer {
                 let head = match &e.mode {
                     ElemMode::Passive => format!("elem {} =", e.name),
                     ElemMode::Declared => "elem declare =".to_string(),
-                    ElemMode::Active { table, explicit, offset } => {
+                    ElemMode::Active {
+                        table,
+                        explicit,
+                        offset,
+                    } => {
                         let off = self.expr(offset, 0);
-                        let name = if default { String::new() } else { format!("{} ", e.name) };
+                        let name = if default {
+                            String::new()
+                        } else {
+                            format!("{} ", e.name)
+                        };
                         let marker = if *explicit { "table " } else { "" };
                         format!("elem {name}{marker}{table}[{off}] =")
                     }
@@ -232,9 +246,12 @@ impl Printer {
                 self.line(&format!("{head} {body};"));
             }
             Item::Start(f) => self.line(&format!("start {f};")),
-            Item::Export(e) => {
-                self.line(&format!("export {} {} {};", quote(&e.name), e.kind.word(), e.target))
-            }
+            Item::Export(e) => self.line(&format!(
+                "export {} {} {};",
+                quote(&e.name),
+                e.kind.word(),
+                e.target
+            )),
             Item::DataCount => self.line("data count;"),
         }
     }
@@ -300,13 +317,16 @@ impl Printer {
             Stmt::Br(l, None) => format!("br '{l};"),
             Stmt::Br(l, Some(e)) => format!("br '{l} {};", self.expr(e, 0)),
             Stmt::BrIf(l, e) => format!("br_if '{l} {};", self.expr(e, 0)),
-            Stmt::BrTable(ls, d, e) => {
+            Stmt::BrTable(ls, d, v, e) => {
                 let ls = ls
                     .iter()
                     .map(|l| format!("'{l}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                format!("br_table [{ls}] '{d} {};", self.expr(e, 0))
+                let v = v
+                    .as_ref()
+                    .map_or(String::new(), |v| format!("{}, ", self.expr(v, 1)));
+                format!("br_table [{ls}] '{d} {v}{};", self.expr(e, 1))
             }
             Stmt::Unreachable => "unreachable;".into(),
             Stmt::Nop => "nop;".into(),
@@ -370,8 +390,22 @@ impl Printer {
                 };
                 (format!("{name}{m}({})", self.args(args)), 12)
             }
-            Expr::If { cond, then, els } => {
-                let mut s = format!("if {} {}", self.expr(cond, 0), self.block_text(then));
+            Expr::BrIf { label, value, cond } => (
+                format!(
+                    "br_if '{label} {} if {}",
+                    self.expr(value, 1),
+                    self.expr(cond, 1)
+                ),
+                0,
+            ),
+            Expr::If {
+                label,
+                cond,
+                then,
+                els,
+            } => {
+                let l = label.as_ref().map_or(String::new(), |l| format!("'{l} "));
+                let mut s = format!("if {l}{} {}", self.expr(cond, 0), self.block_text(then));
                 if let Some(els) = els {
                     if els.stmts.is_empty() && matches!(els.tail.as_deref(), Some(Expr::If { .. }))
                     {
@@ -457,10 +491,12 @@ fn nested_jump(b: &Block, label: &str) -> bool {
             Stmt::While { cond, body, .. } => {
                 in_expr(cond, label, deep) || in_block(body, label, true)
             }
-            Stmt::Expr(e) | Stmt::Assign(_, e) | Stmt::BrIf(_, e) | Stmt::BrTable(_, _, e) => {
-                in_expr(e, label, deep)
-            }
+            Stmt::Expr(e)
+            | Stmt::Assign(_, e)
+            | Stmt::BrIf(_, e)
+            | Stmt::BrTable(_, _, None, e) => in_expr(e, label, deep),
             Stmt::Return(Some(e)) | Stmt::Br(_, Some(e)) => in_expr(e, label, deep),
+            Stmt::BrTable(_, _, Some(v), e) => in_expr(v, label, deep) || in_expr(e, label, deep),
             _ => false,
         }
     }
@@ -472,7 +508,12 @@ fn nested_jump(b: &Block, label: &str) -> bool {
             Expr::Call(_, a) | Expr::Op { args: a, .. } => {
                 a.iter().any(|x| in_expr(x, label, deep))
             }
-            Expr::If { cond, then, els } => {
+            Expr::BrIf { value, cond, .. } => {
+                in_expr(value, label, deep) || in_expr(cond, label, deep)
+            }
+            Expr::If {
+                cond, then, els, ..
+            } => {
                 in_expr(cond, label, deep)
                     || in_block(then, label, deep)
                     || els.as_ref().is_some_and(|b| in_block(b, label, deep))

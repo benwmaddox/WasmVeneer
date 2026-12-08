@@ -50,10 +50,14 @@ fn walk_block<'a>(b: &'a Block, f: &mut dyn FnMut(Node<'a>)) {
 fn walk_stmt<'a>(s: &'a Stmt, f: &mut dyn FnMut(Node<'a>)) {
     f(Node::Stmt(s));
     match s {
-        Stmt::Expr(e) | Stmt::Assign(_, e) | Stmt::BrIf(_, e) | Stmt::BrTable(_, _, e) => {
+        Stmt::Expr(e) | Stmt::Assign(_, e) | Stmt::BrIf(_, e) | Stmt::BrTable(_, _, None, e) => {
             walk_expr(e, f)
         }
         Stmt::Return(Some(e)) | Stmt::Br(_, Some(e)) => walk_expr(e, f),
+        Stmt::BrTable(_, _, Some(v), e) => {
+            walk_expr(v, f);
+            walk_expr(e, f);
+        }
         Stmt::While { cond, body, .. } => {
             walk_expr(cond, f);
             walk_block(body, f);
@@ -72,7 +76,13 @@ fn walk_expr<'a>(e: &'a Expr, f: &mut dyn FnMut(Node<'a>)) {
             walk_expr(b, f);
         }
         Expr::Call(_, args) | Expr::Op { args, .. } => args.iter().for_each(|a| walk_expr(a, f)),
-        Expr::If { cond, then, els } => {
+        Expr::BrIf { value, cond, .. } => {
+            walk_expr(value, f);
+            walk_expr(cond, f);
+        }
+        Expr::If {
+            cond, then, els, ..
+        } => {
             walk_expr(cond, f);
             walk_block(then, f);
             if let Some(b) = els {
@@ -135,7 +145,8 @@ fn labels(func: &Func) -> HashSet<String> {
         Node::Expr(Expr::Block { label, .. } | Expr::Loop { label, .. }) => {
             out.insert(label.clone());
         }
-        Node::Stmt(Stmt::While { label: Some(l), .. }) => {
+        Node::Stmt(Stmt::While { label: Some(l), .. })
+        | Node::Expr(Expr::If { label: Some(l), .. }) => {
             out.insert(l.clone());
         }
         _ => {}
@@ -286,7 +297,13 @@ fn fold_expr(e: &mut Expr) {
             fold_expr(b);
         }
         Expr::Call(_, args) | Expr::Op { args, .. } => args.iter_mut().for_each(fold_expr),
-        Expr::If { cond, then, els } => {
+        Expr::BrIf { value, cond, .. } => {
+            fold_expr(value);
+            fold_expr(cond);
+        }
+        Expr::If {
+            cond, then, els, ..
+        } => {
             fold_expr(cond);
             fold_block(then);
             if let Some(b) = els {
@@ -300,7 +317,12 @@ fn fold_expr(e: &mut Expr) {
         return;
     }
     // An if with a known condition whose chosen branch is a single value.
-    if let Expr::If { cond, then, els } = e
+    if let Expr::If {
+        label: None,
+        cond,
+        then,
+        els,
+    } = e
         && let Some(c) = lit_bool(cond)
     {
         let chosen = if c { Some(then) } else { els.as_mut() };
@@ -324,7 +346,12 @@ fn fold_block(b: &mut Block) {
     for mut s in old {
         fold_stmt(&mut s);
         match s {
-            Stmt::Expr(Expr::If { cond, then, els }) if lit_bool(&cond).is_some() => {
+            Stmt::Expr(Expr::If {
+                label: None,
+                cond,
+                then,
+                els,
+            }) if lit_bool(&cond).is_some() => {
                 let ch = chosen_branch(&cond, then, els).unwrap();
                 b.stmts.extend(ch.stmts);
                 if let Some(t) = ch.tail {
@@ -342,8 +369,12 @@ fn fold_block(b: &mut Block) {
     if let Some(t) = &mut b.tail {
         fold_expr(t);
     }
-    if matches!(b.tail.as_deref(), Some(Expr::If { cond, .. }) if lit_bool(cond).is_some()) {
-        let Some(Expr::If { cond, then, els }) = b.tail.take().map(|t| *t) else {
+    if matches!(b.tail.as_deref(), Some(Expr::If { label: None, cond, .. }) if lit_bool(cond).is_some())
+    {
+        let Some(Expr::If {
+            cond, then, els, ..
+        }) = b.tail.take().map(|t| *t)
+        else {
             unreachable!()
         };
         let ch = chosen_branch(&cond, then, els).unwrap();
@@ -354,7 +385,7 @@ fn fold_block(b: &mut Block) {
 
 fn fold_stmt(s: &mut Stmt) {
     match s {
-        Stmt::Expr(e) | Stmt::Assign(_, e) | Stmt::BrIf(_, e) | Stmt::BrTable(_, _, e) => {
+        Stmt::Expr(e) | Stmt::Assign(_, e) | Stmt::BrIf(_, e) | Stmt::BrTable(_, _, None, e) => {
             fold_expr(e)
         }
         Stmt::Return(Some(e)) | Stmt::Br(_, Some(e)) => fold_expr(e),
@@ -498,10 +529,15 @@ impl Inliner<'_> {
     fn block(&mut self, b: &mut Block, in_loop: bool) {
         for s in &mut b.stmts {
             match s {
-                Stmt::Expr(e) | Stmt::Assign(_, e) | Stmt::BrIf(_, e) | Stmt::BrTable(_, _, e) => {
-                    self.expr(e, in_loop)
-                }
+                Stmt::Expr(e)
+                | Stmt::Assign(_, e)
+                | Stmt::BrIf(_, e)
+                | Stmt::BrTable(_, _, None, e) => self.expr(e, in_loop),
                 Stmt::Return(Some(e)) | Stmt::Br(_, Some(e)) => self.expr(e, in_loop),
+                Stmt::BrTable(_, _, Some(v), e) => {
+                    self.expr(v, in_loop);
+                    self.expr(e, in_loop);
+                }
                 Stmt::While { cond, body, .. } => {
                     self.expr(cond, true);
                     self.block(body, true);
@@ -525,7 +561,13 @@ impl Inliner<'_> {
             Expr::Call(_, args) | Expr::Op { args, .. } => {
                 args.iter_mut().for_each(|a| self.expr(a, in_loop))
             }
-            Expr::If { cond, then, els } => {
+            Expr::BrIf { value, cond, .. } => {
+                self.expr(value, in_loop);
+                self.expr(cond, in_loop);
+            }
+            Expr::If {
+                cond, then, els, ..
+            } => {
                 self.expr(cond, in_loop);
                 self.block(then, in_loop);
                 if let Some(b) = els {
@@ -625,11 +667,19 @@ impl Inliner<'_> {
             label_map.insert(l, fresh);
         }
         let ret = self.fresh_label(&format!("{}_ret", callee.name));
+        label_map.insert(FN_LABEL.to_string(), ret.clone());
         let mut body = callee.body.clone();
         let mut has_return = false;
         walk_block(&body, &mut |n| {
-            if matches!(n, Node::Stmt(Stmt::Return(_))) {
-                has_return = true;
+            let to_fn = |l: &String| l == FN_LABEL;
+            match n {
+                Node::Stmt(Stmt::Return(_)) => has_return = true,
+                Node::Stmt(Stmt::Br(l, _) | Stmt::BrIf(l, _)) if to_fn(l) => has_return = true,
+                Node::Stmt(Stmt::BrTable(ls, d, ..)) if to_fn(d) || ls.iter().any(to_fn) => {
+                    has_return = true
+                }
+                Node::Expr(Expr::BrIf { label, .. }) if to_fn(label) => has_return = true,
+                _ => {}
             }
         });
         rename_block(&mut body, &vars, &label_map, &ret);
@@ -715,9 +765,12 @@ fn rename_block(
                 label_name(labels, l);
                 rename_expr(e, vars, labels, ret);
             }
-            Stmt::BrTable(ls, d, e) => {
+            Stmt::BrTable(ls, d, v, e) => {
                 ls.iter_mut().for_each(|l| label_name(labels, l));
                 label_name(labels, d);
+                if let Some(v) = v {
+                    rename_expr(v, vars, labels, ret);
+                }
                 rename_expr(e, vars, labels, ret);
             }
             Stmt::Break(None)
@@ -757,7 +810,20 @@ fn rename_expr(
         Expr::Call(_, args) | Expr::Op { args, .. } => args
             .iter_mut()
             .for_each(|a| rename_expr(a, vars, labels, ret)),
-        Expr::If { cond, then, els } => {
+        Expr::BrIf { label, value, cond } => {
+            label_name(labels, label);
+            rename_expr(value, vars, labels, ret);
+            rename_expr(cond, vars, labels, ret);
+        }
+        Expr::If {
+            label,
+            cond,
+            then,
+            els,
+        } => {
+            if let Some(l) = label {
+                label_name(labels, l);
+            }
             rename_expr(cond, vars, labels, ret);
             rename_block(then, vars, labels, ret);
             if let Some(b) = els {
@@ -881,7 +947,9 @@ fn shake(m: &mut Module) {
     m.items.retain(|i| match i {
         Item::Func(f) => live.contains(&f.name),
         Item::Import(im) => live.contains(&im.name),
-        Item::Global(g) => g.export.is_some() || g.import.is_some() || live_globals.contains(&g.name),
+        Item::Global(g) => {
+            g.export.is_some() || g.import.is_some() || live_globals.contains(&g.name)
+        }
         Item::Memory(mm) => mm.export.is_some() || mm.import.is_some() || uses_memory,
         _ => true,
     });

@@ -6,10 +6,10 @@
 
 use crate::ast::*;
 use crate::instr;
-use std::borrow::Cow;
-use std::collections::HashMap;
 use crate::instr::Space;
 use crate::parser::default_name;
+use std::borrow::Cow;
+use std::collections::HashMap;
 use wasm_encoder::{
     BlockType, CodeSection, ConstExpr, DataCountSection, DataSection, ElementSection, Elements,
     EntityType, ExportKind as WExportKind, ExportSection, Function, FunctionSection, GlobalSection,
@@ -128,7 +128,11 @@ impl Names {
 
 impl Compiler {
     fn bind(&mut self, space: Space, name: &str, index: u32) -> R<()> {
-        if self.spaces.insert((space, name.to_string()), index).is_some() {
+        if self
+            .spaces
+            .insert((space, name.to_string()), index)
+            .is_some()
+        {
             return Err(format!("{} '{name}' is defined twice", space.word()));
         }
         Ok(())
@@ -143,7 +147,13 @@ impl Compiler {
 
     /// The type index for a function signature: the named type when given,
     /// otherwise the first equal type, added at the end when there is none.
-    fn func_type(&mut self, what: &str, ty: &Option<String>, params: &[Param], result: Option<Ty>) -> R<u32> {
+    fn func_type(
+        &mut self,
+        what: &str,
+        ty: &Option<String>,
+        params: &[Param],
+        result: Option<Ty>,
+    ) -> R<u32> {
         let sig = sig_of(
             &params.iter().map(|p| p.ty).collect::<Vec<_>>(),
             &result.into_iter().collect::<Vec<_>>(),
@@ -151,7 +161,9 @@ impl Compiler {
         if let Some(t) = ty {
             let i = self.lookup(Space::Type, t)?;
             if self.types[i as usize] != sig {
-                return Err(format!("fn {what}: its parameters and result do not match type {t}"));
+                return Err(format!(
+                    "fn {what}: its parameters and result do not match type {t}"
+                ));
             }
             return Ok(i);
         }
@@ -171,13 +183,26 @@ impl Compiler {
 
     /// An element entry written as an expression: `ref.func[f]()`, `ref.null[func]()` or a global.
     fn elem_expr(&self, e: &Expr) -> R<ConstExpr> {
-        let bad = || Err(format!("an element entry must be ref.func[f](), ref.null[func]() or a global, found {e:?}"));
+        let bad = || {
+            Err(format!(
+                "an element entry must be ref.func[f](), ref.null[func]() or a global, found {e:?}"
+            ))
+        };
         Ok(match e {
-            Expr::Op { name, imms, keys, args } if keys.is_empty() && args.is_empty() && imms.len() == 1 => {
+            Expr::Op {
+                name,
+                imms,
+                keys,
+                args,
+            } if keys.is_empty() && args.is_empty() && imms.len() == 1 => {
                 match (name.as_str(), &imms[0]) {
                     ("ref.func", Imm::Word(f)) => ConstExpr::ref_func(self.lookup(Space::Func, f)?),
                     ("ref.null", Imm::Word(k)) if k == "func" || k == "extern" => {
-                        let ty = if k == "func" { HeapType::FUNC } else { HeapType::EXTERN };
+                        let ty = if k == "func" {
+                            HeapType::FUNC
+                        } else {
+                            HeapType::EXTERN
+                        };
                         ConstExpr::ref_null(ty)
                     }
                     _ => return bad(),
@@ -244,7 +269,11 @@ impl Compiler {
         }
         for (index, g) in globals.iter().enumerate() {
             self.bind(Space::Global, &g.name, index as u32)?;
-            let info = GlobalInfo { index: index as u32, ty: g.ty, mutable: g.mutable };
+            let info = GlobalInfo {
+                index: index as u32,
+                ty: g.ty,
+                mutable: g.mutable,
+            };
             self.globals.insert(g.name.clone(), info);
         }
         for (k, x) in memories.iter().enumerate() {
@@ -273,10 +302,17 @@ impl Compiler {
             func_sec.function(t);
             func_types.push(t);
         }
-        self.mt = instr::ModTypes { types: self.types.clone(), funcs: func_types };
+        self.mt = instr::ModTypes {
+            types: self.types.clone(),
+            funcs: func_types,
+        };
 
         let table_type = |t: &Table| TableType {
-            element_type: if t.elem == RefKind::Func { RefType::FUNCREF } else { RefType::EXTERNREF },
+            element_type: if t.elem == RefKind::Func {
+                RefType::FUNCREF
+            } else {
+                RefType::EXTERNREF
+            },
             table64: false,
             minimum: t.min,
             maximum: t.max,
@@ -302,12 +338,22 @@ impl Compiler {
             let (from, ty): (&(String, String), EntityType) = match item {
                 Item::Import(i) => {
                     n_imports += 1;
-                    import_sec.import(&i.module, &i.field, EntityType::Function(import_types[&i.name]));
+                    import_sec.import(
+                        &i.module,
+                        &i.field,
+                        EntityType::Function(import_types[&i.name]),
+                    );
                     continue;
                 }
-                Item::Memory(x) if x.import.is_some() => (x.import.as_ref().unwrap(), memory_type(x).into()),
-                Item::Table(x) if x.import.is_some() => (x.import.as_ref().unwrap(), table_type(x).into()),
-                Item::Global(x) if x.import.is_some() => (x.import.as_ref().unwrap(), global_type(x).into()),
+                Item::Memory(x) if x.import.is_some() => {
+                    (x.import.as_ref().unwrap(), memory_type(x).into())
+                }
+                Item::Table(x) if x.import.is_some() => {
+                    (x.import.as_ref().unwrap(), table_type(x).into())
+                }
+                Item::Global(x) if x.import.is_some() => {
+                    (x.import.as_ref().unwrap(), global_type(x).into())
+                }
                 _ => continue,
             };
             n_imports += 1;
@@ -324,7 +370,10 @@ impl Compiler {
         }
         let mut global_sec = GlobalSection::new();
         for g in globals.iter().filter(|g| g.import.is_none()) {
-            let init = g.init.as_ref().ok_or_else(|| format!("global '{}' needs a value", g.name))?;
+            let init = g
+                .init
+                .as_ref()
+                .ok_or_else(|| format!("global '{}' needs a value", g.name))?;
             let init = self.const_expr(&format!("global {}", g.name), init, g.ty)?;
             global_sec.global(global_type(g), &init);
         }
@@ -335,10 +384,30 @@ impl Compiler {
         let mut first_export: HashMap<(Space, u32), String> = HashMap::new();
         for item in &m.items {
             let (name, kind, target, space) = match item {
-                Item::Func(f) if f.export.is_some() => (f.export.as_ref().unwrap(), WExportKind::Func, &f.name, Space::Func),
-                Item::Global(g) if g.export.is_some() => (g.export.as_ref().unwrap(), WExportKind::Global, &g.name, Space::Global),
-                Item::Memory(x) if x.export.is_some() => (x.export.as_ref().unwrap(), WExportKind::Memory, &x.name, Space::Memory),
-                Item::Table(x) if x.export.is_some() => (x.export.as_ref().unwrap(), WExportKind::Table, &x.name, Space::Table),
+                Item::Func(f) if f.export.is_some() => (
+                    f.export.as_ref().unwrap(),
+                    WExportKind::Func,
+                    &f.name,
+                    Space::Func,
+                ),
+                Item::Global(g) if g.export.is_some() => (
+                    g.export.as_ref().unwrap(),
+                    WExportKind::Global,
+                    &g.name,
+                    Space::Global,
+                ),
+                Item::Memory(x) if x.export.is_some() => (
+                    x.export.as_ref().unwrap(),
+                    WExportKind::Memory,
+                    &x.name,
+                    Space::Memory,
+                ),
+                Item::Table(x) if x.export.is_some() => (
+                    x.export.as_ref().unwrap(),
+                    WExportKind::Table,
+                    &x.name,
+                    Space::Table,
+                ),
                 Item::Export(e) => {
                     let (kind, space) = match e.kind {
                         ExportKind::Func => (WExportKind::Func, Space::Func),
@@ -351,7 +420,9 @@ impl Compiler {
                 _ => continue,
             };
             let idx = self.lookup(space, target)?;
-            first_export.entry((space, idx)).or_insert_with(|| name.clone());
+            first_export
+                .entry((space, idx))
+                .or_insert_with(|| name.clone());
             exports.export(name, kind, idx);
         }
 
@@ -361,19 +432,33 @@ impl Compiler {
             let exprs;
             let items = match &e.items {
                 ElemItems::Funcs(fs) => {
-                    fidx = fs.iter().map(|f| self.lookup(Space::Func, f)).collect::<R<Vec<u32>>>()?;
+                    fidx = fs
+                        .iter()
+                        .map(|f| self.lookup(Space::Func, f))
+                        .collect::<R<Vec<u32>>>()?;
                     Elements::Functions(Cow::Borrowed(&fidx))
                 }
                 ElemItems::Exprs(kind, es) => {
-                    exprs = es.iter().map(|x| self.elem_expr(x)).collect::<R<Vec<_>>>()?;
-                    let rt = if *kind == RefKind::Func { RefType::FUNCREF } else { RefType::EXTERNREF };
+                    exprs = es
+                        .iter()
+                        .map(|x| self.elem_expr(x))
+                        .collect::<R<Vec<_>>>()?;
+                    let rt = if *kind == RefKind::Func {
+                        RefType::FUNCREF
+                    } else {
+                        RefType::EXTERNREF
+                    };
                     Elements::Expressions(rt, Cow::Borrowed(&exprs))
                 }
             };
             match &e.mode {
                 ElemMode::Passive => elem_sec.passive(items),
                 ElemMode::Declared => elem_sec.declared(items),
-                ElemMode::Active { table, explicit, offset } => {
+                ElemMode::Active {
+                    table,
+                    explicit,
+                    offset,
+                } => {
                     let ti = self.lookup(Space::Table, table)?;
                     let t = if *explicit {
                         Some(ti)
@@ -427,9 +512,10 @@ impl Compiler {
 
         let mut type_sec = TypeSection::new();
         for (p, r) in &self.types {
-            type_sec
-                .ty()
-                .function(p.iter().map(|v| val_type(*v)), r.iter().map(|v| val_type(*v)));
+            type_sec.ty().function(
+                p.iter().map(|v| val_type(*v)),
+                r.iter().map(|v| val_type(*v)),
+            );
         }
 
         // The name section holds only names the decompiler would not give anyway.
@@ -439,7 +525,10 @@ impl Compiler {
             .iter()
             .map(|i| (&i.name, Some(i.field.clone())))
             .chain(funcs.iter().enumerate().map(|(k, f)| {
-                (&f.name, first_export.get(&(Space::Func, (nimp + k) as u32)).cloned())
+                (
+                    &f.name,
+                    first_export.get(&(Space::Func, (nimp + k) as u32)).cloned(),
+                )
             }));
         names.add(
             1,
@@ -461,11 +550,41 @@ impl Compiler {
                 (k as u32, g.name.clone(), default)
             }),
         );
-        names.add(4, types.iter().enumerate().map(|(k, t)| (k as u32, t.name.clone(), format!("T{k}"))));
-        names.add(5, tables.iter().enumerate().map(|(k, t)| (k as u32, t.name.clone(), default_name("tbl", k as u32))));
-        names.add(6, memories.iter().enumerate().map(|(k, x)| (k as u32, x.name.clone(), default_name("mem", k as u32))));
-        names.add(8, elems.iter().enumerate().map(|(k, x)| (k as u32, x.name.clone(), default_name("e", k as u32))));
-        names.add(9, datas.iter().enumerate().map(|(k, x)| (k as u32, x.name.clone(), default_name("d", k as u32))));
+        names.add(
+            4,
+            types
+                .iter()
+                .enumerate()
+                .map(|(k, t)| (k as u32, t.name.clone(), format!("T{k}"))),
+        );
+        names.add(
+            5,
+            tables
+                .iter()
+                .enumerate()
+                .map(|(k, t)| (k as u32, t.name.clone(), default_name("tbl", k as u32))),
+        );
+        names.add(
+            6,
+            memories
+                .iter()
+                .enumerate()
+                .map(|(k, x)| (k as u32, x.name.clone(), default_name("mem", k as u32))),
+        );
+        names.add(
+            8,
+            elems
+                .iter()
+                .enumerate()
+                .map(|(k, x)| (k as u32, x.name.clone(), default_name("e", k as u32))),
+        );
+        names.add(
+            9,
+            datas
+                .iter()
+                .enumerate()
+                .map(|(k, x)| (k as u32, x.name.clone(), default_name("d", k as u32))),
+        );
         // Subsections go in id order: functions 1, locals 2, then the rest.
         let mut name_sec = NameSection::new();
         let any_names = any_locals || !names.maps.is_empty();
@@ -514,13 +633,17 @@ impl Compiler {
             module.section(&exports);
         }
         if let Some(f) = start {
-            module.section(&StartSection { function_index: self.lookup(Space::Func, f)? });
+            module.section(&StartSection {
+                function_index: self.lookup(Space::Func, f)?,
+            });
         }
         if !elem_sec.is_empty() {
             module.section(&elem_sec);
         }
         if data_count || self.uses_data_count.get() {
-            module.section(&DataCountSection { count: datas.len() as u32 });
+            module.section(&DataCountSection {
+                count: datas.len() as u32,
+            });
         }
         if !funcs.is_empty() {
             module.section(&code);
@@ -693,7 +816,14 @@ impl<'a> FnCompiler<'a> {
                 self.out.push(I::LocalSet(self.vars[&l.name].0));
             }
         }
+        // The body is the outermost block: `br 'fn` jumps to its end.
+        self.frames.push(Frame {
+            kind: Kind::Block,
+            label: Some(FN_LABEL.to_string()),
+            ty: f.result,
+        });
         self.block(&f.body, f.result)?;
+        self.frames.pop();
 
         let mut runs: Vec<(u32, ValType)> = Vec::new();
         for l in &f.locals {
@@ -743,7 +873,12 @@ impl<'a> FnCompiler<'a> {
                 Some(f) => f.result,
                 None => return self.err(format!("unknown function '{n}'")),
             },
-            Expr::Op { name, imms, keys, args } => match name.as_str() {
+            Expr::Op {
+                name,
+                imms,
+                keys,
+                args,
+            } => match name.as_str() {
                 "select" if !args.is_empty() => self.infer(&args[0])?,
                 _ => {
                     let (_, sig) = self.build_op(name, imms, keys)?;
@@ -754,6 +889,7 @@ impl<'a> FnCompiler<'a> {
                 None => None,
                 Some(els) => self.if_type(then, els)?,
             },
+            Expr::BrIf { value, .. } => self.infer(value)?,
             Expr::Block { ty, .. } | Expr::Loop { ty, .. } => *ty,
         })
     }
@@ -1027,7 +1163,25 @@ impl<'a> FnCompiler<'a> {
                 keys,
                 args,
             } => self.emit_op(name, imms, keys, args),
-            Expr::If { cond, then, els } => {
+            Expr::BrIf { label, value, cond } => {
+                let (d, ty, kind) = self.label_depth(label)?;
+                let ty = if kind == Kind::Loop { None } else { ty };
+                let Some(t) = ty else {
+                    return self.err(format!(
+                        "br_if '{label} carries no value; write `br_if '{label} condition;`"
+                    ));
+                };
+                self.emit_as(value, t)?;
+                self.emit_cond(cond)?;
+                self.out.push(I::BrIf(d));
+                Ok(Some(t))
+            }
+            Expr::If {
+                label,
+                cond,
+                then,
+                els,
+            } => {
                 let ty = match els {
                     None => None,
                     Some(els) => self.if_type(then, els)?,
@@ -1036,7 +1190,7 @@ impl<'a> FnCompiler<'a> {
                 self.out.push(I::If(block_type(ty)));
                 self.frames.push(Frame {
                     kind: Kind::If,
-                    label: None,
+                    label: label.clone(),
                     ty,
                 });
                 self.block(then, ty)?;
@@ -1070,7 +1224,12 @@ impl<'a> FnCompiler<'a> {
     }
 
     /// Builds an instruction call, resolving names in its brackets.
-    fn build_op(&self, name: &str, imms: &[Imm], keys: &[(String, Imm)]) -> R<(I<'static>, instr::Sig)> {
+    fn build_op(
+        &self,
+        name: &str,
+        imms: &[Imm],
+        keys: &[(String, Imm)],
+    ) -> R<(I<'static>, instr::Sig)> {
         let resolve = |s: Space, n: &str| self.m.spaces.get(&(s, n.to_string())).copied();
         instr::build(name, imms, keys, &resolve, &self.m.mt).or_else(|e| self.err(e))
     }
@@ -1145,8 +1304,11 @@ impl<'a> FnCompiler<'a> {
 
     fn label_depth(&self, l: &str) -> R<(u32, Option<Ty>, Kind)> {
         self.find_frame(
-            |f| matches!(f.kind, Kind::Block | Kind::Loop) && f.label.as_deref() == Some(l),
-            &format!("block or loop labeled '{l}"),
+            |f| {
+                matches!(f.kind, Kind::Block | Kind::Loop | Kind::If)
+                    && f.label.as_deref() == Some(l)
+            },
+            &format!("block, loop or if labeled '{l}"),
         )
     }
 
@@ -1242,22 +1404,40 @@ impl<'a> FnCompiler<'a> {
             }
             Stmt::BrIf(l, c) => {
                 let (d, ty, kind) = self.label_depth(l)?;
-                if kind == Kind::Block && ty.is_some() {
-                    return self.err("br_if to a block with a value is not supported yet");
+                if kind != Kind::Loop && ty.is_some() {
+                    return self.err(format!(
+                        "br_if '{l} needs a value: write `br_if '{l} value if condition`"
+                    ));
                 }
                 self.emit_cond(c)?;
                 self.out.push(I::BrIf(d));
             }
-            Stmt::BrTable(ls, def, idx) => {
+            Stmt::BrTable(ls, def, v, idx) => {
                 let mut depths = Vec::new();
-                for l in ls.iter().chain(std::iter::once(def)) {
+                let mut carried = None;
+                for (k, l) in std::iter::once(def).chain(ls.iter()).enumerate() {
                     let (d, ty, kind) = self.label_depth(l)?;
-                    if kind == Kind::Block && ty.is_some() {
-                        return self.err("br_table to a block with a value is not supported yet");
+                    let ty = if kind == Kind::Loop { None } else { ty };
+                    if k == 0 {
+                        carried = ty;
+                    } else if ty != carried {
+                        return self
+                            .err(format!("br_table: '{l} and '{def} take different values"));
                     }
                     depths.push(d);
                 }
-                let def = depths.pop().unwrap();
+                let def = depths.remove(0);
+                match (v, carried) {
+                    (Some(e), Some(t)) => self.emit_as(e, t)?,
+                    (None, None) => {}
+                    (Some(_), None) => return self.err("br_table: its targets take no value"),
+                    (None, Some(t)) => {
+                        return self.err(format!(
+                            "br_table needs a {} value: write `br_table [...] 'L value, index;`",
+                            t.name()
+                        ));
+                    }
+                }
                 self.emit_arg("br_table", idx, Val::I32)?;
                 self.out.push(I::BrTable(Cow::Owned(depths), def));
             }

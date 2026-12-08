@@ -71,10 +71,14 @@ fn field_space(field: &str) -> Option<(Space, Option<&'static str>)> {
         "function_index" => (Space::Func, None),
         "global_index" => (Space::Global, None),
         "tag_index" => (Space::Tag, None),
-        "type_index" | "struct_type_index" | "array_type_index" | "array_type_index_dst"
-        | "array_type_index_src" | "cont_type_index" | "argument_index" | "func_type_index" => {
-            (Space::Type, None)
-        }
+        "type_index"
+        | "struct_type_index"
+        | "array_type_index"
+        | "array_type_index_dst"
+        | "array_type_index_src"
+        | "cont_type_index"
+        | "argument_index"
+        | "func_type_index" => (Space::Type, None),
         _ => return None,
     })
 }
@@ -168,7 +172,11 @@ pub struct Sig {
 
 /// The types of an instruction, or None when it is not supported as a call.
 pub fn sig(op: &Operator, m: &ModTypes) -> Option<Sig> {
-    let plain = |p: &[Val], r: &[Val]| Sig { params: p.to_vec(), results: r.to_vec(), ends: false };
+    let plain = |p: &[Val], r: &[Val]| Sig {
+        params: p.to_vec(),
+        results: r.to_vec(),
+        ends: false,
+    };
     if let Some(row) = row_of(op) {
         return Some(plain(row.params, row.results));
     }
@@ -180,11 +188,19 @@ pub fn sig(op: &Operator, m: &ModTypes) -> Option<Sig> {
         }
         Operator::ReturnCallIndirect { type_index, .. } => {
             let (p, _) = ty(*type_index)?;
-            Sig { params: [p.as_slice(), &[Val::I32]].concat(), results: vec![], ends: true }
+            Sig {
+                params: [p.as_slice(), &[Val::I32]].concat(),
+                results: vec![],
+                ends: true,
+            }
         }
         Operator::ReturnCall { function_index } => {
             let (p, _) = ty(*m.funcs.get(*function_index as usize)?)?;
-            Sig { params: p.clone(), results: vec![], ends: true }
+            Sig {
+                params: p.clone(),
+                results: vec![],
+                ends: true,
+            }
         }
         Operator::TableInit { .. } | Operator::TableCopy { .. } => plain(&[Val::I32; 3], &[]),
         Operator::TableSize { .. } => plain(&[], &[Val::I32]),
@@ -315,9 +331,10 @@ impl FromImm for u32 {
                 Some(imm) => c.index(space, key, imm),
             },
             Some((space, None)) => {
-                let imm = c.pos.get(c.next).ok_or_else(|| {
-                    format!("{}: missing immediate {field} in [...]", c.name)
-                })?;
+                let imm = c
+                    .pos
+                    .get(c.next)
+                    .ok_or_else(|| format!("{}: missing immediate {field} in [...]", c.name))?;
                 c.next += 1;
                 c.index(space, field, imm)
             }
@@ -451,10 +468,7 @@ impl FromImm for wasmparser::V128 {
             let n = c.num(field)?;
             let (lo, hi) = (-(1i128 << (bits - 1)), (1i128 << bits) - 1);
             if n < lo || n > hi {
-                return Err(format!(
-                    "{}: {n} does not fit in a {bits}-bit lane",
-                    c.name
-                ));
+                return Err(format!("{}: {n} does not fit in a {bits}-bit lane", c.name));
             }
             let mask = (1u128 << bits) - 1;
             v |= ((n as u128) & mask) << (lane * bits);
@@ -504,9 +518,7 @@ impl FromImm for MemArg {
         let offset = c.key_num("offset")?.unwrap_or(0);
         let align = match c.key_num("align")? {
             None => c.natural,
-            Some(a) if a.is_power_of_two() && a.trailing_zeros() <= c.natural => {
-                a.trailing_zeros()
-            }
+            Some(a) if a.is_power_of_two() && a.trailing_zeros() <= c.natural => a.trailing_zeros(),
             Some(a) => {
                 return Err(format!(
                     "{}: align={a} must be a power of two no larger than {}",
@@ -537,10 +549,12 @@ impl ToImm for MemArg {
             return false;
         }
         if self.offset != 0 {
-            out.keys.push(("offset".into(), Imm::Num(self.offset as i128)));
+            out.keys
+                .push(("offset".into(), Imm::Num(self.offset as i128)));
         }
         if self.align as u32 != out.natural {
-            out.keys.push(("align".into(), Imm::Num(1i128 << self.align)));
+            out.keys
+                .push(("align".into(), Imm::Num(1i128 << self.align)));
         }
         if mem != 0 {
             let v = out.index(Space::Memory, mem);
@@ -628,7 +642,12 @@ pub fn describe(
     let variant = variant_of(op);
     let name = variant_name(variant)?;
     let natural = row(name).map_or(0, |r| r.align);
-    let mut out = Out { pos: vec![], keys: vec![], natural, name_of };
+    let mut out = Out {
+        pos: vec![],
+        keys: vec![],
+        natural,
+        name_of,
+    };
     describe_with(op, &mut out)?;
     Some((name, out.pos, out.keys))
 }
@@ -646,16 +665,28 @@ pub fn build(
         None => match CALLABLE_SPECIALS.iter().find(|(n, _)| *n == name) {
             Some((_, v)) => (*v, 0),
             None if is_special(name) => {
-                return Err(format!("{name} cannot be written as an instruction call yet"));
+                return Err(format!(
+                    "{name} cannot be written as an instruction call yet"
+                ));
             }
             None => return Err(format!("unknown instruction '{name}'")),
         },
     };
-    let mut c = Cursor { name, pos: imms, next: 0, keys, used: vec![], natural, resolve };
+    let mut c = Cursor {
+        name,
+        pos: imms,
+        next: 0,
+        keys,
+        used: vec![],
+        natural,
+        resolve,
+    };
     let op = build_operator(variant, &mut c)?;
     c.finish()?;
     let s = sig(&op, m).ok_or_else(|| format!("{name}: its immediates do not fit this module"))?;
-    let i = RoundtripReencoder.instruction(op).map_err(|e| format!("{name}: {e}"))?;
+    let i = RoundtripReencoder
+        .instruction(op)
+        .map_err(|e| format!("{name}: {e}"))?;
     Ok((i, s))
 }
 

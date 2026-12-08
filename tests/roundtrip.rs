@@ -151,6 +151,38 @@ fn wat_files_run_the_same_after_round_trip() {
 }
 
 #[test]
+fn branches_with_values_run_the_same_after_round_trip() {
+    let original = wat::parse_file("tests/wat/branches.wat").unwrap();
+    let src = wasmveneer::decompile_bytes(&original).unwrap();
+    for needed in [
+        "br_if 'L0 10 if",
+        "br_table ['L1, 'L0] 'L1 5, i;",
+        "if 'L0 x",
+        "br 'fn 4;",
+    ] {
+        assert!(
+            src.contains(needed),
+            "missing `{needed}` in
+{src}"
+        );
+    }
+    let again = compile(&src);
+    let opt = compile_opt(&src);
+    for wasm in [original, again, opt] {
+        let (mut s, i) = instance(&wasm);
+        assert_eq!(call!(s, i, "brif_value", (i32) -> i32, (1,)), 10);
+        assert_eq!(call!(s, i, "brif_value", (i32) -> i32, (0,)), 1);
+        assert_eq!(call!(s, i, "table_value", (i32) -> i32, (0,)), 105);
+        assert_eq!(call!(s, i, "table_value", (i32) -> i32, (1,)), 5);
+        assert_eq!(call!(s, i, "table_value", (i32) -> i32, (9,)), 105);
+        assert_eq!(call!(s, i, "if_label", (i32) -> i32, (1,)), 7);
+        assert_eq!(call!(s, i, "if_label", (i32) -> i32, (0,)), 8);
+        assert_eq!(call!(s, i, "body", (i32) -> i32, (1,)), 3);
+        assert_eq!(call!(s, i, "body", (i32) -> i32, (0,)), 4);
+    }
+}
+
+#[test]
 fn literals_keep_exact_bits() {
     let src = r#"
         export fn a() : int { -2147483648 }
