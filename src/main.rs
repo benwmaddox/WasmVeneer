@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "usage:
-  wasmveneer build <file.vn> [-o out.wasm] [--exact]   compile to a wasm binary
+  wasmveneer build <file.vn> [-o out.wasm] [--exact] [--strip-names]   compile to a wasm binary
+                                             (--strip-names leaves out the debug names section)
   wasmveneer wat <file.vn|file.wasm> [--exact] [--offsets]   compile (or read) and print wat text
   wasmveneer decompile <file.wasm|file.wat>  print source for a wasm module
   wasmveneer roundtrip <file>                check source -> wasm -> source -> wasm gives the same bytes";
@@ -37,8 +38,11 @@ fn run(args: &[String]) -> Result<(), String> {
     let file = rest.first().ok_or(USAGE)?;
     match cmd.as_str() {
         "build" => {
-            let wasm = wasmveneer::compile_source(&text(file)?, mode)
+            let mut wasm = wasmveneer::compile_source(&text(file)?, mode)
                 .map_err(|e| format!("{file}: {e}"))?;
+            if rest.iter().any(|a| a == "--strip-names") {
+                wasm = wasmveneer::without_names(&wasm)?;
+            }
             let out = match rest.iter().position(|a| a == "-o") {
                 Some(i) => PathBuf::from(rest.get(i + 1).ok_or("-o needs a path")?),
                 None => Path::new(file).with_extension("wasm"),

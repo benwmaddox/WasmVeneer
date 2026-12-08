@@ -211,6 +211,9 @@ instruction as written. The optimizer:
   (it never folds anything that traps at run time, such as `7 / 0`);
 - removes functions, imports, globals and memory that nothing exported can reach.
 
+`build --strip-names` leaves out the debug names section (the names of functions, locals and
+so on), so long, clear names cost nothing in the shipped module.
+
 Errors never depend on the mode: the whole program is type-checked as written first.
 
 ## How the decompiler works

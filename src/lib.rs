@@ -77,3 +77,22 @@ pub fn without_custom_sections(bytes: &[u8]) -> Result<Vec<u8>, String> {
     }
     Ok(m.finish())
 }
+
+/// The same module without its debug names (the `name` custom section): smaller, and runs the same.
+/// Other custom sections stay.
+pub fn without_names(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut m = wasm_encoder::Module::new();
+    for p in wasmparser::Parser::new(0).parse_all(bytes) {
+        let p = p.map_err(|e| e.to_string())?;
+        if let wasmparser::Payload::CustomSection(c) = &p
+            && c.name() == "name"
+        {
+            continue;
+        }
+        if let Some((id, range)) = p.as_section() {
+            let data = &bytes[range.start as usize..range.end as usize];
+            m.section(&wasm_encoder::RawSection { id, data });
+        }
+    }
+    Ok(m.finish())
+}
