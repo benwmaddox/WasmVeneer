@@ -32,7 +32,7 @@ must decompile, recompile and match. The pass rate is the progress number.
 | GC arrays | `type Ints = array mut int;`, `Ints.new(n, 0)`, `a[i]`, `a.len` | array.* |
 | Casts and tests | `r as ref Point`, `r is Point` | ref.cast, ref.test |
 | Tail calls | `return tail f(x);` | return_call |
-| Exceptions | `tag oops(int);`, `throw oops(5);`, `try { ... } catch oops(x) { ... } catch_all { ... }` | try_table/exnref |
+| Exceptions | `tag oops(int);`, `throw[oops](5)`, `throw_ref(e)`, `try_table 'b catch oops 'h catch_all_ref 'x { ... }` (done) | try_table/exnref |
 | Custom sections | `custom "producers" = bytes[...];` | custom sections, kept on round trip |
 | Code that is not tree-shaped | `asm { local.get 0 call $f i32.add }` | anything with values left between statements |
 
@@ -159,6 +159,20 @@ keeping dead code when an exact round trip is wanted.
   An if whose branches both jump away is written `: int` instead of refused.
 - Spec suite: 2351 of 2570 (91.5%), 215 files fully. Multi-value is complete; what is left
   is `br_table` targets with different but compatible types (1 module).
+
+## Exceptions (2026-12-08)
+
+- `tag oops(int, long) as T;` with `export`/`import` like other items; tag names are name
+  subsection 11. Tag types are registered after the functions' types and before block types.
+- `throw[oops](a, b)` and `throw_ref(e)` are instruction calls, like `return_call[f](x)`.
+- `try_table 'L (params) : results as T catch oops 'h catch_ref oops 'h2 catch_all 'h3
+  catch_all_ref 'h4 { ... }`: clause labels are outer labels, checked against what each
+  clause carries (`catch_ref` adds a `ref exn`).
+- Legacy `try`/`catch`/`delegate`/`rethrow` is refused: the spec tools no longer parse it and
+  wasmparser has it off by default, so the suite has no modules for it.
+- wasmi does not run exceptions; tests check round trips and validation.
+- Spec suite: 2379 of 2570 (92.6%). Three exception modules still differ only by dead code
+  after a throw.
 
 ## parse_http_date leaderboard entries (2026-12-08)
 

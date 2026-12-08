@@ -184,6 +184,23 @@ import "env" "log" fn log(int v);
 export "other_name" fn f() { }
 ```
 
+**Exceptions**: a tag lists the values a throw carries. `throw[oops](x)` throws, and
+`throw_ref(e)` throws an `exnref` again. A `try_table` is a block with catch clauses, written
+before its body; each jumps to an outer label with what it carries:
+
+```
+tag oops(int);                          // also: export tag, import "env" "e" tag e(long);
+let code, e = block 'h : (int, exnref) {
+  return try_table 'body : int catch_ref oops 'h {
+    check(x)                            // a throw of oops in here jumps to 'h
+  };
+};
+```
+
+`catch oops 'h` carries the tag's values, `catch_ref oops 'h` adds the exception, `catch_all 'h`
+carries nothing, and `catch_all_ref 'h` carries just the exception. The older `try`/`catch`/
+`delegate` form is refused.
+
 ## Optimizing
 
 `build` and `wat` optimize by default; add `--exact` to compile every function and
@@ -215,7 +232,7 @@ names what is missing, never a guess.
 
 ## Not supported yet
 
-- Exceptions (tags, `try_table`), stack switching, custom descriptors and exact types
+- Legacy exceptions (`try`/`catch`/`delegate`), stack switching, custom descriptors and exact types
 - `br_table` targets that take different types
 - Code after an unconditional jump is dropped when decompiling, so such modules come back smaller
 - Numbers padded to a fixed width (as LLVM writes them for linking) come back unpadded

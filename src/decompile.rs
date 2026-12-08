@@ -31,6 +31,7 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
     let mut tables: Vec<wasmparser::TableType> = Vec::new();
     let mut table_inits: Vec<Option<wasmparser::ConstExpr>> = Vec::new();
     let mut memories: Vec<wasmparser::MemoryType> = Vec::new();
+    let mut tags: Vec<u32> = Vec::new();
     let mut globals: Vec<(wasmparser::GlobalType, wasmparser::ConstExpr)> = Vec::new();
     let mut exports: Vec<(String, ExternalKind, u32)> = Vec::new();
     let mut start: Option<u32> = None;
@@ -155,7 +156,11 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
                     }
                 }
             }
-            Payload::TagSection(_) => return Err("exception tags are not supported yet".into()),
+            Payload::TagSection(r) => {
+                for t in r {
+                    tags.push(t.map_err(e)?.func_type_idx);
+                }
+            }
             other => return Err(format!("unsupported section: {other:?}")),
         }
     }
@@ -165,12 +170,14 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
     let mut imp_tables = vec![];
     let mut imp_mems = vec![];
     let mut imp_globals = vec![];
+    let mut imp_tags = vec![];
     for (k, (_, _, ty)) in imports.iter().enumerate() {
         match ty {
             TypeRef::Func(t) => imp_funcs.push((k, *t)),
             TypeRef::Table(t) => imp_tables.push((k, *t)),
             TypeRef::Memory(t) => imp_mems.push((k, *t)),
             TypeRef::Global(t) => imp_globals.push((k, *t)),
+            TypeRef::Tag(t) => imp_tags.push((k, t.func_type_idx)),
             other => return Err(format!("{other:?} imports are not supported yet")),
         }
     }
@@ -189,6 +196,11 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
         .map(|x| x.1)
         .chain(globals.iter().map(|g| g.0))
         .collect();
+    let all_tag_types: Vec<u32> = imp_tags
+        .iter()
+        .map(|x| x.1)
+        .chain(tags.iter().copied())
+        .collect();
     let all_func_types: Vec<u32> = imp_funcs
         .iter()
         .map(|x| x.1)
@@ -197,13 +209,14 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
 
     // Exports go on their items (`export fn f`) when the section lists them
     // the way the compiler writes them: memories, tables, globals, then
-    // functions, each in index order, each at most once, none imported.
+    // tags, then functions, each in index order, each at most once, none imported.
     // Otherwise they are written as their own lines, in section order.
     let space_rank = |k: ExternalKind| match k {
         ExternalKind::Memory => 0,
         ExternalKind::Table => 1,
         ExternalKind::Global => 2,
-        ExternalKind::Func => 3,
+        ExternalKind::Tag => 3,
+        ExternalKind::Func => 4,
         _ => 9,
     };
     let imported = |k: ExternalKind, i: u32| match k {
@@ -211,6 +224,7 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
         ExternalKind::Table => (i as usize) < imp_tables.len(),
         ExternalKind::Memory => (i as usize) < imp_mems.len(),
         ExternalKind::Global => (i as usize) < imp_globals.len(),
+        ExternalKind::Tag => (i as usize) < imp_tags.len(),
         _ => true,
     };
     let prefix_exports = exports
@@ -258,7 +272,7 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
         let fallback = imp_funcs
             .get(i as usize)
             .map(|(k, _)| imports[*k].1.clone())
-            .or_else(|| export_of.get(&(3, i)).cloned())
+            .or_else(|| export_of.get(&(4, i)).cloned())
             .unwrap_or_else(|| format!("f{i}"));
         name_item(&mut names, Space::Func, i, fallback);
     }
@@ -268,6 +282,13 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
             .cloned()
             .unwrap_or_else(|| format!("g{i}"));
         name_item(&mut names, Space::Global, i, fallback);
+    }
+    for i in 0..all_tag_types.len() as u32 {
+        let fallback = export_of
+            .get(&(3, i))
+            .cloned()
+            .unwrap_or_else(|| format!("tag{i}"));
+        name_item(&mut names, Space::Tag, i, fallback);
     }
     for i in 0..all_mems.len() as u32 {
         name_item(&mut names, Space::Memory, i, default_name("mem", i));
@@ -348,6 +369,7 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
         globals: gvals,
         mt: ModTypes {
             funcs: all_func_types.clone(),
+            tags: all_tag_types.clone(),
             tables: all_tables
                 .iter()
                 .map(|t| mt.ref_of(t.element_type).unwrap_or(RefTy::FUNCREF))
@@ -410,10 +432,34 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
         })
     };
 
+    let tag_item = |i: u32, import: ImportFrom| -> R<Tag> {
+        let (p, r) = ctx
+            .mt
+            .func(all_tag_types[i as usize])
+            .ok_or("a tag's type is not a function type")?;
+        if !r.is_empty() {
+            return Err("a tag's type has results".into());
+        }
+        if p.iter().any(|v| concrete(*v)) {
+            ctx.used_types.set(true);
+        }
+        Ok(Tag {
+            name: name(Space::Tag, i),
+            export: if import.is_some() {
+                None
+            } else {
+                prefix_export(3, i)
+            },
+            import,
+            ty: None,
+            params: p.iter().map(|v| Ty::from_val(*v)).collect(),
+        })
+    };
+
     let mut type_items = Vec::new();
     let mut items = Vec::new();
     let no_names = HashMap::new();
-    let (mut fi, mut ti, mut mi, mut gi) = (0u32, 0u32, 0u32, 0u32);
+    let (mut fi, mut ti, mut mi, mut gi, mut xi) = (0u32, 0u32, 0u32, 0u32, 0u32);
     for (module, field, ty) in &imports {
         let from = Some((module.clone(), field.clone()));
         match ty {
@@ -460,6 +506,10 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
                 }));
                 gi += 1;
             }
+            TypeRef::Tag(_) => {
+                items.push(Item::Tag(tag_item(xi, from)?));
+                xi += 1;
+            }
             _ => unreachable!(),
         }
     }
@@ -490,6 +540,10 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
         }));
         gi += 1;
     }
+    for _ in &tags {
+        items.push(Item::Tag(tag_item(xi, None)?));
+        xi += 1;
+    }
     if !prefix_exports {
         for (n, k, i) in &exports {
             let (kind, space) = match k {
@@ -497,6 +551,7 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
                 ExternalKind::Table => (ExportKind::Table, Space::Table),
                 ExternalKind::Memory => (ExportKind::Memory, Space::Memory),
                 ExternalKind::Global => (ExportKind::Global, Space::Global),
+                ExternalKind::Tag => (ExportKind::Tag, Space::Tag),
                 other => return Err(format!("{other:?} exports are not supported yet")),
             };
             items.push(Item::Export(Export {
@@ -513,7 +568,7 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
         let lnames = local_names.get(&idx).unwrap_or(&no_names);
         let f = decompile_func(&ctx, idx, body, lnames, gnamer.clone())?;
         func_items.push(Func {
-            export: prefix_export(3, idx),
+            export: prefix_export(4, idx),
             ..f
         });
     }
@@ -607,6 +662,7 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
     let mut default_types: Vec<(&[Val], &[Val])> = Vec::new();
     for t in all_func_types
         .iter()
+        .chain(&all_tag_types)
         .chain(block_types.iter().filter(|t| block_needs(**t)))
     {
         let sig = ctx.mt.func(*t).unwrap();
@@ -661,6 +717,17 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
             let t = all_func_types[n_imp + k];
             if named(t) {
                 f.ty = Some(name(Space::Type, t));
+            }
+        }
+        // Tags come in index order: imports, then the tag section.
+        let mut k = 0;
+        for it in items.iter_mut() {
+            if let Item::Tag(x) = it {
+                let t = all_tag_types[k];
+                k += 1;
+                if named(t) {
+                    x.ty = Some(name(Space::Type, t));
+                }
             }
         }
     }
@@ -972,6 +1039,8 @@ struct DFrame {
     then_ty: Option<Ty>,
     /// The same for the block's own final value.
     tail_ty: Option<Ty>,
+    /// A try_table's clauses.
+    catches: Option<Vec<Catch>>,
 }
 
 impl DFrame {
@@ -991,6 +1060,7 @@ impl DFrame {
             then: None,
             then_ty: None,
             tail_ty: None,
+            catches: None,
         }
     }
 }
@@ -1449,8 +1519,16 @@ impl<'a> FnDec<'a> {
             Operator::Block { .. }
             | Operator::Loop { .. }
             | Operator::If { .. }
-            | Operator::Try { .. } => self.skip_depth += 1,
-            Operator::End | Operator::Else | Operator::Delegate { .. } if self.skip_depth == 0 => {
+            | Operator::Try { .. }
+            | Operator::TryTable { .. } => self.skip_depth += 1,
+            // Like else, a legacy catch starts new code that can run.
+            Operator::End
+            | Operator::Else
+            | Operator::Delegate { .. }
+            | Operator::Catch { .. }
+            | Operator::CatchAll
+                if self.skip_depth == 0 =>
+            {
                 if self.skipped > 0 {
                     let n = self.skipped;
                     let s = if n == 1 { "" } else { "s" };
@@ -1474,6 +1552,25 @@ impl<'a> FnDec<'a> {
         }
         match op {
             Operator::Block { blockty } => self.open(DK::Block, blockty)?,
+            Operator::TryTable { try_table } => {
+                // Clause labels count from outside the try_table.
+                let mut cs = vec![];
+                for c in try_table.catches {
+                    let (tag, with_ref, label) = match c {
+                        wasmparser::Catch::One { tag, label } => (Some(tag), false, label),
+                        wasmparser::Catch::OneRef { tag, label } => (Some(tag), true, label),
+                        wasmparser::Catch::All { label } => (None, false, label),
+                        wasmparser::Catch::AllRef { label } => (None, true, label),
+                    };
+                    cs.push(Catch {
+                        tag: tag.map(|t| self.ctx.names[&(Space::Tag, t)].clone()),
+                        with_ref,
+                        label: self.target(label)?.0,
+                    });
+                }
+                self.open(DK::Block, try_table.ty)?;
+                self.top().catches = Some(cs);
+            }
             Operator::Loop { blockty } => self.open(DK::Loop, blockty)?,
             Operator::If { blockty } => self.open(DK::If, blockty)?,
             Operator::Else => {
@@ -1501,6 +1598,7 @@ impl<'a> FnDec<'a> {
                     DK::Block => {
                         if f.ty.is_empty()
                             && f.inits.is_empty()
+                            && f.catches.is_none()
                             && let Some(w) = try_while(&f.label, &body)
                         {
                             return self.stmt(w);
@@ -1510,6 +1608,7 @@ impl<'a> FnDec<'a> {
                             params: f.inits,
                             results: f.ty.clone(),
                             ty: f.type_name,
+                            catches: f.catches,
                             body,
                         }
                     }
@@ -1984,6 +2083,12 @@ fn try_while(l1: &str, body: &Block) -> Option<Stmt> {
             visit_exprs(&mut probe, &mut |e| {
                 if let Expr::BrIf { label, .. } | Expr::BrOn { label, .. } = e {
                     found |= label == l1 || label == l2;
+                }
+                if let Expr::Block {
+                    catches: Some(cs), ..
+                } = e
+                {
+                    found |= cs.iter().any(|c| c.label == *l1 || c.label == *l2);
                 }
             });
             found

@@ -38,6 +38,7 @@ fn export_kind(w: &str) -> Option<ExportKind> {
         "table" => ExportKind::Table,
         "memory" => ExportKind::Memory,
         "global" => ExportKind::Global,
+        "tag" => ExportKind::Tag,
         _ => return None,
     })
 }
@@ -368,6 +369,35 @@ impl Parser {
                 min,
                 max,
                 long,
+            }));
+        }
+        if self.eat_kw("tag") {
+            // `tag oops(int, long) as T;`
+            let name = self.ident()?;
+            self.expect_punct("(")?;
+            let mut params = Vec::new();
+            if !self.eat_punct(")") {
+                loop {
+                    params.push(self.ty()?);
+                    if self.eat_punct(")") {
+                        break;
+                    }
+                    self.expect_punct(",")?;
+                }
+            }
+            let ty = if self.eat_kw("as") {
+                Some(self.ident()?)
+            } else {
+                None
+            };
+            self.expect_punct(";")?;
+            let export = named(export, &name);
+            return Ok(Item::Tag(Tag {
+                name,
+                export,
+                import,
+                ty,
+                params,
             }));
         }
         if self.eat_kw("global") {
@@ -788,7 +818,10 @@ impl Parser {
                 stmts.push(Stmt::Assign(name, e));
                 continue;
             }
-            let blocklike = self.is_kw("if") || self.is_kw("block") || self.is_kw("loop");
+            let blocklike = self.is_kw("if")
+                || self.is_kw("block")
+                || self.is_kw("loop")
+                || self.is_kw("try_table");
             let e = if blocklike {
                 self.primary()?
             } else {
@@ -1112,8 +1145,9 @@ impl Parser {
                 cond: Box::new(cond),
             });
         }
-        if self.is_kw("block") || self.is_kw("loop") {
+        if self.is_kw("block") || self.is_kw("loop") || self.is_kw("try_table") {
             let is_loop = self.is_kw("loop");
+            let is_try = self.is_kw("try_table");
             self.next();
             let label = self.label()?;
             let params = if matches!(self.peek(), Tok::Punct("(")) {
@@ -1127,6 +1161,28 @@ impl Parser {
             } else {
                 None
             };
+            // `catch oops 'h catch_all 'x`: a try_table's clauses, before its body.
+            let mut catches = vec![];
+            while let Tok::Ident(w) = self.peek().clone() {
+                let (tagged, with_ref) = match w.as_str() {
+                    "catch" => (true, false),
+                    "catch_ref" => (true, true),
+                    "catch_all" => (false, false),
+                    "catch_all_ref" => (false, true),
+                    _ => break,
+                };
+                if !is_try {
+                    return self.err(format!("`{w}` goes on a try_table, not a block or loop"));
+                }
+                self.next();
+                let tag = if tagged { Some(self.ident()?) } else { None };
+                let label = self.label()?;
+                catches.push(Catch {
+                    tag,
+                    with_ref,
+                    label,
+                });
+            }
             let body = self.block()?;
             return Ok(if is_loop {
                 Expr::Loop {
@@ -1142,6 +1198,7 @@ impl Parser {
                     params,
                     results,
                     ty,
+                    catches: is_try.then_some(catches),
                     body,
                 }
             });
@@ -1150,6 +1207,7 @@ impl Parser {
             Tok::Ident(name)
                 if name.contains('.')
                     || name == "select"
+                    || name == "throw_ref"
                     || matches!(self.peek_at(1), Tok::Punct("[")) =>
             {
                 self.next();
@@ -1358,6 +1416,7 @@ pub fn is_keyword(s: &str) -> bool {
                 | "else"
                 | "block"
                 | "loop"
+                | "try_table"
                 | "as"
                 | "select"
                 | "br_on_null"

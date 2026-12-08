@@ -1073,13 +1073,121 @@ fn locals_are_declared_near_their_first_use() {
     int x;
 ",
     ] {
-        assert!(src.contains(needed), "missing `{needed}` in
-{src}");
+        assert!(
+            src.contains(needed),
+            "missing `{needed}` in
+{src}"
+        );
     }
     let again = compile(&src);
     for wasm in [original, again] {
         let (mut s, i) = instance(&wasm);
         assert_eq!(call!(s, i, "places", (i32) -> i32, (4,)), 14);
         assert_eq!(call!(s, i, "inner", (i32) -> i32, (1,)), 1);
+    }
+}
+
+/// wasmi does not run exception handling, so these check the round trip and
+/// that the wasm validates, exact and optimized.
+#[test]
+fn exceptions_from_source() {
+    let src = r#"
+import "env" "fail" tag fail(long);
+export tag oops(int);
+tag pair(int, double);
+
+fn check(int x) : int {
+  if x < 0 {
+    throw[oops](x);
+  }
+  x
+}
+
+export fn safe(int x) : int {
+  (block 'caught : int {
+    return try_table 'body : int catch oops 'caught {
+      check(x)
+    };
+  }) + 1000
+}
+
+export fn again(int x) : int {
+  let code, e = block 'h : (int, exnref) {
+    return try_table 'body : int catch_ref oops 'h {
+      check(x)
+    };
+  };
+  if code > 5 {
+    throw_ref(e);
+  }
+  code
+}
+
+export fn any(int x) : int {
+  block 'none {
+    block 'all : exnref {
+      try_table 'body catch_all_ref 'all catch_all 'none {
+        throw[fail](7L);
+      }
+      return 0;
+    };
+    return 2;
+  }
+  1
+}
+
+fn pair_of(int x) {
+  try_table 'body catch_all 'fn {
+    throw[pair](x, 2.5);
+  }
+}
+
+// The optimizer inlines pair_of: its clause must then leave the inlined block.
+export fn call_pair(int x) : int {
+  pair_of(x);
+  x
+}
+"#;
+    let validate = |w: &[u8]| {
+        wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all())
+            .validate_all(w)
+            .unwrap_or_else(|e| panic!("invalid wasm: {e}"));
+    };
+    let exact = compile(src);
+    validate(&exact);
+    let opt = compile_opt(src);
+    validate(&opt);
+    let opt_src = wasmveneer::decompile_bytes(&opt).unwrap();
+    assert!(
+        !opt_src.contains("fn pair_of") && opt_src.contains("catch_all 'L"),
+        "pair_of should be inlined, its clause renamed:
+{opt_src}"
+    );
+    check_roundtrip(&exact, |b| b.to_vec(), "exceptions");
+}
+
+#[test]
+fn exception_errors_are_clear() {
+    for (src, want) in [
+        (
+            "tag oops(int);
+fn f() { block 'h { try_table 'b catch oops 'h { } } }",
+            "catch 'h: the label takes no value, but the clause carries int",
+        ),
+        (
+            "fn f() { block 'h { try_table 'b catch nope 'h { } } }",
+            "unknown tag 'nope'",
+        ),
+        (
+            "fn f() { block 'h catch_all 'h { } }",
+            "goes on a try_table",
+        ),
+        (
+            "fn f() : int { block 'h : int { try_table 'b catch_all_ref 'h { } 0 } }",
+            "catch_all_ref 'h: the label takes int, but the clause carries ref exn",
+        ),
+    ] {
+        let e = wasmveneer::compile_source(src, Mode::Exact).unwrap_err();
+        assert!(e.contains(want), "for {src}\nwanted `{want}`, got: {e}");
     }
 }

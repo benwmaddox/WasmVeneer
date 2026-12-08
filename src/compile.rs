@@ -15,8 +15,8 @@ use wasm_encoder::{
     BlockType, CodeSection, ConstExpr, DataCountSection, DataSection, ElementSection, Elements,
     EntityType, ExportKind as WExportKind, ExportSection, Function, FunctionSection, GlobalSection,
     GlobalType, Ieee32, Ieee64, ImportSection, IndirectNameMap, Instruction as I, MemorySection,
-    MemoryType, NameMap, NameSection, RefType, StartSection, TableSection, TableType, TypeSection,
-    ValType,
+    MemoryType, NameMap, NameSection, RefType, StartSection, TableSection, TableType, TagKind,
+    TagSection, TagType, TypeSection, ValType,
 };
 
 type R<T> = Result<T, String>;
@@ -288,17 +288,29 @@ impl Compiler {
         params: &[Param],
         results: &[Ty],
     ) -> R<u32> {
-        let (p, r) = sig_of(&params.iter().map(|p| p.ty).collect::<Vec<_>>(), results);
+        let ps: Vec<Ty> = params.iter().map(|p| p.ty).collect();
+        self.sig_type(&format!("fn {what}"), ty, &ps, results)
+    }
+
+    /// Like `func_type`, for any item with a signature (`what` names it).
+    fn sig_type(
+        &mut self,
+        what: &str,
+        ty: &Option<String>,
+        params: &[Ty],
+        results: &[Ty],
+    ) -> R<u32> {
+        let (p, r) = sig_of(params, results);
         if let Some(t) = ty {
             let i = self.lookup(Space::Type, t)?;
             match &self.types[i as usize].comp {
                 CompVal::Func(tp, tr) if *tp == p && *tr == r => {}
                 CompVal::Func(..) => {
                     return Err(format!(
-                        "fn {what}: its parameters and result do not match type {t}"
+                        "{what}: its parameters and result do not match type {t}"
                     ));
                 }
-                _ => return Err(format!("fn {what}: type {t} is not a function type")),
+                _ => return Err(format!("{what}: type {t} is not a function type")),
             }
             return Ok(i);
         }
@@ -354,6 +366,7 @@ impl Compiler {
         let mut globals: Vec<&Global> = vec![];
         let mut memories: Vec<&Memory> = vec![];
         let mut tables: Vec<&Table> = vec![];
+        let mut tags: Vec<&Tag> = vec![];
         // Declared types, each with its rec group (first index, length) when explicit.
         let mut types: Vec<(&TypeDef, Option<(u32, u32)>)> = vec![];
         // Explicit rec groups by first index and length; empty ones count too.
@@ -370,6 +383,7 @@ impl Compiler {
                 Item::Global(x) => globals.push(x),
                 Item::Memory(x) => memories.push(x),
                 Item::Table(x) => tables.push(x),
+                Item::Tag(x) => tags.push(x),
                 Item::Type(x) => types.push((x, None)),
                 Item::Rec(xs) => {
                     let g = (types.len() as u32, xs.len() as u32);
@@ -398,6 +412,7 @@ impl Compiler {
         globals.sort_by_key(|g| by_import(&g.import));
         memories.sort_by_key(|x| by_import(&x.import));
         tables.sort_by_key(|x| by_import(&x.import));
+        tags.sort_by_key(|x| by_import(&x.import));
         self.memories = memories.len() as u32;
 
         for (k, (t, _)) in types.iter().enumerate() {
@@ -471,6 +486,9 @@ impl Compiler {
         for (k, x) in tables.iter().enumerate() {
             self.bind(Space::Table, &x.name, k as u32)?;
         }
+        for (k, x) in tags.iter().enumerate() {
+            self.bind(Space::Tag, &x.name, k as u32)?;
+        }
         for (k, x) in datas.iter().enumerate() {
             self.bind(Space::Data, &x.name, k as u32)?;
         }
@@ -490,6 +508,11 @@ impl Compiler {
             let t = self.func_type(&f.name, &f.ty, &f.params, &f.results)?;
             func_sec.function(t);
             func_types.push(t);
+        }
+        // Tag types: after the functions', imports first.
+        let mut tag_types = vec![];
+        for t in &tags {
+            tag_types.push(self.sig_type(&format!("tag {}", t.name), &t.ty, &t.params, &[])?);
         }
         // Blocks with params or several results use a function type too: after
         // the functions' types, in the order the blocks are emitted.
@@ -531,6 +554,7 @@ impl Compiler {
         }
         self.mt = instr::ModTypes {
             funcs: func_types,
+            tags: tag_types.clone(),
             tables: tables.iter().map(|t| t.elem).collect(),
             mem64: memories.iter().map(|x| x.long).collect(),
             table64: tables.iter().map(|t| t.long).collect(),
@@ -605,6 +629,16 @@ impl Compiler {
                 Item::Global(x) if x.import.is_some() => {
                     (x.import.as_ref().unwrap(), global_type(x)?.into())
                 }
+                Item::Tag(x) if x.import.is_some() => {
+                    let k = self.lookup(Space::Tag, &x.name)?;
+                    (
+                        x.import.as_ref().unwrap(),
+                        EntityType::Tag(TagType {
+                            kind: TagKind::Exception,
+                            func_type_idx: tag_types[k as usize],
+                        }),
+                    )
+                }
                 _ => continue,
             };
             n_imports += 1;
@@ -626,6 +660,13 @@ impl Compiler {
         let mut mem_sec = MemorySection::new();
         for mm in memories.iter().filter(|x| x.import.is_none()) {
             mem_sec.memory(memory_type(mm));
+        }
+        let mut tag_sec = TagSection::new();
+        for (k, _) in tags.iter().enumerate().filter(|(_, t)| t.import.is_none()) {
+            tag_sec.tag(TagType {
+                kind: TagKind::Exception,
+                func_type_idx: tag_types[k],
+            });
         }
         let mut global_sec = GlobalSection::new();
         for g in globals.iter().filter(|g| g.import.is_none()) {
@@ -667,12 +708,19 @@ impl Compiler {
                     &x.name,
                     Space::Table,
                 ),
+                Item::Tag(x) if x.export.is_some() => (
+                    x.export.as_ref().unwrap(),
+                    WExportKind::Tag,
+                    &x.name,
+                    Space::Tag,
+                ),
                 Item::Export(e) => {
                     let (kind, space) = match e.kind {
                         ExportKind::Func => (WExportKind::Func, Space::Func),
                         ExportKind::Global => (WExportKind::Global, Space::Global),
                         ExportKind::Memory => (WExportKind::Memory, Space::Memory),
                         ExportKind::Table => (WExportKind::Table, Space::Table),
+                        ExportKind::Tag => (WExportKind::Tag, Space::Tag),
                     };
                     (&e.name, kind, &e.target, space)
                 }
@@ -883,6 +931,16 @@ impl Compiler {
                 .enumerate()
                 .map(|(k, x)| (k as u32, x.name.clone(), default_name("d", k as u32))),
         );
+        names.add(
+            11,
+            tags.iter().enumerate().map(|(k, t)| {
+                let default = match first_export.get(&(Space::Tag, k as u32)) {
+                    Some(e) if *e == t.name => e.clone(),
+                    _ => format!("tag{k}"),
+                };
+                (k as u32, t.name.clone(), default)
+            }),
+        );
         // Subsections go in id order: functions 1, locals 2, then the rest.
         let mut name_sec = NameSection::new();
         let module_name = m.items.iter().find_map(|i| match i {
@@ -895,7 +953,12 @@ impl Compiler {
         let any_names = any_locals || any_fields || !names.maps.is_empty() || module_name.is_some();
         names.maps.sort_by_key(|(sub, _)| *sub);
         let mut locals_done = !any_locals;
+        let mut tag_names = None;
         for (sub, map) in &names.maps {
+            if *sub == 11 {
+                tag_names = Some(map);
+                continue;
+            }
             if *sub > 2 && !locals_done {
                 name_sec.locals(&local_names);
                 locals_done = true;
@@ -917,6 +980,9 @@ impl Compiler {
         if any_fields {
             name_sec.fields(&field_names);
         }
+        if let Some(map) = tag_names {
+            name_sec.tags(map);
+        }
 
         let mut module = wasm_encoder::Module::new();
         if !type_sec.is_empty() {
@@ -933,6 +999,9 @@ impl Compiler {
         }
         if !mem_sec.is_empty() {
             module.section(&mem_sec);
+        }
+        if !tag_sec.is_empty() {
+            module.section(&tag_sec);
         }
         if !global_sec.is_empty() {
             module.section(&global_sec);
@@ -1394,20 +1463,33 @@ impl<'a> FnCompiler<'a> {
     }
 
     fn run(&mut self, f: &Func) -> R<Function> {
-        self.collect_temps(&f.body)?;
-        for l in &f.locals {
-            if let Some(init) = &l.init {
-                self.emit_as(init, l.ty)?;
-                self.out.push(I::LocalSet(self.vars[&l.name].0));
-            }
-        }
+        // Values given to the leading declarations run first, inside the
+        // body like any later declaration: they may hold blocks and lets.
+        let with_inits;
+        let body = if f.locals.iter().any(|l| l.init.is_some()) {
+            let mut stmts: Vec<Stmt> = f
+                .locals
+                .iter()
+                .filter(|l| l.init.is_some())
+                .map(|l| Stmt::Local(l.clone()))
+                .collect();
+            stmts.extend(f.body.stmts.iter().cloned());
+            with_inits = Block {
+                stmts,
+                tail: f.body.tail.clone(),
+            };
+            &with_inits
+        } else {
+            &f.body
+        };
+        self.collect_temps(body)?;
         // The body is the outermost block: `br 'fn` jumps to its end.
         self.frames.push(Frame {
             kind: Kind::Block,
             label: Some(FN_LABEL.to_string()),
             carries: f.results.clone(),
         });
-        self.block(&f.body, &f.results)?;
+        self.block(body, &f.results)?;
         self.frames.pop();
 
         let mut runs: Vec<(u32, ValType)> = Vec::new();
@@ -1930,6 +2012,7 @@ impl<'a> FnCompiler<'a> {
             results,
             ty,
             body,
+            ..
         }
         | Expr::Loop {
             label,
@@ -1946,8 +2029,17 @@ impl<'a> FnCompiler<'a> {
             self.emit_as(&p.init, p.ty)?;
         }
         let bt = self.block_type_of(label, params, results, ty)?;
-        self.out
-            .push(if is_loop { I::Loop(bt) } else { I::Block(bt) });
+        if let Expr::Block {
+            catches: Some(cs), ..
+        } = e
+        {
+            // Clause labels are outside the try_table: resolve them first.
+            let cs = cs.iter().map(|c| self.catch(c)).collect::<R<Vec<_>>>()?;
+            self.out.push(I::TryTable(bt, Cow::Owned(cs)));
+        } else {
+            self.out
+                .push(if is_loop { I::Loop(bt) } else { I::Block(bt) });
+        }
         self.frames.push(Frame {
             kind: if is_loop { Kind::Loop } else { Kind::Block },
             label: Some(label.clone()),
@@ -1962,6 +2054,62 @@ impl<'a> FnCompiler<'a> {
         self.frames.pop();
         self.out.push(I::End);
         Ok(results.clone())
+    }
+
+    /// A try_table clause: checks that its label takes what it carries.
+    fn catch(&self, c: &Catch) -> R<wasm_encoder::Catch> {
+        let (label, lts, _) = self.label_depth(&c.label)?;
+        let mut carries: Vec<Val> = vec![];
+        let tag = match &c.tag {
+            Some(t) => {
+                let Some(&k) = self.m.spaces.get(&(Space::Tag, t.clone())) else {
+                    return self.err(format!("unknown tag '{t}'"));
+                };
+                let (p, _) = self
+                    .m
+                    .mt
+                    .func(self.m.mt.tags[k as usize])
+                    .expect("a tag's type");
+                carries.extend(p.iter().copied());
+                Some(k)
+            }
+            None => None,
+        };
+        if c.with_ref {
+            carries.push(Val::Ref(RefTy {
+                nullable: false,
+                heap: Heap::Exn,
+            }));
+        }
+        let fits = carries.len() == lts.len()
+            && carries
+                .iter()
+                .zip(&lts)
+                .all(|(g, w)| self.m.mt.val_fits(*g, w.val()));
+        if !fits {
+            let got: Vec<Ty> = carries.iter().map(|v| Ty::from_val(*v)).collect();
+            return self.err(format!(
+                "{} '{}: the label takes {}, but the clause carries {}",
+                c.word(),
+                c.label,
+                if lts.is_empty() {
+                    "no value".to_string()
+                } else {
+                    types_name(&lts)
+                },
+                if got.is_empty() {
+                    "no value".to_string()
+                } else {
+                    types_name(&got)
+                }
+            ));
+        }
+        Ok(match (tag, c.with_ref) {
+            (Some(tag), false) => wasm_encoder::Catch::One { tag, label },
+            (Some(tag), true) => wasm_encoder::Catch::OneRef { tag, label },
+            (None, false) => wasm_encoder::Catch::All { label },
+            (None, true) => wasm_encoder::Catch::AllRef { label },
+        })
     }
 
     /// The type a block is written with: none, one value type, or a function type.

@@ -119,6 +119,8 @@ pub fn variant_name(variant: &str) -> Option<&'static str> {
 const CALLABLE_SPECIALS: &[(&str, &str)] = &[
     ("call_indirect", "CallIndirect"),
     ("return_call", "ReturnCall"),
+    ("throw", "Throw"),
+    ("throw_ref", "ThrowRef"),
     ("return_call_indirect", "ReturnCallIndirect"),
     ("table.init", "TableInit"),
     ("table.copy", "TableCopy"),
@@ -307,6 +309,22 @@ fn base_sig(op: &Operator, m: &ModTypes) -> Option<Sig> {
                 ends: true,
             }
         }
+        Operator::Throw { tag_index } => {
+            let (p, _) = ty(*m.tags.get(*tag_index as usize)?)?;
+            Sig {
+                params: p.to_vec(),
+                results: vec![],
+                ends: true,
+            }
+        }
+        Operator::ThrowRef => Sig {
+            params: vec![Val::Ref(RefTy {
+                nullable: true,
+                heap: Heap::Exn,
+            })],
+            results: vec![],
+            ends: true,
+        },
         Operator::TableInit { .. } | Operator::TableCopy { .. } => plain(&[Val::I32; 3], &[]),
         Operator::TableSize { .. } => plain(&[], &[Val::I32]),
         Operator::TableGet { table } => {

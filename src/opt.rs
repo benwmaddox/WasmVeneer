@@ -780,6 +780,9 @@ impl Inliner<'_> {
                 Node::Expr(Expr::BrIf { label, .. } | Expr::BrOn { label, .. }) if to_fn(label) => {
                     has_return = true
                 }
+                Node::Expr(Expr::Block {
+                    catches: Some(cs), ..
+                }) if cs.iter().any(|c| to_fn(&c.label)) => has_return = true,
                 _ => {}
             }
         });
@@ -798,6 +801,7 @@ impl Inliner<'_> {
             params: vec![],
             results: callee.results.clone(),
             ty: None,
+            catches: None,
             body: Block {
                 stmts: prologue,
                 tail: body.tail,
@@ -962,9 +966,20 @@ fn rename_expr(
             label,
             params,
             body,
+            catches,
             ..
+        } => {
+            label_name(labels, label);
+            // A clause jumping out of the callee now jumps out of the inlined block.
+            for c in catches.iter_mut().flatten() {
+                label_name(labels, &mut c.label);
+            }
+            for p in params {
+                rename_expr(&mut p.init, vars, labels, ret);
+            }
+            rename_block(body, vars, labels, ret);
         }
-        | Expr::Loop {
+        Expr::Loop {
             label,
             params,
             body,

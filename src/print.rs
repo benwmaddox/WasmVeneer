@@ -209,6 +209,17 @@ impl Printer {
                     g.name
                 ));
             }
+            Item::Tag(t) => {
+                let ps: Vec<&str> = t.params.iter().map(|p| p.name()).collect();
+                self.line(&format!(
+                    "{}{}tag {}({}){};",
+                    import_prefix(&t.import),
+                    export_prefix(&t.export, &t.name),
+                    t.name,
+                    ps.join(", "),
+                    type_suffix(&t.ty)
+                ));
+            }
             Item::Import(i) => {
                 self.line(&format!(
                     "import {} {} fn {}({}){}{};",
@@ -537,6 +548,7 @@ impl Printer {
                 results: rs,
                 ty,
                 body,
+                ..
             }
             | Expr::Loop {
                 label,
@@ -545,15 +557,25 @@ impl Printer {
                 ty,
                 body,
             } => {
-                let kw = if matches!(e, Expr::Loop { .. }) {
-                    "loop"
-                } else {
-                    "block"
+                let (kw, catches) = match e {
+                    Expr::Loop { .. } => ("loop", String::new()),
+                    Expr::Block {
+                        catches: Some(cs), ..
+                    } => (
+                        "try_table",
+                        cs.iter()
+                            .map(|c| match &c.tag {
+                                Some(t) => format!(" {} {t} '{}", c.word(), c.label),
+                                None => format!(" {} '{}", c.word(), c.label),
+                            })
+                            .collect(),
+                    ),
+                    _ => ("block", String::new()),
                 };
                 let ps = self.block_params(params);
                 (
                     format!(
-                        "{kw} '{label}{ps}{}{} {}",
+                        "{kw} '{label}{ps}{}{}{catches} {}",
                         results(rs),
                         type_suffix(ty),
                         self.block_text(body)

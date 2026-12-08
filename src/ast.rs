@@ -310,6 +310,8 @@ pub enum Item {
     Memory(Memory),
     Table(Table),
     Global(Global),
+    /// `tag oops(int, long);`: an exception tag, with the values a throw carries.
+    Tag(Tag),
     /// An imported function: `import "env" "log" fn log(int x);`
     Import(Import),
     Func(Func),
@@ -414,6 +416,18 @@ pub struct Memory {
     pub page_size_log2: Option<u32>,
 }
 
+/// `tag oops(int code);`: an exception tag. `throw[oops](1)` throws it with
+/// its values; a `try_table` catch clause names it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tag {
+    pub name: String,
+    pub export: Option<String>,
+    pub import: ImportFrom,
+    /// `as T`: the tag's function type, when it must be a particular type entry.
+    pub ty: Option<String>,
+    pub params: Vec<Ty>,
+}
+
 /// `table ops : funcref[4];` or `table ops : funcref[4, 8];`
 #[derive(Clone, Debug, PartialEq)]
 pub struct Table {
@@ -496,6 +510,7 @@ pub enum ExportKind {
     Table,
     Memory,
     Global,
+    Tag,
 }
 
 impl ExportKind {
@@ -505,6 +520,7 @@ impl ExportKind {
             ExportKind::Table => "table",
             ExportKind::Memory => "memory",
             ExportKind::Global => "global",
+            ExportKind::Tag => "tag",
         }
     }
 }
@@ -753,12 +769,18 @@ pub enum Expr {
     },
     /// `block 'L (int a = x) : (int, int) as T { ... }`: params, results and
     /// type name are all optional.
+    ///
+    /// With `catches` it is a `try_table`: `try_table 'L catch oops 'h { ... }`.
+    /// An exception thrown inside that a clause matches jumps to the clause's
+    /// label, an outer one, carrying what the clause says.
     Block {
         label: String,
         params: Vec<BlockParam>,
         results: Vec<Ty>,
         /// The declared function type to use, when it is not the one the compiler would pick.
         ty: Option<String>,
+        /// Some for a `try_table`, with its clauses in order (maybe none).
+        catches: Option<Vec<Catch>>,
         body: Block,
     },
     /// Like a block; a branch to a loop goes back to its start, carrying its params.
@@ -769,6 +791,29 @@ pub enum Expr {
         ty: Option<String>,
         body: Block,
     },
+}
+
+/// A `try_table` clause. `catch oops 'h` jumps to 'h with the tag's values;
+/// `catch_ref oops 'h` adds the exception itself (an `exnref`) after them;
+/// `catch_all 'h` carries nothing; `catch_all_ref 'h` carries the exception.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Catch {
+    /// None for `catch_all` and `catch_all_ref`.
+    pub tag: Option<String>,
+    /// The `_ref` forms: the exception travels too.
+    pub with_ref: bool,
+    pub label: String,
+}
+
+impl Catch {
+    pub fn word(&self) -> &'static str {
+        match (self.tag.is_some(), self.with_ref) {
+            (true, false) => "catch",
+            (true, true) => "catch_ref",
+            (false, false) => "catch_all",
+            (false, true) => "catch_all_ref",
+        }
+    }
 }
 
 /// `int a = x` in a block's head: x is computed before the block, and inside it

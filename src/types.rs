@@ -91,6 +91,8 @@ pub struct ModTypes {
     pub canon: Vec<u32>,
     /// Each function's type index, imports first.
     pub funcs: Vec<u32>,
+    /// Each exception tag's type index, imports first.
+    pub tags: Vec<u32>,
     /// Each table's element type, imports first.
     pub tables: Vec<RefTy>,
     /// Which memories and tables use 64-bit addresses, imports first.
