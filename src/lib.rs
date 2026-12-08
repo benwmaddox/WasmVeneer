@@ -11,6 +11,7 @@ pub mod lexer;
 pub mod op_table;
 pub mod opt;
 pub mod parser;
+mod place;
 pub mod print;
 pub mod types;
 

@@ -50,7 +50,8 @@ instructions, conversions, sign extension, saturating truncation, loads and stor
 reference types and atomics are not in it yet.
 Loads and stores take options: `i32.load[offset=16, align=1](p)`.
 
-**Functions** return their last expression. Locals must be declared at the top:
+**Functions** return their last expression. A local is declared anywhere in the body
+and is visible from there to the end of its block:
 
 ```
 export fn sum(int n) : int {
@@ -73,8 +74,12 @@ Branches can carry values: `br_if 'L v if c` gives `v` when it does not jump, an
 `br_table ['a] 'b v, index;`. An `if` takes a label when a branch targets it
 (`if 'L c { ... }`), and `'fn` is the function body (`br 'fn v;`).
 
-**Stack values**: `let s = e;` keeps a value on the wasm stack, with no local.
-It is used once, in the order it was made, before other code in its statement:
+Wasm locals belong to the whole function, so a declaration inside a loop does not reset
+the local on each pass: `int x;` is zero only before its first assignment. Locals are
+numbered in the order they are declared.
+
+**Stack values**: `let s = e;` names a value computed at that point. It can be used
+anywhere after its `let`, in its block and blocks inside it:
 
 ```
 let more = n > 9;   // computed first
@@ -82,11 +87,20 @@ n = n / 10;         // then n changes
 br_if 'again more;  // then the earlier result is used
 ```
 
-That is how optimizers such as wasm-opt shape code, so decompiled output uses it.
-The compiler refuses a `let` used twice, out of order, never, or inside a nested block.
+When each `let` is used once, in the order the values were made, at the start of its
+statement, the value stays on the wasm stack with no local. That is how optimizers such
+as wasm-opt shape code, so decompiled output uses it. Any other use (twice, out of
+order, after other code, inside a nested block) stores the value in a local instead.
+A `let` that is never used is an error.
+
+**Decompiling** declares each local right before its first use, in the innermost block
+that holds every use, and folds a first assignment into the declaration (`int x = e;`).
+A declaration with no value is kept out of loops. Because locals are numbered in
+declaration order, a local the original numbers early moves up when needed, so
+optimized code may still declare several locals together.
 
 **Several values**: a function can give more than one value. `(a, b)` writes them,
-and `let` names them, each kept on the stack like any `let`:
+and `let` names them:
 
 ```
 fn divmod(uint a, uint b) : (uint, uint) {

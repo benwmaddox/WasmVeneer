@@ -10,7 +10,7 @@ export fn multiply(int a, int b) : int {
   a * b
 }
 
-// Locals go at the top of the function.
+// A local is visible from its declaration to the end of its block.
 export fn factorial(int n) : long {
   long acc = 1L;
   int i = 2;

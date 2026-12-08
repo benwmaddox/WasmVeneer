@@ -752,7 +752,16 @@ impl Parser {
                 return Ok(Block { stmts, tail: None });
             }
             if self.peek_ty().is_some() {
-                return self.err("locals must be declared at the top of the function");
+                let ty = self.ty()?;
+                let name = self.ident()?;
+                let init = if self.eat_punct("=") {
+                    Some(self.expr()?)
+                } else {
+                    None
+                };
+                self.expect_punct(";")?;
+                stmts.push(Stmt::Local(Local { ty, name, init }));
+                continue;
             }
             // `br_if 'L v if c` gives a value, so it may end a block; `br_if 'L c;` does not.
             let value_br_if = self.is_kw("br_if") && {

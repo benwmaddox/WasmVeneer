@@ -93,7 +93,7 @@ Then:
 - Branches carry values (`br_if 'L v if c`, `br_table [...] 'L v, i;`), ifs take labels, and
   `'fn` names the function body.
 - Code that is not tree-shaped: `let s = e;` names a value left on the wasm stack (no local).
-  The compiler checks each is used once, in stack order; the optimizer lowers them to locals.
+  Used once, in stack order, it stays on the stack; any other use stores it in a local.
   This answers the open question above without `asm {}`. Ben may want a different keyword.
 - Both wasm-opt builds of the parse_http_date entry round-trip to identical bytes.
 

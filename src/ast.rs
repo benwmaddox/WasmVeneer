@@ -562,6 +562,9 @@ pub enum Stmt {
     /// It is used exactly once, and values are used in the order they were made.
     /// `let q, r = divmod(a, b);` names each value of an expression that gives several.
     Let(Vec<String>, Expr),
+    /// `int x = e;` after the start of a function body: visible from here to
+    /// the end of its block. (Declarations at the start are `Func::locals`.)
+    Local(Local),
     While {
         label: Option<String>,
         cond: Expr,
@@ -840,12 +843,94 @@ impl BrOn {
     }
 }
 
+/// A function's locals in index order: those at the start of the body, then
+/// those declared later, in source order.
+pub fn all_locals(f: &Func) -> Vec<&Local> {
+    let mut out: Vec<&Local> = f.locals.iter().collect();
+    stmts_in_order(&f.body, &mut |s| {
+        if let Stmt::Local(l) = s {
+            out.push(l);
+        }
+    });
+    out
+}
+
+/// Calls `f` on every statement in `b` and in blocks inside it, in source order.
+pub fn stmts_in_order<'a>(b: &'a Block, f: &mut dyn FnMut(&'a Stmt)) {
+    fn expr<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Stmt)) {
+        match e {
+            Expr::Lit(..) | Expr::Var(_) => {}
+            Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Tee(_, x) => expr(x, f),
+            Expr::Binary(_, a, b) => {
+                expr(a, f);
+                expr(b, f);
+            }
+            Expr::Call(_, xs) | Expr::Op { args: xs, .. } | Expr::Tuple(xs) => {
+                xs.iter().for_each(|x| expr(x, f))
+            }
+            Expr::BrIf { value, cond, .. } => {
+                expr(value, f);
+                expr(cond, f);
+            }
+            Expr::BrOn { value, .. } => expr(value, f),
+            Expr::If {
+                params,
+                cond,
+                then,
+                els,
+                ..
+            } => {
+                params.iter().for_each(|p| expr(&p.init, f));
+                expr(cond, f);
+                stmts_in_order(then, f);
+                if let Some(b) = els {
+                    stmts_in_order(b, f);
+                }
+            }
+            Expr::Block { params, body, .. } | Expr::Loop { params, body, .. } => {
+                params.iter().for_each(|p| expr(&p.init, f));
+                stmts_in_order(body, f);
+            }
+        }
+    }
+    for s in &b.stmts {
+        f(s);
+        match s {
+            Stmt::Expr(e)
+            | Stmt::Assign(_, e)
+            | Stmt::Let(_, e)
+            | Stmt::BrIf(_, e)
+            | Stmt::Return(Some(e))
+            | Stmt::Br(_, Some(e))
+            | Stmt::Local(Local { init: Some(e), .. }) => expr(e, f),
+            Stmt::BrTable(_, _, v, i) => {
+                if let Some(v) = v {
+                    expr(v, f);
+                }
+                expr(i, f);
+            }
+            Stmt::While { cond, body, .. } => {
+                expr(cond, f);
+                stmts_in_order(body, f);
+            }
+            _ => {}
+        }
+    }
+    if let Some(t) = &b.tail {
+        expr(t, f);
+    }
+}
+
 /// Calls `f` on every block, loop and if in `b`, in the order the compiler
 /// emits their instructions: a block's params come before it.
 pub fn blocks_in_order<'a>(b: &'a Block, f: &mut dyn FnMut(&'a Expr)) {
     fn stmt<'a>(s: &'a Stmt, f: &mut dyn FnMut(&'a Expr)) {
         match s {
-            Stmt::Expr(e) | Stmt::Assign(_, e) | Stmt::Let(_, e) | Stmt::BrIf(_, e) => expr(e, f),
+            Stmt::Expr(e)
+            | Stmt::Assign(_, e)
+            | Stmt::Let(_, e)
+            | Stmt::BrIf(_, e)
+            | Stmt::Local(Local { init: Some(e), .. }) => expr(e, f),
             Stmt::Return(Some(e)) | Stmt::Br(_, Some(e)) => expr(e, f),
             Stmt::BrTable(_, _, v, i) => {
                 if let Some(v) = v {

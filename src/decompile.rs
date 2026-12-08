@@ -1078,30 +1078,15 @@ fn decompile_func(
         .done
         .ok_or_else(|| format!("in fn {fname}: missing end"))?;
 
-    // The compiler turns `int x = e;` into a `local.set` at the start of the
-    // body, in declaration order. Fold those back into declarations.
-    let mut next = 0;
-    let mut folded = 0;
-    for s in &body.stmts {
-        let Stmt::Assign(name, e) = s else { break };
-        let Some(k) = locals.iter().position(|l| &l.name == name) else {
-            break;
-        };
-        if k < next {
-            break;
-        }
-        locals[k].init = Some(e.clone());
-        next = k + 1;
-        folded += 1;
-    }
-    body.stmts.drain(..folded);
+    // Each local is declared where it is first used.
+    crate::place::place_locals(&mut body, locals);
     Ok(Func {
         export: None,
         name: fname,
         ty: None,
         params,
         results,
-        locals,
+        locals: vec![],
         body,
     })
 }
@@ -2039,6 +2024,7 @@ fn visit(b: &mut Block, f: &mut dyn FnMut(&mut Stmt) -> bool) -> bool {
         let ok = match s {
             Stmt::Expr(e)
             | Stmt::Assign(_, e)
+            | Stmt::Local(Local { init: Some(e), .. })
             | Stmt::Let(_, e)
             | Stmt::BrIf(_, e)
             | Stmt::BrTable(_, _, None, e) => visit_expr(e, f),
@@ -2115,6 +2101,7 @@ fn stmt_exprs(s: &mut Stmt, f: &mut dyn FnMut(&mut Expr)) {
     match s {
         Stmt::Expr(e)
         | Stmt::Assign(_, e)
+        | Stmt::Local(Local { init: Some(e), .. })
         | Stmt::Let(_, e)
         | Stmt::BrIf(_, e)
         | Stmt::Return(Some(e))

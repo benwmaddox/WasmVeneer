@@ -3,13 +3,13 @@ fn divmod(uint a, uint b) : (uint, uint) {
   (a / b, a % b)
 }
 
-// `let` names several values; each is used once, like any `let`.
+// `let` names several values.
 export fn digit_sum(uint n) : uint {
   uint total = 0u;
   while n != 0u {
     let q, r = divmod(n, 10u);
-    total = r + total; // r is on top of the stack: it goes first, before other code
     n = q;
+    total = total + r; // uses that don't fit the stack order store r in a local
   }
   total
 }

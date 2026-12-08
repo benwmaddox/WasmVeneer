@@ -323,6 +323,24 @@ impl Compiler {
         (self.types.len() - 1) as u32
     }
 
+    /// Compiles a function. Each `let` stays on the wasm stack when its uses
+    /// allow; one used out of stack order is stored in a local instead, and the
+    /// function compiled again.
+    fn function(&self, f: &Func) -> R<Function> {
+        let mut demote = HashSet::new();
+        loop {
+            let mut fc = FnCompiler::new(self, f)?;
+            fc.demote = demote.clone();
+            match fc.run(f) {
+                Ok(body) => return Ok(body),
+                Err(e) => match fc.wants.take() {
+                    Some(ns) if ns.iter().any(|n| !demote.contains(n)) => demote.extend(ns),
+                    _ => return Err(e),
+                },
+            }
+        }
+    }
+
     /// Compiles a constant expression: a global's value or a segment offset.
     fn const_expr(&self, what: &str, e: &Expr, ty: Ty) -> R<ConstExpr> {
         let mut fc = FnCompiler::konst(self, what);
@@ -748,9 +766,10 @@ impl Compiler {
             }
         }
         for f in &funcs {
-            let body = FnCompiler::new(&self, f)?.run(f)?;
+            let body = self.function(f)?;
             code.function(&body);
-            let (names, n) = local_name_map(&f.params, &f.locals);
+            let locals: Vec<Local> = all_locals(f).into_iter().cloned().collect();
+            let (names, n) = local_name_map(&f.params, &locals);
             if n > 0 {
                 local_names.append(self.funcs[&f.name].index, &names);
                 any_locals = true;
@@ -1097,6 +1116,20 @@ struct FnCompiler<'a> {
     /// Where the current statement's code starts, and which pending values it used.
     stmt_out: usize,
     stmt_uses: Vec<usize>,
+    /// `let` values stored in locals because their uses don't fit the stack.
+    demote: HashSet<String>,
+    /// Set when a use doesn't fit the stack: the values to store in locals instead.
+    wants: Option<Vec<String>>,
+    /// For each `let` name, the names after it in the same `let` or block head:
+    /// those sit above it on the stack, so they go to locals with it.
+    later: HashMap<String, Vec<String>>,
+    /// `let` values whose `let` has run, in this block or one around it.
+    visible: HashSet<String>,
+    /// Every name the function reads.
+    mentioned: HashSet<String>,
+    /// Locals declared after the start of the body, and every local's type in index order.
+    later_locals: HashSet<String>,
+    local_tys: Vec<Ty>,
 }
 
 impl<'a> FnCompiler<'a> {
@@ -1115,21 +1148,34 @@ impl<'a> FnCompiler<'a> {
             pending: vec![],
             stmt_out: 0,
             stmt_uses: vec![],
+            demote: HashSet::new(),
+            wants: None,
+            later: HashMap::new(),
+            visible: HashSet::new(),
+            mentioned: HashSet::new(),
+            later_locals: HashSet::new(),
+            local_tys: vec![],
         }
     }
 
     fn new(m: &'a Compiler, f: &Func) -> R<Self> {
         let mut vars = HashMap::new();
+        let locals = all_locals(f);
         let all = f
             .params
             .iter()
             .map(|p| (&p.name, p.ty))
-            .chain(f.locals.iter().map(|l| (&l.name, l.ty)));
+            .chain(locals.iter().map(|l| (&l.name, l.ty)));
         for (i, (name, ty)) in all.enumerate() {
             if vars.insert(name.clone(), (i as u32, ty)).is_some() {
                 return Err(format!("in fn {}: '{name}' is declared twice", f.name));
             }
         }
+        let later_locals = locals[f.locals.len()..]
+            .iter()
+            .map(|l| l.name.clone())
+            .collect();
+        let local_tys = locals.iter().map(|l| l.ty).collect();
         Ok(FnCompiler {
             m,
             fname: f.name.clone(),
@@ -1143,7 +1189,31 @@ impl<'a> FnCompiler<'a> {
             pending: vec![],
             stmt_out: 0,
             stmt_uses: vec![],
+            demote: HashSet::new(),
+            wants: None,
+            later: HashMap::new(),
+            visible: HashSet::new(),
+            mentioned: HashSet::new(),
+            later_locals,
+            local_tys,
         })
+    }
+
+    /// Notes which names share one `let` or block head.
+    fn group(&mut self, ns: &[String]) {
+        for (k, n) in ns.iter().enumerate() {
+            self.later.insert(n.clone(), ns[k + 1..].to_vec());
+        }
+    }
+
+    /// A use that doesn't fit the stack: asks for `n` (and what sits above it
+    /// from the same `let`) to be stored in locals, and fails with `msg` if
+    /// that is not possible.
+    fn misfit<T>(&mut self, n: &str, msg: String) -> R<T> {
+        let mut ns = vec![n.to_string()];
+        ns.extend(self.later.get(n).cloned().unwrap_or_default());
+        self.wants = Some(ns);
+        self.err(msg)
     }
 
     /// Registers a stack value: a `let` name or a block param.
@@ -1151,7 +1221,7 @@ impl<'a> FnCompiler<'a> {
         if self.vars.contains_key(n) || self.temps.contains_key(n) {
             return self.err(format!("'{n}' is declared twice"));
         }
-        let local = if self.m.temps_as_locals {
+        let local = if self.m.temps_as_locals || self.demote.contains(n) {
             let i = (self.vars.len() + self.extra_locals.len()) as u32;
             self.extra_locals.push(t);
             Some(i)
@@ -1184,8 +1254,13 @@ impl<'a> FnCompiler<'a> {
                     for (n, t) in ns.iter().zip(ts) {
                         self.add_temp(n, t)?;
                     }
+                    self.group(ns);
                 }
-                Stmt::Expr(e) | Stmt::Assign(_, e) | Stmt::BrIf(_, e) => self.temps_in_expr(e)?,
+                Stmt::Expr(e)
+                | Stmt::Assign(_, e)
+                | Stmt::BrIf(_, e)
+                | Stmt::Local(Local { init: Some(e), .. }) => self.temps_in_expr(e)?,
+                Stmt::Local(Local { init: None, .. }) => {}
                 Stmt::BrTable(_, _, v, e) => {
                     if let Some(v) = v {
                         self.temps_in_expr(v)?;
@@ -1214,7 +1289,11 @@ impl<'a> FnCompiler<'a> {
 
     fn temps_in_expr(&mut self, e: &Expr) -> R<()> {
         match e {
-            Expr::Lit(..) | Expr::Var(_) => Ok(()),
+            Expr::Lit(..) => Ok(()),
+            Expr::Var(n) => {
+                self.mentioned.insert(n.clone());
+                Ok(())
+            }
             Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Tee(_, x) => self.temps_in_expr(x),
             Expr::Binary(_, a, b) => {
                 self.temps_in_expr(a)?;
@@ -1239,6 +1318,7 @@ impl<'a> FnCompiler<'a> {
                     self.temps_in_expr(&p.init)?;
                     self.add_temp(&p.name, p.ty)?;
                 }
+                self.group(&params.iter().map(|p| p.name.clone()).collect::<Vec<_>>());
                 self.temps_in_expr(cond)?;
                 self.collect_temps(then)?;
                 if let Some(b) = els {
@@ -1251,6 +1331,7 @@ impl<'a> FnCompiler<'a> {
                     self.temps_in_expr(&p.init)?;
                     self.add_temp(&p.name, p.ty)?;
                 }
+                self.group(&params.iter().map(|p| p.name.clone()).collect::<Vec<_>>());
                 self.collect_temps(body)
             }
         }
@@ -1259,32 +1340,29 @@ impl<'a> FnCompiler<'a> {
     /// A use of a `let` value: nothing to emit, but it must be the next value
     /// on the stack, before any other code in the statement.
     fn use_temp(&mut self, n: &str) -> R<Option<Ty>> {
+        if !self.visible.contains(n) {
+            return self.err(format!(
+                "'{n}' is used before its `let`, or outside the block that has it"
+            ));
+        }
         let (t, local) = self.temps[n];
         if let Some(i) = local {
             self.out.push(I::LocalGet(i));
             return Ok(Some(t));
         }
         if !self.used_temps.insert(n.to_string()) {
-            return self.err(format!(
-                "'{n}' is used twice; a `let` value is used exactly once"
-            ));
+            return self.misfit(n, format!("'{n}' is used twice"));
         }
         let Some(i) = self.pending.iter().position(|p| p == n) else {
-            return self.err(format!(
-                "'{n}' is not on the stack here; a `let` value can't be used inside a nested block"
-            ));
+            return self.misfit(n, format!("'{n}' is not on the stack here"));
         };
         if self.out.len() != self.stmt_out {
-            return self.err(format!(
-                "'{n}' is used after other code in the same statement; `let` values must come first"
-            ));
+            return self.misfit(n, format!("'{n}' is used after other code"));
         }
         if let Some(&last) = self.stmt_uses.last()
             && i != last + 1
         {
-            return self.err(format!(
-                "'{n}' is used out of order; `let` values are used in the order they were made"
-            ));
+            return self.misfit(n, format!("'{n}' is used out of order"));
         }
         self.stmt_uses.push(i);
         Ok(Some(t))
@@ -1297,11 +1375,13 @@ impl<'a> FnCompiler<'a> {
         let r = f(self)?;
         if let (Some(&first), Some(&last)) = (self.stmt_uses.first(), self.stmt_uses.last()) {
             if last + 1 != self.pending.len() {
-                return self.err(format!(
-                    "'{}' is still on the stack above '{}'; use `let` values from the top down",
-                    self.pending[last + 1],
-                    self.pending[last]
-                ));
+                let above = self.pending[last + 1].clone();
+                if !self.mentioned.contains(&above) {
+                    return self.err(format!(
+                        "'{above}' is never used; a `let` value must be used"
+                    ));
+                }
+                return self.misfit(&above, format!("'{above}' is still on the stack"));
             }
             self.pending.truncate(first);
         }
@@ -1313,7 +1393,7 @@ impl<'a> FnCompiler<'a> {
         Err(format!("in fn {}: {}", self.fname, msg.as_ref()))
     }
 
-    fn run(mut self, f: &Func) -> R<Function> {
+    fn run(&mut self, f: &Func) -> R<Function> {
         self.collect_temps(&f.body)?;
         for l in &f.locals {
             if let Some(init) = &l.init {
@@ -1331,10 +1411,10 @@ impl<'a> FnCompiler<'a> {
         self.frames.pop();
 
         let mut runs: Vec<(u32, ValType)> = Vec::new();
-        for t in f
-            .locals
+        for t in self
+            .local_tys
             .iter()
-            .map(|l| l.ty)
+            .copied()
             .chain(self.extra_locals.iter().copied())
         {
             let v =
@@ -1354,6 +1434,14 @@ impl<'a> FnCompiler<'a> {
 
     /// (is local, index, type, mutable)
     fn var(&self, name: &str) -> R<(bool, u32, Ty, bool)> {
+        if self.later_locals.contains(name)
+            && !self.visible.contains(name)
+            && !self.frames.is_empty()
+        {
+            return self.err(format!(
+                "'{name}' is used before its declaration, or outside the block that declares it"
+            ));
+        }
         if self.temps.contains_key(name) {
             return self.err(format!(
                 "'{name}' is a `let` value on the stack; it can't be assigned"
@@ -1368,6 +1456,14 @@ impl<'a> FnCompiler<'a> {
         self.err(format!("unknown name '{name}'"))
     }
 
+    /// A variable's type, wherever it is declared.
+    fn var_ty(&self, name: &str) -> R<Ty> {
+        if let Some((_, t)) = self.vars.get(name) {
+            return Ok(*t);
+        }
+        Ok(self.var(name)?.2)
+    }
+
     // ---- types, worked out without emitting ----
 
     /// The type of an expression; None when it produces no value.
@@ -1375,7 +1471,7 @@ impl<'a> FnCompiler<'a> {
         Ok(match e {
             Expr::Lit(v, s) => Some(v.ty(*s)),
             Expr::Var(n) if self.temps.contains_key(n) => Some(self.temps[n].0),
-            Expr::Var(n) | Expr::Tee(n, _) => Some(self.var(n)?.2),
+            Expr::Var(n) | Expr::Tee(n, _) => Some(self.var_ty(n)?),
             Expr::Unary(UnOp::Neg, x) => self.infer(x)?,
             Expr::Unary(UnOp::Not, _) => Some(Ty::Bool),
             Expr::Binary(op, a, _) => {
@@ -2141,8 +2237,11 @@ impl<'a> FnCompiler<'a> {
 
     /// The same, for a block whose params start on its stack.
     fn block_with(&mut self, b: &Block, want: &[Ty], params: &[BlockParam]) -> R<()> {
-        // `let` values never cross into a block or out of it; params are the block's own.
+        // Stack values never cross into a block or out of it; params are the
+        // block's own. A `let` is visible from where it runs to the end of its block.
         let outer = std::mem::take(&mut self.pending);
+        let outer_visible = self.visible.clone();
+        self.visible.extend(params.iter().map(|p| p.name.clone()));
         for p in params.iter().rev() {
             if let Some(i) = self.temps[&p.name].1 {
                 self.out.push(I::LocalSet(i));
@@ -2204,11 +2303,14 @@ impl<'a> FnCompiler<'a> {
         if let Some(n) = self.pending.first()
             && !jumps_away
         {
-            return self.err(format!(
-                "'{n}' is never used; a `let` value must be used once"
-            ));
+            return self.err(if self.mentioned.contains(n) {
+                format!("'{n}' is used before its `let`, or outside the block that has it")
+            } else {
+                format!("'{n}' is never used; a `let` value must be used")
+            });
         }
         self.pending = outer;
+        self.visible = outer_visible;
         Ok(())
     }
 
@@ -2320,11 +2422,20 @@ impl<'a> FnCompiler<'a> {
                         self.out.push(I::LocalSet(i));
                     }
                 }
+                self.visible.extend(ns.iter().cloned());
             }
             Stmt::Expr(e) => {
                 for _ in self.emit_n(e)? {
                     self.out.push(I::Drop);
                 }
+            }
+            Stmt::Local(l) => {
+                if let Some(init) = &l.init {
+                    let i = self.vars[&l.name].0;
+                    self.emit_as(init, l.ty)?;
+                    self.out.push(I::LocalSet(i));
+                }
+                self.visible.insert(l.name.clone());
             }
             Stmt::Assign(n, e) => {
                 let (local, i, t, mutable) = self.var(n)?;

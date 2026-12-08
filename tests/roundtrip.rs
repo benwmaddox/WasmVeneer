@@ -301,8 +301,12 @@ fn types_are_strict() {
 
 #[test]
 fn other_errors_are_clear() {
-    let e = compile_err("fn f() { int a = 1; a = 2; int b; }");
-    assert!(e.contains("locals must be declared at the top"), "{e}");
+    let e = compile_err("fn f() : int { b = 2; int b; b }");
+    assert!(e.contains("'b' is used before its declaration"), "{e}");
+    let e = compile_err("fn f(bool c) : int { if c { int b = 1; } b }");
+    assert!(e.contains("outside the block that declares it"), "{e}");
+    let e = compile_err("fn f() { int b; if true { int b = 1; } }");
+    assert!(e.contains("'b' is declared twice"), "{e}");
     let e = compile_err("fn f(double a) : double { a % 2.0 }");
     assert!(e.contains("'%' does not work on double"), "{e}");
     let e = compile_err("fn f() : int { i32.load(0) }");
@@ -613,22 +617,46 @@ fn let_values_stay_on_the_stack() {
 fn let_values_used_wrongly_are_refused() {
     let wrap = |body: &str| format!("fn f(int a, int b) : int {{ {body} }}");
     let cases = [
-        // Swapped: the bytes would be the same as x - y, so this must not compile.
-        ("let x = a; let y = b; nop; y - x", "used out of order"),
-        ("let x = a; nop; x + x", "used twice"),
         ("let x = a; nop; b", "never used"),
+        ("let x = a; let y = b; nop; x", "'y' is never used"),
+        ("nop; x + let_after()", "unknown"),
         (
-            "let x = a; nop; block 'L : int { x }",
-            "can't be used inside a nested block",
+            "if a > 0 { let x = a; nop; } x",
+            "used before its `let`, or outside the block that has it",
         ),
-        ("let x = a; nop; b + x", "after other code"),
-        ("let x = a; let y = b; nop; x", "still on the stack above"),
         ("let x = a; x = 1; b", "can't be assigned"),
     ];
     for (body, want) in cases {
         let e = compile_err(&wrap(body));
         assert!(e.contains(want), "{body}: expected '{want}' in: {e}");
     }
+}
+
+#[test]
+fn let_values_used_anywhere_after_their_let() {
+    // Uses that don't fit the stack store the value in a local instead.
+    let cases = [
+        ("let x = a; let y = b; nop; y - x", -7),
+        ("let x = a; nop; x + x", 20),
+        ("let x = a; nop; block 'L : int { x }", 10),
+        ("let x = a; nop; b + x", 13),
+        ("let q, r = pair(a, b); nop; q * 100 + r", 1003),
+        ("let q, r = pair(a, b); r; q", 10),
+        ("let x = a; int n = 0; while n < 3 { n = n + 1; } x + n", 13),
+    ];
+    for (body, want) in cases {
+        let src = format!(
+            "fn pair(int a, int b) : (int, int) {{ (a, b) }} export fn f(int a, int b) : int {{ {body} }}"
+        );
+        for wasm in [compile(&src), compile_opt(&src)] {
+            let (mut s, i) = instance(&wasm);
+            assert_eq!(call!(s, i, "f", (i32, i32) -> i32, (10, 3)), want, "{body}");
+        }
+    }
+    // A let that fits the stack still leaves no local behind.
+    let wasm = compile("export fn f(int a) : int { let x = a + 1; nop; x * 2 }");
+    let wat = wasmprinter::print_bytes(&wasm).unwrap();
+    assert!(!wat.contains("(local "), "{wat}");
 }
 
 #[test]
@@ -1026,5 +1054,32 @@ fn multi_value_example_runs() {
             call!(s, i, "min_max", (i32, i32) -> (i32, i32), (2, 9)),
             (2, 9)
         );
+    }
+}
+
+#[test]
+fn locals_are_declared_near_their_first_use() {
+    let original = wat::parse_file("tests/wat/locals.wat").unwrap();
+    let src = wasmveneer::decompile_bytes(&original).unwrap();
+    for needed in [
+        "  int total = 0;
+  int i = 0;
+  block",
+        "      int tmp = i * i;",
+        "  long unused;
+  total
+",
+        "  if c != 0 {
+    int x;
+",
+    ] {
+        assert!(src.contains(needed), "missing `{needed}` in
+{src}");
+    }
+    let again = compile(&src);
+    for wasm in [original, again] {
+        let (mut s, i) = instance(&wasm);
+        assert_eq!(call!(s, i, "places", (i32) -> i32, (4,)), 14);
+        assert_eq!(call!(s, i, "inner", (i32) -> i32, (1,)), 1);
     }
 }

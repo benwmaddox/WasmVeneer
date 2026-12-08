@@ -366,6 +366,13 @@ impl Printer {
                 if e.is_blocklike() { t } else { format!("{t};") }
             }
             Stmt::Assign(n, e) => format!("{n} = {};", self.expr(e, 0)),
+            Stmt::Local(l) => {
+                let init = l
+                    .init
+                    .as_ref()
+                    .map_or(String::new(), |e| format!(" = {}", self.expr(e, 0)));
+                format!("{} {}{init};", l.ty.name(), l.name)
+            }
             Stmt::Let(n, e) => format!("let {} = {};", n.join(", "), self.expr(e, 0)),
             Stmt::While { label, cond, body } => {
                 let shown = label.as_ref().filter(|l| nested_jump(body, l));
@@ -634,6 +641,7 @@ fn nested_jump(b: &Block, label: &str) -> bool {
             }
             Stmt::Expr(e)
             | Stmt::Assign(_, e)
+            | Stmt::Local(Local { init: Some(e), .. })
             | Stmt::Let(_, e)
             | Stmt::BrIf(_, e)
             | Stmt::BrTable(_, _, None, e) => in_expr(e, label, deep),

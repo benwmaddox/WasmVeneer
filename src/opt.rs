@@ -52,6 +52,7 @@ fn walk_stmt<'a>(s: &'a Stmt, f: &mut dyn FnMut(Node<'a>)) {
     match s {
         Stmt::Expr(e)
         | Stmt::Assign(_, e)
+        | Stmt::Local(Local { init: Some(e), .. })
         | Stmt::Let(_, e)
         | Stmt::BrIf(_, e)
         | Stmt::BrTable(_, _, None, e) => walk_expr(e, f),
@@ -135,7 +136,7 @@ fn size(func: &Func) -> usize {
 fn has_let(func: &Func) -> bool {
     let mut found = false;
     walk_func(func, &mut |n| match n {
-        Node::Stmt(Stmt::Let(..)) => found = true,
+        Node::Stmt(Stmt::Let(..) | Stmt::Local(_)) => found = true,
         Node::Expr(
             Expr::Block { params, .. } | Expr::Loop { params, .. } | Expr::If { params, .. },
         ) if !params.is_empty() => found = true,
@@ -448,6 +449,7 @@ fn fold_stmt(s: &mut Stmt) {
     match s {
         Stmt::Expr(e)
         | Stmt::Assign(_, e)
+        | Stmt::Local(Local { init: Some(e), .. })
         | Stmt::Let(_, e)
         | Stmt::BrIf(_, e)
         | Stmt::BrTable(_, _, None, e) => fold_expr(e),
@@ -531,7 +533,7 @@ fn inline(m: &mut Module) {
                 .params
                 .iter()
                 .map(|p| p.name.clone())
-                .chain(f.locals.iter().map(|l| l.name.clone()))
+                .chain(all_locals(f).into_iter().map(|l| l.name.clone()))
                 .collect();
             let mut cx = Inliner {
                 cands: &cands,
@@ -597,6 +599,7 @@ impl Inliner<'_> {
             match s {
                 Stmt::Expr(e)
                 | Stmt::Assign(_, e)
+                | Stmt::Local(Local { init: Some(e), .. })
                 | Stmt::Let(_, e)
                 | Stmt::BrIf(_, e)
                 | Stmt::BrTable(_, _, None, e) => self.expr(e, in_loop),
@@ -845,6 +848,12 @@ fn rename_block(
             Stmt::Assign(n, e) => {
                 var_name(vars, n);
                 rename_expr(e, vars, labels, ret);
+            }
+            Stmt::Local(l) => {
+                var_name(vars, &mut l.name);
+                if let Some(e) = &mut l.init {
+                    rename_expr(e, vars, labels, ret);
+                }
             }
             Stmt::Let(ns, e) => {
                 ns.iter_mut().for_each(|n| var_name(vars, n));
