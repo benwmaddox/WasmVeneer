@@ -53,9 +53,8 @@ Open questions for Ben:
 5. **The rest.** Non-tree code (`asm {}` or a cleaner form), then signed/unsigned and
    bool inference so decompiled code uses `uint`/`bool` where the binary implies them.
 
-Decompiled names: the compiler should leave generated local names (`p0`, `l3`) out
-of the name section. Today they make a decompiled Stasis game's debug names grow
-from 580 to 3098 bytes.
+Decompiled names: done. The compiler leaves names the decompiler would invent (`p0`, `l3`, `f7`,
+export names) out of the name section; the Stasis game recompiles to 7,772 bytes from 7,867.
 
 ## Status after phase 1 (2026-12-08)
 

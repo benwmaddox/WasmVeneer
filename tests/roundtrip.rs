@@ -414,7 +414,7 @@ fn inlined_returns_and_recursion() {
     let wasm = compile_opt(src);
     let wat = wat_of(&wasm);
     assert!(
-        wat.contains("call $fact"),
+        wat.contains("call 0") || wat.contains("call $fact"),
         "recursive calls stay calls\n{wat}"
     );
     assert!(!wat.contains("$clamp"), "{wat}");

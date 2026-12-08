@@ -37,6 +37,26 @@ fn op_result(name: &str, row: &instr::Row) -> R<Option<Ty>> {
     }
 }
 
+/// Local names other than the decompiler's defaults (`p0` for parameter 0,
+/// `l0` for the first local), and how many there are.
+fn local_name_map(params: &[Param], locals: &[Local]) -> (NameMap, u32) {
+    let mut names = NameMap::new();
+    let mut n = 0;
+    for (k, p) in params.iter().enumerate() {
+        if p.name != format!("p{k}") {
+            names.append(k as u32, &p.name);
+            n += 1;
+        }
+    }
+    for (k, l) in locals.iter().enumerate() {
+        if l.name != format!("l{k}") {
+            names.append((params.len() + k) as u32, &l.name);
+            n += 1;
+        }
+    }
+    (names, n)
+}
+
 pub fn val_type(v: Val) -> ValType {
     match v {
         Val::I32 => ValType::I32,
@@ -240,18 +260,25 @@ impl Compiler {
         }
 
         let mut code = CodeSection::new();
+        // The name section leaves out names the decompiler would give anyway
+        // (p0, l3, f7, g2, export and import names), so it holds only chosen names.
         let mut local_names = IndirectNameMap::new();
+        let mut any_names = false;
         for i in &imports {
-            let mut names = NameMap::new();
-            for (k, p) in i.params.iter().enumerate() {
-                names.append(k as u32, &p.name);
+            let (names, n) = local_name_map(&i.params, &[]);
+            if n > 0 {
+                local_names.append(self.funcs[&i.name].index, &names);
+                any_names = true;
             }
-            local_names.append(self.funcs[&i.name].index, &names);
         }
         for f in &funcs {
-            let (body, names) = FnCompiler::new(&self, f)?.run(f)?;
+            let body = FnCompiler::new(&self, f)?.run(f)?;
             code.function(&body);
-            local_names.append(self.funcs[&f.name].index, &names);
+            let (names, n) = local_name_map(&f.params, &f.locals);
+            if n > 0 {
+                local_names.append(self.funcs[&f.name].index, &names);
+                any_names = true;
+            }
         }
 
         let mut types = TypeSection::new();
@@ -263,22 +290,36 @@ impl Compiler {
         }
 
         let mut func_names = NameMap::new();
-        for (k, name) in imports
+        let defaults = imports
             .iter()
-            .map(|i| &i.name)
-            .chain(funcs.iter().map(|f| &f.name))
-            .enumerate()
-        {
-            func_names.append(k as u32, name);
+            .map(|i| (&i.name, Some(i.field.clone())))
+            .chain(funcs.iter().map(|f| (&f.name, f.export.clone())));
+        let mut n_funcs = 0;
+        for (k, (name, given)) in defaults.enumerate() {
+            if given.as_deref() != Some(name.as_str()) && *name != format!("f{k}") {
+                func_names.append(k as u32, name);
+                n_funcs += 1;
+            }
         }
         let mut global_names = NameMap::new();
+        let mut n_globals = 0;
         for (k, g) in globals.iter().enumerate() {
-            global_names.append(k as u32, &g.name);
+            if g.export.as_deref() != Some(g.name.as_str()) && g.name != format!("g{k}") {
+                global_names.append(k as u32, &g.name);
+                n_globals += 1;
+            }
         }
         let mut names = NameSection::new();
-        names.functions(&func_names);
-        names.locals(&local_names);
-        names.globals(&global_names);
+        if n_funcs > 0 {
+            names.functions(&func_names);
+        }
+        if any_names {
+            names.locals(&local_names);
+        }
+        if n_globals > 0 {
+            names.globals(&global_names);
+        }
+        let any_names = n_funcs > 0 || any_names || n_globals > 0;
 
         let mut module = wasm_encoder::Module::new();
         if !self.types.is_empty() {
@@ -302,7 +343,9 @@ impl Compiler {
         if !funcs.is_empty() {
             module.section(&code);
         }
-        module.section(&names);
+        if any_names {
+            module.section(&names);
+        }
         Ok(module.finish())
     }
 }
@@ -446,7 +489,7 @@ impl<'a> FnCompiler<'a> {
         Err(format!("in fn {}: {}", self.fname, msg.as_ref()))
     }
 
-    fn run(mut self, f: &Func) -> R<(Function, NameMap)> {
+    fn run(mut self, f: &Func) -> R<Function> {
         for l in &f.locals {
             if let Some(init) = &l.init {
                 self.emit_as(init, l.ty)?;
@@ -468,17 +511,7 @@ impl<'a> FnCompiler<'a> {
             func.instruction(i);
         }
         func.instruction(&I::End);
-        let mut names = NameMap::new();
-        for (k, name) in f
-            .params
-            .iter()
-            .map(|p| &p.name)
-            .chain(f.locals.iter().map(|l| &l.name))
-            .enumerate()
-        {
-            names.append(k as u32, name);
-        }
-        Ok((func, names))
+        Ok(func)
     }
 
     /// (is local, index, type, mutable)
