@@ -70,9 +70,9 @@ fn join_data(m: &mut Module) {
     }
     // The gaps are known to be zero only in a memory the module makes itself: an imported or shared memory
     // may already hold bytes there, and joining would write zeros over them.
-    let own = m.items.iter().any(|i| {
-        matches!(i, Item::Memory(x) if x.name == segs[0].1 && x.import.is_none() && !x.shared)
-    });
+    let own = m.items.iter().any(
+        |i| matches!(i, Item::Memory(x) if x.name == segs[0].1 && x.import.is_none() && !x.shared),
+    );
     if !own {
         return;
     }
