@@ -955,6 +955,20 @@ fn block_params_from_source() {
         let (mut s, i) = instance(&wasm);
         assert_eq!(call!(s, i, "count", (i32) -> i32, (3,)), 6);
     }
+    // A small function whose if has params is not inlined: its param names stay its own.
+    let src = r"
+        fn pick(int a, bool c) : int {
+          if (int s0 = a) c : int { s0 + 1 } else { s0 - 1 }
+        }
+        export fn twice(int x) : int {
+          if (int s0 = x) x > 0 : int { pick(s0, true) } else { pick(s0, false) }
+        }
+    ";
+    for wasm in [compile(src), compile_opt(src)] {
+        let (mut s, i) = instance(&wasm);
+        assert_eq!(call!(s, i, "twice", (i32) -> i32, (5,)), 6);
+        assert_eq!(call!(s, i, "twice", (i32) -> i32, (-5,)), -6);
+    }
     let cases = [
         (
             "fn f() : int { block 'b (int a = 1) : int { 2 } }",
@@ -975,6 +989,10 @@ fn block_params_from_source() {
         (
             "fn f() { loop 'l (int a = 1) { br 'l; } }",
             "needs a value of type int",
+        ),
+        (
+            "fn f(bool c) : int { if (int a = 1) c { a } else { 2 } }",
+            "an if with params writes its results",
         ),
         (
             "fn f(bool c) : long { if (int a = 1) c : long { 2L } }",

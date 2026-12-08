@@ -136,11 +136,9 @@ fn has_let(func: &Func) -> bool {
     let mut found = false;
     walk_func(func, &mut |n| match n {
         Node::Stmt(Stmt::Let(..)) => found = true,
-        Node::Expr(Expr::Block { params, .. } | Expr::Loop { params, .. })
-            if !params.is_empty() =>
-        {
-            found = true
-        }
+        Node::Expr(
+            Expr::Block { params, .. } | Expr::Loop { params, .. } | Expr::If { params, .. },
+        ) if !params.is_empty() => found = true,
         _ => {}
     });
     found

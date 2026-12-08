@@ -1783,6 +1783,11 @@ impl<'a> FnCompiler<'a> {
         else {
             unreachable!("emit_if takes an if")
         };
+        if !params.is_empty() && results.is_none() {
+            return self.err(
+                "an if with params writes its results: `if (int a = x) c : int { ... }`, or `: ()` for none",
+            );
+        }
         let tys: Vec<Ty> = match (results, els) {
             (Some(rs), _) => rs.clone(),
             (None, None) => vec![],
