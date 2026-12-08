@@ -34,10 +34,15 @@ const int TENS = 368;          // eight 16-bit 10s
 const int LOW_BYTES = 384;     // eight 16-bit 255s
 const int TEXT_ZEROS = 400;    // twelve "0" bytes and a line feed: adding the digits makes their text
 const int LANE_NUMBERS = 416;  // 0 to 15: plus a count, a swizzle that moves bytes down by that many
-// Days in each month and days in the year before each month, by month (1 to 12); rows 16 on are for leap
-// years. Two loads replace the month arithmetic, and month 0 (no month) has 0 days, so it fails the day check.
-const int DAYS_IN_MONTH = 432;
-const int DAYS_BEFORE_MONTH = 464;   // 16-bit
+// Days in the year before each month (1 to 12), 16-bit; rows 16 on are for leap years. One load replaces the
+// month arithmetic.
+const int DAYS_BEFORE_MONTH = 432;
+// For each kind of year (the weekday of 1 January * 2, plus 1 in a leap year) and month, which DAY_MASKS group
+// the month uses. Months that do not exist use group 28, which has no days.
+const int MONTH_GROUPS = 496;
+// Weights for the IMF-fixdate numbers (century, year in century, hour, minute, second, day): one dot product
+// pairs them up into the year (century * 100 + year), the minute of the day (hour * 60 + minute) and the second.
+const int TIME_WEIGHTS = 720;  // eight 16-bit numbers
 // The input, the output, and the times of up to 8000 lines between the two passes.
 const int INPUT = 1024;
 const int OUTPUT = 66560;
@@ -45,6 +50,11 @@ const int TIMES = 591360;
 // Each year's entry (see year_entry), four bytes each, worked out the first time the year comes up.
 const int YEARS = 655360;
 const int TIMES_END = YEARS;
+// Which days of a month fall on each weekday, as bits (bit 1 is the 1st), in groups of eight masks (weekdays
+// 0 to 7) for each weekday the month starts on and each length (28 to 31 days): group = first weekday * 4 +
+// length - 28. A load and a bit test then check the day against the month's length (Feb 29 included) and the
+// named weekday together, with no division by 7.
+const int DAY_MASKS = YEARS + 40960;
 
 // ---------------------------------------------------------------------------
 // Values
@@ -58,6 +68,8 @@ const long INVALID = -9223372036854775807L - 1L;
 const int THREE_BYTES = 0xFFFFFF;
 // A slot no name matches: a loaded name has 0 in its fourth byte.
 const int EMPTY = 255;
+// The weekday of a name that is no weekday (0 is Monday): no day falls on it.
+const int NO_WEEKDAY = 7;
 
 // A pattern is text where `d` is a digit, `.` is any byte, and any other byte must be itself. These give the
 // numbers that check eight bytes of text against a pattern at once:
@@ -166,13 +178,19 @@ data mem[IMF_LOWEST] =
   //        "994 08:49:37 GMT"   (bytes 13 to 28)
   "000 00:00:00 GMT" +
   "999 29:59:59 GMT" +
-  // DIGIT_PICKS: the day (bytes 5, 6) and the year (12 to 15), then, in bytes 13 to 28, the hour (4, 5), minute
-  // (7, 8) and second (10, 11). 80 picks nothing (0), so the two swizzles can be or-ed together.
-  "\05\06\0c\0d\0e\0f\80\80\80\80\80\80\80\80\80\80" +
-  "\80\80\80\80\80\80\04\05\07\08\0a\0b\80\80\80\80";
+  // DIGIT_PICKS: two bytes for each 16-bit lane, in the order TIME_WEIGHTS needs: the century (bytes 12, 13), the
+  // year in the century (14, 15), then from bytes 13 to 28 the hour (4, 5), minute (7, 8) and second (10, 11), then
+  // the day (5, 6). 80 picks nothing (0), so the two swizzles can be or-ed together.
+  "\0c\0d\0e\0f\80\80\80\80\80\80\05\06\80\80\80\80" +
+  "\80\80\80\80\04\05\07\08\0a\0b\80\80\80\80\80\80";
 
 build {
   v128.store(ZEROS, i8x16.splat("0"));
+  i32.store16[offset=0](TIME_WEIGHTS, 100);
+  i32.store16[offset=2](TIME_WEIGHTS, 1);
+  i32.store16[offset=4](TIME_WEIGHTS, 60);
+  i32.store16[offset=6](TIME_WEIGHTS, 1);
+  i32.store16[offset=8](TIME_WEIGHTS, 1);
   v128.store(TENS, i16x8.splat(10));
   v128.store(LOW_BYTES, i16x8.splat(255));
   int lane = 0;
@@ -195,13 +213,42 @@ build {
     int before = 0;
     int month = 1;
     while month <= 12 {
-      int row = leap * 16 + month;
-      i32.store8[offset=DAYS_IN_MONTH](row, month_days(month, leap));
-      i32.store16[offset=DAYS_BEFORE_MONTH](row * 2, before);
+      i32.store16[offset=DAYS_BEFORE_MONTH]((leap * 16 + month) * 2, before);
       before = before + month_days(month, leap);
       month = month + 1;
     }
     leap = leap + 1;
+  }
+}
+
+// The address of a day mask (see DAY_MASKS).
+fn day_mask_at(int group, int weekday) : int { DAY_MASKS + (group * 8 + weekday) * 4 }
+
+build {
+  int group = 0;
+  while group < 28 {
+    int first = group >> 2;
+    int day = 1;
+    while day <= 28 + (group & 3) {
+      int at = day_mask_at(group, (first + day - 1) % 7);
+      i32.store(at, i32.load(at) | 1 << day);
+      day = day + 1;
+    }
+    group = group + 1;
+  }
+  memory.fill(MONTH_GROUPS, 28, 14 * 16);
+  int kind = 0;
+  while kind < 14 {
+    // the weekday each month starts on, from 1 January's
+    int starts = kind >> 1;
+    int month = 1;
+    while month <= 12 {
+      int length = month_days(month, kind & 1);
+      i32.store8[offset=MONTH_GROUPS](kind * 16 + month, starts * 4 + length - 28);
+      starts = (starts + length) % 7;
+      month = month + 1;
+    }
+    kind = kind + 1;
   }
 }
 
@@ -230,8 +277,8 @@ fn month_of(int name) : int {
   month
 }
 
-// A year's entry in the year table: (days from 1970-01-01 to 1 January, plus DAY_BIAS) * 2, plus 1 in a leap
-// year. Never 0, which marks a year not yet worked out.
+// A year's entry in the year table: days from 1970-01-01 to 1 January (plus DAY_BIAS) << 4, then the
+// weekday of 1 January (0 is Monday) * 2, plus 1 in a leap year. Never 0, which marks a year not yet worked out.
 fn year_entry(int year) : int {
   // whole years before this one, moved on by 400 so every count is positive (400 years are 146097 days;
   // 719162 days run from 1 January of year 1 to 1970)
@@ -239,11 +286,14 @@ fn year_entry(int year) : int {
   int days = before * 365 + (before >> 2) - i32.div_u(before, 100) + i32.div_u(before, 400) - 146097 - 719162;
   // a leap year divides by 4, or by 16 when it divides by 100 (that is, by 400)
   int leap_mask = 3 | (i32.rem_u(year, 100) == 0) as int * 12;
-  ((days + DAY_BIAS) << 1) | (year & leap_mask == 0) as int
+  // 1970-01-01 was a Thursday (3); 865564 is a multiple of 7 large enough to keep the sum positive
+  int weekday = i32.rem_u(days + 865564 + 3, 7);
+  ((days + DAY_BIAS) << 4) | weekday << 1 | (year & leap_mask == 0) as int
 }
 
-// Days since 1970-01-01 of a date, or NO_DATE when there is no such date (month 0, or a day outside the month).
-fn days_of(int year, int month, int day) : int {
+// Days since 1970-01-01 of a date that falls on `weekday` (0 is Monday), or NO_DATE when there is
+// no such date: month 0, a day outside the month, or another weekday.
+fn days_of(int year, int month, int day, int weekday) : int {
   // a year past 9999 comes only from a line that is invalid anyway: use year 0's entry, so the table stays right
   if i32.lt_u(9999, year) { year = 0; }
   int slot = YEARS + year * 4;
@@ -252,18 +302,14 @@ fn days_of(int year, int month, int day) : int {
     entry = year_entry(year);
     i32.store(slot, entry);
   }
-  // this month's row, in the leap year rows when the year is one
-  int row = month + (entry & 1) * 16;
-  int days = (entry >> 1) - DAY_BIAS + i32.load16_u[offset=DAYS_BEFORE_MONTH](row * 2) + day - 1;
-  if (month == 0) | (day < 1) | (day > i32.load8_u[offset=DAYS_IN_MONTH](row)) { days = NO_DATE; }
+  int days = (entry >> 4) - DAY_BIAS + i32.load16_u[offset=DAYS_BEFORE_MONTH]((month + (entry & 1) * 16) * 2) + day - 1;
+  int group = i32.load8_u[offset=MONTH_GROUPS]((entry & 15) * 16 + month);
+  // (days past 31 would wrap around in the shift)
+  int on_weekday = i32.shr_u(i32.load(day_mask_at(group, weekday)), day) & (day < 32) as int;
+  if on_weekday == 0 { days = NO_DATE; }
   days
 }
 
-// True when `days` (since 1970-01-01, a Thursday) is a date and falls on `weekday` (0 is Monday). 865567 is
-// a multiple of 7 plus 3 (Thursday), large enough that the sum is never negative.
-fn on_weekday(int days, int weekday) : bool {
-  (days != NO_DATE) & (i32.rem_u(days + 865567, 7) == weekday)
-}
 
 export fn render(int len) : long {
   int input_end = INPUT + len;
@@ -284,23 +330,25 @@ export fn render(int len) : long {
         v128 outside = v128.or(
           v128.or(i8x16.sub_sat_u(v128.load(IMF_LOWEST), front), i8x16.sub_sat_u(front, v128.load(IMF_HIGHEST))),
           v128.or(i8x16.sub_sat_u(v128.load(IMF_LOWEST_BACK), back), i8x16.sub_sat_u(back, v128.load(IMF_HIGHEST_BACK))));
-        // the twelve digits as six pairs (day, century, year in century, hour, minute, second), each pair one
-        // 16-bit lane with the tens digit in its low byte: tens * 10 + ones
+        // the twelve digits as six pairs (see DIGIT_PICKS), each pair one 16-bit lane with the tens digit in its
+        // low byte: tens * 10 + ones
         v128 pairs = i8x16.sub(
           v128.or(i8x16.relaxed_swizzle(front, v128.load(DIGIT_PICKS)), i8x16.relaxed_swizzle(back, v128.load(DIGIT_PICKS_BACK))),
           v128.load(ZEROS));
         v128 numbers = i16x8.add(v128.and(i16x8.mul(pairs, v128.load(TENS)), v128.load(LOW_BYTES)), i16x8.shr_u(pairs, 8));
-        int hour = i16x8.extract_lane_u[3](numbers);
-        int imf_time = hour * 3600 + i16x8.extract_lane_u[4](numbers) * 60 + i16x8.extract_lane_u[5](numbers);
-        int imf_year = i16x8.extract_lane_u[1](numbers) * 100 + i16x8.extract_lane_u[2](numbers);
-        int imf_days = days_of(imf_year, month_of(i32.load[offset=8](line) & THREE_BYTES), i16x8.extract_lane_u[0](numbers));
+        v128 sums = i32x4.dot_i16x8_s(numbers, v128.load(TIME_WEIGHTS));
+        int imf_year = i32x4.extract_lane[0](sums);
+        // minutes and seconds are at most 59 (the range check), so only the hour can push this past a day
+        int imf_minute = i32x4.extract_lane[1](sums);
+        int imf_time = imf_minute * 60 + i32x4.extract_lane[2](sums);
         int imf_weekday_name = i32.load(line) & THREE_BYTES;
         int imf_weekday_slot = weekday_slot(imf_weekday_name);
         int imf_weekday = i32.load8_u[offset=4](imf_weekday_slot);
-        if i32.load(imf_weekday_slot) != imf_weekday_name { imf_weekday = 99; }
+        if i32.load(imf_weekday_slot) != imf_weekday_name { imf_weekday = NO_WEEKDAY; }
+        int imf_days = days_of(imf_year, month_of(i32.load[offset=8](line) & THREE_BYTES), i16x8.extract_lane_u[5](numbers), imf_weekday);
         if !v128.any_true(outside) {
           long imf_value = (imf_days as long) * 86400L + (imf_time as long);
-          if !((hour < 24) & on_weekday(imf_days, imf_weekday)) { imf_value = INVALID; }
+          if (imf_minute >= 24 * 60) | (imf_days == NO_DATE) { imf_value = INVALID; }
           i64.store(times, imf_value);
           times = times + 8;
           line = line + 30;
@@ -370,17 +418,17 @@ export fn render(int len) : long {
           int name_slot = weekday_slot(weekday_name);
           int weekday_info = i32.load[offset=4](name_slot);
           int weekday = weekday_info & 255;
-          if i32.load(name_slot) != weekday_name { weekday = 99; }
+          if i32.load(name_slot) != weekday_name { weekday = NO_WEEKDAY; }
           if weekday_len > 3 {
             // the rest of the full name, after its first three letters: its length, then its bytes
             long rest_mask = (1L << ((weekday_len - 2) * 8) as long) - 1L;
             if weekday_info >> 8 != weekday_len
               || ((i64.load[offset=3](line) ^ i64.load[offset=8](name_slot)) & rest_mask) != 0L {
-              weekday = 99;
+              weekday = NO_WEEKDAY;
             }
           }
-          int days = days_of(year, month_of(month_name), day);
-          valid = wrong == 0L && time >= 0 && on_weekday(days, weekday);
+          int days = days_of(year, month_of(month_name), day, weekday);
+          valid = wrong == 0L && time >= 0 && days != NO_DATE;
           unix_time = (days as long) * 86400L + (time as long);
         }
         if !valid { unix_time = INVALID; }
