@@ -224,11 +224,110 @@ fn size(func: &Func) -> usize {
     n
 }
 
+/// True when a function declares a local after its first statement (`int x = e;` mid-body).
+fn has_local_stmt(func: &Func) -> bool {
+    let mut found = false;
+    walk_func(func, &mut |n| {
+        if let Node::Stmt(Stmt::Local(_)) = n {
+            found = true;
+        }
+    });
+    found
+}
+
+/// The function with every mid-body declaration moved to the top: `int x = e;` becomes `x = e;` where it was,
+/// and a bare `int x;` goes, since a wasm local belongs to the whole function and the declaration does nothing.
+/// The inliner then renames these locals and resets them in loops like any other.
+fn hoist_locals(func: &Func) -> Func {
+    fn block(b: &mut Block, out: &mut Vec<Local>) {
+        let stmts = std::mem::take(&mut b.stmts);
+        for mut st in stmts {
+            match &mut st {
+                Stmt::Local(l) => {
+                    out.push(Local {
+                        ty: l.ty,
+                        name: l.name.clone(),
+                        init: None,
+                    });
+                    match l.init.take() {
+                        Some(mut e) => {
+                            expr(&mut e, out);
+                            b.stmts.push(Stmt::Assign(l.name.clone(), e));
+                        }
+                        None => {}
+                    }
+                    continue;
+                }
+                Stmt::Expr(e) | Stmt::Assign(_, e) | Stmt::Let(_, e) | Stmt::BrIf(_, e) => {
+                    expr(e, out)
+                }
+                Stmt::Return(Some(e)) | Stmt::Br(_, Some(e)) => expr(e, out),
+                Stmt::BrTable(_, _, v, i) => {
+                    if let Some(v) = v {
+                        expr(v, out);
+                    }
+                    expr(i, out);
+                }
+                Stmt::While { cond, body, .. } => {
+                    expr(cond, out);
+                    block(body, out);
+                }
+                _ => {}
+            }
+            b.stmts.push(st);
+        }
+        if let Some(t) = &mut b.tail {
+            expr(t, out);
+        }
+    }
+    fn expr(e: &mut Expr, out: &mut Vec<Local>) {
+        match e {
+            Expr::Lit(..) | Expr::Var(_) => {}
+            Expr::Unary(_, a) | Expr::Cast(a, _) | Expr::Tee(_, a) => expr(a, out),
+            Expr::Binary(_, a, b) => {
+                expr(a, out);
+                expr(b, out);
+            }
+            Expr::Call(_, args) | Expr::Op { args, .. } | Expr::Tuple(args) => {
+                args.iter_mut().for_each(|a| expr(a, out))
+            }
+            Expr::If {
+                params,
+                cond,
+                then,
+                els,
+                ..
+            } => {
+                params.iter_mut().for_each(|p| expr(&mut p.init, out));
+                expr(cond, out);
+                block(then, out);
+                if let Some(b) = els {
+                    block(b, out);
+                }
+            }
+            Expr::BrIf { value, cond, .. } => {
+                expr(value, out);
+                expr(cond, out);
+            }
+            Expr::BrOn { value, .. } => expr(value, out),
+            Expr::Block { params, body, .. } | Expr::Loop { params, body, .. } => {
+                params.iter_mut().for_each(|p| expr(&mut p.init, out));
+                block(body, out);
+            }
+        }
+    }
+    let mut f = func.clone();
+    let mut out = vec![];
+    block(&mut f.body, &mut out);
+    f.locals.extend(out);
+    f
+}
+
 /// True when a function keeps values on the stack with `let`; those are not inlined.
 fn has_let(func: &Func) -> bool {
     let mut found = false;
     walk_func(func, &mut |n| match n {
-        Node::Stmt(Stmt::Let(..) | Stmt::Local(_)) => found = true,
+        Node::Stmt(Stmt::Let(..)) => found = true,
         Node::Expr(
             Expr::Block { params, .. } | Expr::Loop { params, .. } | Expr::If { params, .. },
         ) if !params.is_empty() => found = true,
@@ -252,17 +351,20 @@ fn has_tail_call(func: &Func) -> bool {
 
 /// Names a function reads or writes that are not its own params or locals.
 fn global_uses(func: &Func) -> HashSet<String> {
-    let own: HashSet<&String> = func
+    // Every name the function declares itself, wherever it is declared, is not a global.
+    let own: HashSet<String> = func
         .params
         .iter()
-        .map(|p| &p.name)
-        .chain(func.locals.iter().map(|l| &l.name))
+        .map(|p| p.name.clone())
+        .chain(all_locals(func).into_iter().map(|l| l.name.clone()))
         .collect();
     let mut lets = HashSet::new();
-    walk_func(func, &mut |n| {
-        if let Node::Stmt(Stmt::Let(xs, _)) = n {
-            lets.extend(xs.iter().cloned());
-        }
+    walk_func(func, &mut |n| match n {
+        Node::Stmt(Stmt::Let(xs, _)) => lets.extend(xs.iter().cloned()),
+        Node::Expr(
+            Expr::Block { params, .. } | Expr::Loop { params, .. } | Expr::If { params, .. },
+        ) => lets.extend(params.iter().map(|p| p.name.clone())),
+        _ => {}
     });
     let mut out = HashSet::new();
     walk_func(func, &mut |n| {
@@ -795,6 +897,14 @@ impl Inliner<'_> {
     }
 
     fn expand(&mut self, callee: &Func, args: Vec<Expr>, in_loop: bool) -> Expr {
+        // Declarations after the first statement move to the top, so they are renamed and reset with the rest.
+        let hoisted;
+        let callee = if has_local_stmt(callee) {
+            hoisted = hoist_locals(callee);
+            &hoisted
+        } else {
+            callee
+        };
         let mut assigned = HashSet::new();
         walk_func(callee, &mut |n| match n {
             Node::Stmt(Stmt::Assign(x, _)) | Node::Expr(Expr::Tee(x, _)) => {
