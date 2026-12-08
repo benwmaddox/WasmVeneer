@@ -1,0 +1,66 @@
+//! WasmVeneer: a thin, nicer syntax over WebAssembly.
+//!
+//! Source compiles to a wasm binary (and so to wat), and wasm or wat
+//! decompiles back to source.
+
+pub mod ast;
+pub mod compile;
+pub mod decompile;
+pub mod instr;
+pub mod lexer;
+pub mod op_table;
+pub mod opt;
+pub mod parser;
+pub mod print;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Every function and instruction as written. Decompiled code compiles
+    /// back to the same bytes in this mode.
+    Exact,
+    /// Inline, fold constants and drop unreachable functions.
+    Optimize,
+}
+
+/// Source text to a wasm binary.
+pub fn compile_source(src: &str, mode: Mode) -> Result<Vec<u8>, String> {
+    let m = parser::parse(src)?;
+    // The exact compile type-checks everything, including code the optimizer
+    // would remove, so errors never depend on the mode.
+    let exact = compile::compile(&m)?;
+    match mode {
+        Mode::Exact => Ok(exact),
+        Mode::Optimize => {
+            let mut m = m;
+            opt::optimize(&mut m);
+            compile::compile(&m).map_err(|e| format!("internal error in the optimizer: {e}"))
+        }
+    }
+}
+
+/// A wasm binary, or wat text, to source text.
+pub fn decompile_bytes(bytes: &[u8]) -> Result<String, String> {
+    let wasm = wat::parse_bytes(bytes).map_err(|e| e.to_string())?;
+    Ok(print::print(&decompile::decompile(&wasm)?))
+}
+
+/// A wasm binary to wat text.
+pub fn to_wat(wasm: &[u8]) -> Result<String, String> {
+    wasmprinter::print_bytes(wasm).map_err(|e| e.to_string())
+}
+
+/// Drops custom sections (such as names) so binaries from different tools
+/// compare by what they do.
+pub fn without_custom_sections(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut m = wasm_encoder::Module::new();
+    for p in wasmparser::Parser::new(0).parse_all(bytes) {
+        let p = p.map_err(|e| e.to_string())?;
+        if let Some((id, range)) = p.as_section()
+            && id != 0
+        {
+            let data = &bytes[range.start as usize..range.end as usize];
+            m.section(&wasm_encoder::RawSection { id, data });
+        }
+    }
+    Ok(m.finish())
+}

@@ -1,0 +1,529 @@
+use std::path::Path;
+use wasmi::{Engine, Linker, Module, Store};
+
+use wasmveneer::Mode;
+
+fn compile(src: &str) -> Vec<u8> {
+    wasmveneer::compile_source(src, Mode::Exact)
+        .unwrap_or_else(|e| panic!("compile failed: {e}\n{src}"))
+}
+
+fn compile_opt(src: &str) -> Vec<u8> {
+    wasmveneer::compile_source(src, Mode::Optimize)
+        .unwrap_or_else(|e| panic!("optimized compile failed: {e}\n{src}"))
+}
+
+fn strip_custom(bytes: &[u8]) -> Vec<u8> {
+    wasmveneer::without_custom_sections(bytes).unwrap()
+}
+
+/// Source -> wasm -> source -> wasm must give the same bytes, and the
+/// decompiled text must decompile to itself again.
+fn check_roundtrip(wasm1: &[u8], compare: impl Fn(&[u8]) -> Vec<u8>, what: &str) {
+    let src1 = wasmveneer::decompile_bytes(wasm1)
+        .unwrap_or_else(|e| panic!("{what}: decompile failed: {e}"));
+    let wasm2 = compile(&src1);
+    assert!(
+        compare(wasm1) == compare(&wasm2),
+        "{what}: bytes differ after round trip\n{src1}"
+    );
+    let src2 = wasmveneer::decompile_bytes(&wasm2).unwrap();
+    assert_eq!(src1, src2, "{what}: decompiled text is not stable");
+}
+
+#[test]
+fn examples_round_trip_to_identical_bytes() {
+    let mut n = 0;
+    for entry in std::fs::read_dir("examples").unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "vn") {
+            let wasm = compile(&std::fs::read_to_string(&path).unwrap());
+            check_roundtrip(&wasm, |b| b.to_vec(), &path.display().to_string());
+            n += 1;
+        }
+    }
+    assert!(n > 0);
+}
+
+#[test]
+fn wat_files_round_trip() {
+    for entry in std::fs::read_dir("tests/wat").unwrap() {
+        let path = entry.unwrap().path();
+        let wasm = wat::parse_file(&path).unwrap();
+        check_roundtrip(&wasm, strip_custom, &path.display().to_string());
+    }
+}
+
+fn instance(wasm: &[u8]) -> (Store<Vec<i32>>, wasmi::Instance) {
+    let mut config = wasmi::Config::default();
+    config.wasm_simd(true);
+    let engine = Engine::new(&config);
+    let module = Module::new(&engine, wasm).unwrap();
+    let mut store = Store::new(&engine, Vec::new());
+    let mut linker = Linker::new(&engine);
+    linker
+        .func_wrap("env", "log", |mut c: wasmi::Caller<Vec<i32>>, v: i32| {
+            c.data_mut().push(v)
+        })
+        .unwrap();
+    let inst = linker.instantiate_and_start(&mut store, &module).unwrap();
+    (store, inst)
+}
+
+macro_rules! call {
+    ($store:expr, $inst:expr, $name:literal, ($($p:ty),*) -> $r:ty, $args:expr) => {
+        $inst
+            .get_typed_func::<($($p,)*), $r>(&$store, $name)
+            .unwrap()
+            .call(&mut $store, $args)
+            .unwrap()
+    };
+}
+
+#[test]
+fn basics_example_runs() {
+    let src = std::fs::read_to_string(Path::new("examples/basics.vn")).unwrap();
+    for wasm in [compile(&src), compile_opt(&src)] {
+        basics_checks(&wasm);
+    }
+}
+
+fn basics_checks(wasm: &[u8]) {
+    let (mut s, i) = instance(wasm);
+    assert_eq!(
+        call!(s, i, "in_range", (i32, i32, i32) -> i32, (5, 0, 10)),
+        1
+    );
+    assert_eq!(
+        call!(s, i, "in_range", (i32, i32, i32) -> i32, (10, 0, 10)),
+        0
+    );
+    assert_eq!(call!(s, i, "sum_squares", (i32, i32) -> i32, (3, 4)), 25);
+    assert_eq!(call!(s, i, "multiply", (i32, i32) -> i32, (6, 7)), 42);
+    assert_eq!(
+        call!(s, i, "factorial", (i32) -> i64, (20,)),
+        2432902008176640000
+    );
+    assert_eq!(call!(s, i, "udiv", (i32, i32) -> i32, (-2, 2)), 0x7fff_ffff);
+    assert_eq!(
+        call!(s, i, "half_unsigned", (i32) -> i32, (-2,)),
+        0x7fff_ffff
+    );
+    assert_eq!(call!(s, i, "abs", (i32) -> i32, (-9,)), 9);
+    assert!((call!(s, i, "area", (f64) -> f64, (2.0,)) - 31.4159).abs() < 1e-9);
+    assert_eq!(call!(s, i, "bump", () -> i32, ()), 1);
+    assert_eq!(call!(s, i, "bump", () -> i32, ()), 2);
+    assert_eq!(s.data(), &vec![1, 2]);
+    assert_eq!(call!(s, i, "mem_sum", (i32) -> i32, (10,)), 45);
+    assert_eq!(
+        call!(s, i, "first_multiple", (i32, i32) -> i32, (3, 100)),
+        21
+    );
+    assert_eq!(
+        call!(s, i, "first_multiple", (i32, i32) -> i32, (5, 12)),
+        15
+    );
+    assert_eq!(call!(s, i, "classify", (i32) -> i32, (0,)), 100);
+    assert_eq!(call!(s, i, "classify", (i32) -> i32, (-5,)), -1);
+    assert_eq!(call!(s, i, "classify", (i32) -> i32, (5,)), 1);
+    assert_eq!(call!(s, i, "to_float", (i64) -> f32, (9,)), 4.5);
+}
+
+#[test]
+fn wat_files_run_the_same_after_round_trip() {
+    let original = wat::parse_file("tests/wat/mixed.wat").unwrap();
+    let again = compile(&wasmveneer::decompile_bytes(&original).unwrap());
+    for wasm in [original, again] {
+        let (mut s, i) = instance(&wasm);
+        assert_eq!(call!(s, i, "pick", (i32, i32, i32) -> i32, (1, 2, 0)), 2);
+        assert_eq!(call!(s, i, "ucmp", (i32, i32) -> i32, (1, -1)), 1);
+        assert_eq!(call!(s, i, "tee", (i32) -> i32, (5,)), 30);
+        assert_eq!(call!(s, i, "sw", (i32) -> i32, (0,)), 10);
+        assert_eq!(call!(s, i, "sw", (i32) -> i32, (1,)), 20);
+        assert_eq!(call!(s, i, "sw", (i32) -> i32, (7,)), 30);
+        assert_eq!(call!(s, i, "bytes", (i32) -> i64, (8,)), 255);
+        assert_eq!(call!(s, i, "grow", () -> i32, ()), 2);
+        assert_eq!(call!(s, i, "cond", (i32) -> i32, (7,)), 1);
+        assert_eq!(call!(s, i, "eq0", (i32) -> i32, (0,)), 1);
+        assert_eq!(call!(s, i, "notne", (i32) -> i32, (3,)), 0);
+        assert_eq!(call!(s, i, "both", (i32, i32) -> i32, (1, 2)), 1);
+    }
+}
+
+#[test]
+fn literals_keep_exact_bits() {
+    let src = r#"
+        export fn a() : int { -2147483648 }
+        export fn b() : long { -9223372036854775808L }
+        export fn c() : float { -0.0f }
+        export fn d() : float { float.nan:0x1 }
+        export fn e() : double { -double.inf }
+        export fn f() : uint { 0xffffffffu }
+        export fn g() : double { -(1.5) }
+        export fn h() : float { 16777216f }
+    "#;
+    let wasm = compile(src);
+    check_roundtrip(&wasm, |b| b.to_vec(), "literals");
+    let (mut s, i) = instance(&wasm);
+    assert_eq!(call!(s, i, "a", () -> i32, ()), i32::MIN);
+    assert_eq!(call!(s, i, "b", () -> i64, ()), i64::MIN);
+    assert_eq!(call!(s, i, "c", () -> f32, ()).to_bits(), 0x8000_0000);
+    assert_eq!(call!(s, i, "d", () -> f32, ()).to_bits(), 0x7f80_0001);
+    assert_eq!(call!(s, i, "e", () -> f64, ()), f64::NEG_INFINITY);
+    assert_eq!(call!(s, i, "f", () -> i32, ()), -1);
+    assert_eq!(call!(s, i, "g", () -> f64, ()), -1.5);
+    assert_eq!(call!(s, i, "h", () -> f32, ()), 16777216.0);
+}
+
+#[test]
+fn nested_loops_keep_labels_only_where_needed() {
+    let src = r#"
+        export fn find(int n) : int {
+          int i = 0;
+          int j = 0;
+          int hits = 0;
+          while 'outer i < n {
+            j = 0;
+            while j < n {
+              if i * j == 12 { break 'outer; }
+              if j == 2 { j = j + 1; continue; }
+              hits = hits + 1;
+              j = j + 1;
+            }
+            i = i + 1;
+          }
+          hits
+        }
+    "#;
+    let wasm = compile(src);
+    let out = wasmveneer::decompile_bytes(&wasm).unwrap();
+    assert!(out.contains("while 'L0 i < n"), "{out}");
+    assert!(out.contains("break 'L0;"), "{out}");
+    assert!(out.contains("continue;"), "{out}");
+    check_roundtrip(&wasm, |b| b.to_vec(), "nested loops");
+}
+
+fn compile_err(src: &str) -> String {
+    wasmveneer::compile_source(src, Mode::Exact).expect_err("should not compile")
+}
+
+#[test]
+fn types_are_strict() {
+    let cases = [
+        (
+            "fn f(long x) : long { x * 2 }",
+            "found long and int; write 2L",
+        ),
+        (
+            "fn f() { long x = 1; }",
+            "expected long, found int; write 1L",
+        ),
+        ("fn f(double x) : double { x + 1 }", "write 1.0"),
+        ("fn f(uint a, int b) : uint { a / b }", "found uint and int"),
+        ("fn f(int a, long b) : long { a + b }", "found int and long"),
+        (
+            "fn f(int x) { if x { } }",
+            "a condition must be bool, found int; compare instead",
+        ),
+        ("fn f(int x) { while x { } }", "a condition must be bool"),
+        ("fn f(int x) : bool { !x }", "'!' needs a bool, found int"),
+        (
+            "fn f(int x) : bool { x as bool }",
+            "does not convert to bool",
+        ),
+        (
+            "fn f(bool b) : double { b as double }",
+            "bool converts only to integer types",
+        ),
+        (
+            "fn f(bool b) : int { i32.popcnt(b) }",
+            "found bool (convert with `as int`)",
+        ),
+        (
+            "fn f(long x) : long { i64.shl(x, 1) }",
+            "takes long or ulong, found int; write 1L",
+        ),
+        (
+            "fn f(bool a, bool b) : bool { a + b }",
+            "'+' does not work on bool",
+        ),
+        (
+            "fn f(int a) : bool { a && true }",
+            "'&&' needs bool on both sides",
+        ),
+        (
+            "fn f(bool c) : int { if c { 1 } else { 2L } }",
+            "different types: int and long",
+        ),
+        ("global long g = 0;", "write 0L"),
+    ];
+    for (src, want) in cases {
+        let e = compile_err(src);
+        assert!(e.contains(want), "{src}\n  gave: {e}\n  wanted: {want}");
+    }
+}
+
+#[test]
+fn other_errors_are_clear() {
+    let e = compile_err("fn f() { int a = 1; a = 2; int b; }");
+    assert!(e.contains("locals must be declared at the top"), "{e}");
+    let e = compile_err("fn f(double a) : double { a % 2.0 }");
+    assert!(e.contains("'%' does not work on double"), "{e}");
+    let e = compile_err("fn f() : int { i32.load(0) }");
+    assert!(e.contains("needs a memory"), "{e}");
+    let e = compile_err("fn f() : int { 5000000000 }");
+    assert!(e.contains("does not fit in int"), "{e}");
+    let e = compile_err("fn f() { break; }");
+    assert!(e.contains("no enclosing while loop for break"), "{e}");
+    let e = compile_err("global int g = 1; fn f() { g = 2; }");
+    assert!(e.contains("not mutable"), "{e}");
+}
+
+#[test]
+fn bools_and_short_circuit() {
+    let src = r#"
+        global mut int calls = 0;
+        fn touch() : bool { calls = calls + 1; true }
+        export fn and_skips(int x) : int {
+          bool r = x > 0 && touch();
+          calls * 10 + r as int
+        }
+        export fn or_skips(int x) : int {
+          bool r = x > 0 || touch();
+          calls * 10 + r as int
+        }
+        export fn flags(int x) : long {
+          (x == 0) as long + ((x != 0) & (x < 5)) as long
+        }
+    "#;
+    for wasm in [compile(src), compile_opt(src)] {
+        let (mut s, i) = instance(&wasm);
+        assert_eq!(call!(s, i, "and_skips", (i32) -> i32, (-1,)), 0);
+        assert_eq!(call!(s, i, "and_skips", (i32) -> i32, (1,)), 11);
+        assert_eq!(call!(s, i, "or_skips", (i32) -> i32, (1,)), 11);
+        assert_eq!(call!(s, i, "or_skips", (i32) -> i32, (-1,)), 21);
+        assert_eq!(call!(s, i, "flags", (i32) -> i64, (0,)), 1);
+        assert_eq!(call!(s, i, "flags", (i32) -> i64, (3,)), 1);
+        assert_eq!(call!(s, i, "flags", (i32) -> i64, (9,)), 0);
+    }
+    check_roundtrip(&compile(src), |b| b.to_vec(), "bools");
+}
+
+#[test]
+fn x_not_zero_condition_is_free() {
+    let wat = wasmveneer::to_wat(&compile(
+        "export fn f(int x) : int { if x != 0 { 1 } else { 2 } }",
+    ))
+    .unwrap();
+    assert!(!wat.contains("i32.ne"), "{wat}");
+    let wat = wasmveneer::to_wat(&compile("export fn f(int x) : bool { x == 0 }")).unwrap();
+    assert!(
+        wat.contains("i32.eqz") && !wat.contains("i32.eq\n"),
+        "{wat}"
+    );
+}
+
+#[test]
+fn dead_code_is_dropped_with_a_comment() {
+    let wasm = wat::parse_str(
+        r#"(module
+          (func (export "f") (param $x i32) (result i32)
+            (block $out
+              (br $out)
+              (drop (i32.load (i32.const 0)))
+              (nop))
+            (return (local.get $x))
+            (i32.const 99))
+          (memory 1))"#,
+    )
+    .unwrap();
+    let src = wasmveneer::decompile_bytes(&wasm).unwrap();
+    assert!(
+        src.contains("// dropped 4 instructions here that could never run"),
+        "{src}"
+    );
+    assert!(
+        src.contains("// dropped 1 instruction here that could never run"),
+        "{src}"
+    );
+    let again = compile(&src);
+    let (mut s, i) = instance(&again);
+    assert_eq!(call!(s, i, "f", (i32) -> i32, (7,)), 7);
+}
+
+fn wat_of(wasm: &[u8]) -> String {
+    wasmveneer::to_wat(wasm).unwrap()
+}
+
+#[test]
+fn small_functions_are_inlined_and_removed() {
+    let src = r#"
+        fn sq(int x) : int { x * x }
+        fn unused() : int { 1 }
+        global int never = 3;
+        export fn f(int a) : int { sq(a) + sq(a + 1) }
+    "#;
+    let wasm = compile_opt(src);
+    let wat = wat_of(&wasm);
+    assert!(!wat.contains("call"), "{wat}");
+    assert!(
+        !wat.contains("$sq") && !wat.contains("$unused") && !wat.contains("$never"),
+        "{wat}"
+    );
+    let (mut s, i) = instance(&wasm);
+    assert_eq!(call!(s, i, "f", (i32) -> i32, (3,)), 25);
+}
+
+#[test]
+fn inlined_locals_reset_inside_loops() {
+    // sum_to is called once, inside a loop: its locals must start at zero each time.
+    let src = r#"
+        fn sum_to(int n) : int {
+          int s;
+          int i;
+          while i < n { s = s + i; i = i + 1; }
+          s
+        }
+        export fn g() : int {
+          int t = 0;
+          int k = 0;
+          while k < 3 { t = t + sum_to(4); k = k + 1; }
+          t
+        }
+    "#;
+    let wasm = compile_opt(src);
+    assert!(!wat_of(&wasm).contains("call"));
+    let (mut s, i) = instance(&wasm);
+    assert_eq!(call!(s, i, "g", () -> i32, ()), 18);
+}
+
+#[test]
+fn inlined_returns_and_recursion() {
+    let src = r#"
+        fn clamp(int x) : int {
+          if x < 0 { return 0; }
+          if x > 100 { return 100; }
+          x
+        }
+        export fn fact(int n) : int {
+          if n <= 1 { return 1; }
+          n * fact(n - 1)
+        }
+        export fn h(int a) : int { clamp(a) + clamp(a * 50) }
+    "#;
+    let wasm = compile_opt(src);
+    let wat = wat_of(&wasm);
+    assert!(
+        wat.contains("call $fact"),
+        "recursive calls stay calls\n{wat}"
+    );
+    assert!(!wat.contains("$clamp"), "{wat}");
+    let (mut s, i) = instance(&wasm);
+    assert_eq!(call!(s, i, "h", (i32) -> i32, (-3,)), 0);
+    assert_eq!(call!(s, i, "h", (i32) -> i32, (1,)), 51);
+    assert_eq!(call!(s, i, "h", (i32) -> i32, (5,)), 105);
+    assert_eq!(call!(s, i, "fact", (i32) -> i32, (5,)), 120);
+}
+
+#[test]
+fn constants_fold() {
+    let src = r#"
+        export fn k() : int { 2 * 3 + 1 }
+        export fn m() : uint { 0u - 1u }
+        export fn d() : int { 7 / 0 }
+        export fn c(int x) : int { if 1 < 2 { x } else { 0 - x } }
+        export fn w() : long { (5 as long) << 2L }
+    "#;
+    let wasm = compile_opt(src);
+    let wat = wat_of(&wasm);
+    assert!(
+        wat.contains("i32.const 7") && !wat.contains("i32.mul"),
+        "{wat}"
+    );
+    assert!(wat.contains("i32.const -1"), "{wat}");
+    assert!(
+        wat.contains("i32.div_s"),
+        "division by zero must stay to trap at run time\n{wat}"
+    );
+    assert!(!wat.contains("if"), "{wat}");
+    assert!(wat.contains("i64.const 20"), "{wat}");
+}
+
+#[test]
+fn simd_and_immediates_run() {
+    let src = r#"
+        export memory 1;
+        export fn sum4(int a, int b, int c, int d) : int {
+          v128 v = i32x4.add(v128.const[i32x4, 1, 2, 3, 4](), i32x4.splat(10));
+          v = i32x4.replace_lane[3](v, a + b + c + d);
+          i32x4.extract_lane[0](v) + i32x4.extract_lane[3](v)
+        }
+        export fn stored(int x) : int {
+          i32.store[offset=8](0, x);
+          i32.load8_u[offset=8, align=1](0) + i32.load[offset=4](4)
+        }
+        export fn any(int x) : bool { v128.any_true(i32x4.splat(x)) }
+    "#;
+    for wasm in [compile_opt(src), compile(src)] {
+        let (mut store, inst) = instance(&wasm);
+        let f = inst
+            .get_typed_func::<(i32, i32, i32, i32), i32>(&store, "sum4")
+            .unwrap();
+        assert_eq!(f.call(&mut store, (1, 2, 3, 4)).unwrap(), 11 + 10);
+        let f = inst.get_typed_func::<i32, i32>(&store, "stored").unwrap();
+        assert_eq!(f.call(&mut store, 0x1234).unwrap(), 0x34 + 0x1234);
+        let f = inst.get_typed_func::<i32, i32>(&store, "any").unwrap();
+        assert_eq!(
+            (
+                f.call(&mut store, 0).unwrap(),
+                f.call(&mut store, 5).unwrap()
+            ),
+            (0, 1)
+        );
+    }
+    check_roundtrip(&compile(src), |b| b.to_vec(), "simd");
+}
+
+#[test]
+fn immediate_errors_are_clear() {
+    let cases = [
+        (
+            "memory 1; fn f() : int { i32.load[align=8](0) }",
+            "align=8 must be a power of two no larger than 4",
+        ),
+        (
+            "memory 1; fn f() : int { i32.load[mem=1](0) }",
+            "mem=1, but the module has 1 memories",
+        ),
+        ("fn f() : int { i32.add[3](1, 2) }", "too many immediates"),
+        (
+            "fn f() : int { i32.add[offset=4](1, 2) }",
+            "does not take offset=",
+        ),
+        (
+            "fn f(v128 v) : int { i32x4.extract_lane(v) }",
+            "missing immediate lane",
+        ),
+        (
+            "fn f() : v128 { v128.const[i8x16, 300, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]() }",
+            "300 does not fit in a 8-bit lane",
+        ),
+        (
+            "fn f(v128 v) : int { i32x4.extract_lane[4](v) }",
+            "lane 4 is out of range; it has lanes 0 to 3",
+        ),
+        (
+            "fn f() { local.get(0); }",
+            "cannot be written as an instruction call yet",
+        ),
+        ("fn f() { i32.bogus(); }", "unknown instruction 'i32.bogus'"),
+        (
+            "memory 1, 1 shared; fn f() { atomic.fence[sometimes](); }",
+            "too many immediates",
+        ),
+    ];
+    for (src, want) in cases {
+        let e = compile_err(src);
+        assert!(e.contains(want), "{src}\n  wanted: {want}\n  got:    {e}");
+    }
+}

@@ -1,0 +1,96 @@
+// A tour of the language. Every function here is exported and tested.
+
+export memory 1;
+export global mut int counter = 0;
+global double scale = 2.5;
+
+import "env" "log" fn log(int value);
+
+export fn multiply(int a, int b) : int {
+  a * b
+}
+
+// Locals go at the top of the function.
+export fn factorial(int n) : long {
+  long acc = 1L;
+  int i = 2;
+  while i <= n {
+    acc = acc * (i as long);
+    i = i + 1;
+  }
+  acc
+}
+
+// Unsigned types pick the unsigned instructions: div_u, shr_u, lt_u.
+export fn udiv(uint a, uint b) : uint {
+  a / b
+}
+
+export fn half_unsigned(int x) : int {
+  i32.shr_u(x, 1)
+}
+
+export fn area(double r) : double {
+  3.14159 * r * r * scale
+}
+
+export fn abs(int x) : int {
+  if x < 0 { 0 - x } else { x }
+}
+
+export fn bump() : int {
+  counter = counter + 1;
+  log(counter);
+  counter
+}
+
+// Sum of the first n ints, stored and read back through memory.
+export fn mem_sum(int n) : int {
+  int i = 0;
+  int total = 0;
+  while i < n {
+    i32.store[offset=16](i * 4, i);
+    i = i + 1;
+  }
+  i = 0;
+  while i < n {
+    total = total + i32.load[offset=16](i * 4);
+    i = i + 1;
+  }
+  total
+}
+
+export fn first_multiple(int step, int limit) : int {
+  int i = 0;
+  while i < limit {
+    i = i + step;
+    if i % 7 == 0 { break; }
+  }
+  i
+}
+
+export fn classify(int x) : int {
+  block 'done : int {
+    if x == 0 { br 'done 100; }
+    if x < 0 { br 'done -1; }
+    1
+  }
+}
+
+// bool is its own type: conditions need one, and `as int` turns it into 0 or 1.
+export fn in_range(int x, int lo, int hi) : int {
+  bool inside = x >= lo && x < hi;
+  inside as int
+}
+
+fn square(int x) : int {
+  x * x
+}
+
+export fn sum_squares(int a, int b) : int {
+  square(a) + square(b)
+}
+
+export fn to_float(long x) : float {
+  x as float * 0.5f
+}

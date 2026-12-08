@@ -1,0 +1,832 @@
+//! Optimizations on the syntax tree, run before compiling:
+//!
+//! - inlining: a call to a small function (or to one called from only one
+//!   place) is replaced by the function's body.
+//! - constant folding: `2 * 3 + 1` becomes `7`; `if true { a } else { b }` becomes `a`.
+//! - tree shaking: functions, imports, globals and memory that nothing
+//!   exported can reach are removed.
+//!
+//! Every change keeps what the program does. The source has already been
+//! type-checked by an exact compile, so these passes can trust the types.
+
+use crate::ast::*;
+use std::collections::{HashMap, HashSet};
+
+/// Functions up to this many syntax-tree nodes are inlined at every call.
+const INLINE_SIZE: usize = 16;
+
+pub fn optimize(m: &mut Module) {
+    inline(m);
+    for item in &mut m.items {
+        if let Item::Func(f) = item {
+            for l in &mut f.locals {
+                if let Some(e) = &mut l.init {
+                    fold_expr(e);
+                }
+            }
+            fold_block(&mut f.body);
+        }
+    }
+    shake(m);
+}
+
+// ---------------------------------------------------------------------------
+// Walking the tree without changing it
+
+enum Node<'a> {
+    Stmt(&'a Stmt),
+    Expr(&'a Expr),
+}
+
+fn walk_block<'a>(b: &'a Block, f: &mut dyn FnMut(Node<'a>)) {
+    for s in &b.stmts {
+        walk_stmt(s, f);
+    }
+    if let Some(t) = &b.tail {
+        walk_expr(t, f);
+    }
+}
+
+fn walk_stmt<'a>(s: &'a Stmt, f: &mut dyn FnMut(Node<'a>)) {
+    f(Node::Stmt(s));
+    match s {
+        Stmt::Expr(e) | Stmt::Assign(_, e) | Stmt::BrIf(_, e) | Stmt::BrTable(_, _, e) => {
+            walk_expr(e, f)
+        }
+        Stmt::Return(Some(e)) | Stmt::Br(_, Some(e)) => walk_expr(e, f),
+        Stmt::While { cond, body, .. } => {
+            walk_expr(cond, f);
+            walk_block(body, f);
+        }
+        _ => {}
+    }
+}
+
+fn walk_expr<'a>(e: &'a Expr, f: &mut dyn FnMut(Node<'a>)) {
+    f(Node::Expr(e));
+    match e {
+        Expr::Lit(..) | Expr::Var(_) => {}
+        Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Tee(_, x) => walk_expr(x, f),
+        Expr::Binary(_, a, b) => {
+            walk_expr(a, f);
+            walk_expr(b, f);
+        }
+        Expr::Call(_, args) | Expr::Op { args, .. } => args.iter().for_each(|a| walk_expr(a, f)),
+        Expr::If { cond, then, els } => {
+            walk_expr(cond, f);
+            walk_block(then, f);
+            if let Some(b) = els {
+                walk_block(b, f);
+            }
+        }
+        Expr::Block { body, .. } | Expr::Loop { body, .. } => walk_block(body, f),
+    }
+}
+
+fn walk_func<'a>(func: &'a Func, f: &mut dyn FnMut(Node<'a>)) {
+    for l in &func.locals {
+        if let Some(e) = &l.init {
+            walk_expr(e, f);
+        }
+    }
+    walk_block(&func.body, f);
+}
+
+fn calls(func: &Func) -> Vec<String> {
+    let mut out = Vec::new();
+    walk_func(func, &mut |n| {
+        if let Node::Expr(Expr::Call(name, _)) = n {
+            out.push(name.clone());
+        }
+    });
+    out
+}
+
+fn size(func: &Func) -> usize {
+    let mut n = func.locals.len();
+    walk_func(func, &mut |_| n += 1);
+    n
+}
+
+/// Names a function reads or writes that are not its own params or locals.
+fn global_uses(func: &Func) -> HashSet<String> {
+    let own: HashSet<&String> = func
+        .params
+        .iter()
+        .map(|p| &p.name)
+        .chain(func.locals.iter().map(|l| &l.name))
+        .collect();
+    let mut out = HashSet::new();
+    walk_func(func, &mut |n| {
+        let name = match n {
+            Node::Expr(Expr::Var(x) | Expr::Tee(x, _)) | Node::Stmt(Stmt::Assign(x, _)) => x,
+            _ => return,
+        };
+        if !own.contains(name) {
+            out.insert(name.clone());
+        }
+    });
+    out
+}
+
+fn labels(func: &Func) -> HashSet<String> {
+    let mut out = HashSet::new();
+    walk_func(func, &mut |n| match n {
+        Node::Expr(Expr::Block { label, .. } | Expr::Loop { label, .. }) => {
+            out.insert(label.clone());
+        }
+        Node::Stmt(Stmt::While { label: Some(l), .. }) => {
+            out.insert(l.clone());
+        }
+        _ => {}
+    });
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Constant folding
+
+fn bool_lit(b: bool) -> Expr {
+    Expr::Lit(LitVal::Int(b as i128), Some(Ty::Bool))
+}
+
+fn lit_bool(e: &Expr) -> Option<bool> {
+    match e {
+        Expr::Lit(LitVal::Int(v), Some(Ty::Bool)) => Some(*v != 0),
+        _ => None,
+    }
+}
+
+/// An integer literal of type `t`, with its value wrapped to fit.
+fn int_lit(v: i128, t: Ty) -> Expr {
+    let v = match t {
+        Ty::Int => v as i32 as i128,
+        Ty::UInt => v as u32 as i128,
+        Ty::Long => v as i64 as i128,
+        Ty::ULong => v as u64 as i128,
+        _ => v,
+    };
+    Expr::Lit(LitVal::Int(v), if t == Ty::Int { None } else { Some(t) })
+}
+
+fn fold_int(op: BinOp, t: Ty, x: i128, y: i128) -> Option<Expr> {
+    if t == Ty::Bool {
+        let (a, b) = (x != 0, y != 0);
+        return Some(bool_lit(match op {
+            BinOp::And => a & b,
+            BinOp::Or => a | b,
+            BinOp::Xor => a ^ b,
+            BinOp::Eq => a == b,
+            BinOp::Ne => a != b,
+            _ => return None,
+        }));
+    }
+    if !t.is_integer() {
+        // Float folding is left out: NaN bit patterns could differ from wasm's.
+        return None;
+    }
+    let uns = t.is_unsigned();
+    macro_rules! fold_width {
+        ($S:ty, $U:ty) => {{
+            let (a, b) = (x as $S, y as $S);
+            let (ua, ub) = (a as $U, b as $U);
+            let num = |v: $U| Some(int_lit(if uns { v as i128 } else { v as $S as i128 }, t));
+            let cmp = |r: bool| Some(bool_lit(r));
+            match op {
+                BinOp::Add => num(ua.wrapping_add(ub)),
+                BinOp::Sub => num(ua.wrapping_sub(ub)),
+                BinOp::Mul => num(ua.wrapping_mul(ub)),
+                BinOp::And => num(ua & ub),
+                BinOp::Or => num(ua | ub),
+                BinOp::Xor => num(ua ^ ub),
+                BinOp::Shl => num(ua.wrapping_shl(ub as u32)),
+                BinOp::Shr if uns => num(ua.wrapping_shr(ub as u32)),
+                BinOp::Shr => num(a.wrapping_shr(ub as u32) as $U),
+                // Division by zero, and MIN / -1, trap at run time: leave them.
+                BinOp::Div | BinOp::Rem if b == 0 => None,
+                BinOp::Div if uns => num(ua / ub),
+                BinOp::Div if a == <$S>::MIN && b == -1 => None,
+                BinOp::Div => num(a.wrapping_div(b) as $U),
+                BinOp::Rem if uns => num(ua % ub),
+                BinOp::Rem => num(a.wrapping_rem(b) as $U),
+                BinOp::Eq => cmp(ua == ub),
+                BinOp::Ne => cmp(ua != ub),
+                BinOp::Lt => cmp(if uns { ua < ub } else { a < b }),
+                BinOp::Le => cmp(if uns { ua <= ub } else { a <= b }),
+                BinOp::Gt => cmp(if uns { ua > ub } else { a > b }),
+                BinOp::Ge => cmp(if uns { ua >= ub } else { a >= b }),
+                BinOp::AndAlso | BinOp::OrElse => None,
+            }
+        }};
+    }
+    if t.val() == Val::I32 {
+        fold_width!(i32, u32)
+    } else {
+        fold_width!(i64, u64)
+    }
+}
+
+fn try_fold(e: &Expr) -> Option<Expr> {
+    match e {
+        Expr::Unary(UnOp::Neg, x) => match &**x {
+            Expr::Lit(LitVal::Int(v), s) if LitVal::Int(0).ty(*s).is_integer() => {
+                Some(int_lit(-*v, LitVal::Int(0).ty(*s)))
+            }
+            _ => None,
+        },
+        Expr::Unary(UnOp::Not, x) => lit_bool(x).map(|b| bool_lit(!b)),
+        Expr::Binary(BinOp::AndAlso, a, b) => match lit_bool(a) {
+            Some(true) => Some((**b).clone()),
+            Some(false) => Some(bool_lit(false)),
+            None => None,
+        },
+        Expr::Binary(BinOp::OrElse, a, b) => match lit_bool(a) {
+            Some(true) => Some(bool_lit(true)),
+            Some(false) => Some((**b).clone()),
+            None => None,
+        },
+        Expr::Binary(op, a, b) => match (&**a, &**b) {
+            (Expr::Lit(LitVal::Int(x), sa), Expr::Lit(LitVal::Int(y), sb)) => {
+                let t = LitVal::Int(0).ty(*sa);
+                if t != LitVal::Int(0).ty(*sb) {
+                    return None;
+                }
+                fold_int(*op, t, *x, *y)
+            }
+            _ => None,
+        },
+        Expr::Cast(x, to) => {
+            let Expr::Lit(LitVal::Int(v), s) = &**x else {
+                return None;
+            };
+            let from = LitVal::Int(0).ty(*s);
+            let v = *v;
+            match (from, *to) {
+                (f, t)
+                    if !(f.is_integer() || f == Ty::Bool) || !(t.is_integer() || t == Ty::Bool) =>
+                {
+                    None
+                }
+                (_, Ty::Bool) if from != Ty::Bool => None,
+                (Ty::Int, Ty::Long | Ty::ULong) => Some(int_lit(v as i32 as i128, *to)),
+                (Ty::UInt, Ty::Long | Ty::ULong) => Some(int_lit(v as u32 as i128, *to)),
+                (_, t) => Some(int_lit(v, t)),
+            }
+        }
+        _ => None,
+    }
+}
+
+fn fold_expr(e: &mut Expr) {
+    match e {
+        Expr::Lit(..) | Expr::Var(_) => {}
+        Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Tee(_, x) => fold_expr(x),
+        Expr::Binary(_, a, b) => {
+            fold_expr(a);
+            fold_expr(b);
+        }
+        Expr::Call(_, args) | Expr::Op { args, .. } => args.iter_mut().for_each(fold_expr),
+        Expr::If { cond, then, els } => {
+            fold_expr(cond);
+            fold_block(then);
+            if let Some(b) = els {
+                fold_block(b);
+            }
+        }
+        Expr::Block { body, .. } | Expr::Loop { body, .. } => fold_block(body),
+    }
+    if let Some(v) = try_fold(e) {
+        *e = v;
+        return;
+    }
+    // An if with a known condition whose chosen branch is a single value.
+    if let Expr::If { cond, then, els } = e
+        && let Some(c) = lit_bool(cond)
+    {
+        let chosen = if c { Some(then) } else { els.as_mut() };
+        if let Some(ch) = chosen
+            && ch.stmts.is_empty()
+            && let Some(t) = ch.tail.take()
+        {
+            *e = *t;
+        }
+    }
+}
+
+/// The statements and value of the branch an if with a known condition takes.
+fn chosen_branch(cond: &Expr, then: Block, els: Option<Block>) -> Option<Block> {
+    let c = lit_bool(cond)?;
+    Some(if c { then } else { els.unwrap_or_default() })
+}
+
+fn fold_block(b: &mut Block) {
+    let old = std::mem::take(&mut b.stmts);
+    for mut s in old {
+        fold_stmt(&mut s);
+        match s {
+            Stmt::Expr(Expr::If { cond, then, els }) if lit_bool(&cond).is_some() => {
+                let ch = chosen_branch(&cond, then, els).unwrap();
+                b.stmts.extend(ch.stmts);
+                if let Some(t) = ch.tail {
+                    b.stmts.push(Stmt::Expr(*t));
+                }
+            }
+            Stmt::While { cond, .. } if lit_bool(&cond) == Some(false) => {}
+            Stmt::BrIf(_, c) if lit_bool(&c) == Some(false) => {}
+            Stmt::BrIf(l, c) if lit_bool(&c) == Some(true) => b.stmts.push(Stmt::Br(l, None)),
+            // A literal or variable on its own does nothing.
+            Stmt::Expr(Expr::Lit(..) | Expr::Var(_)) => {}
+            s => b.stmts.push(s),
+        }
+    }
+    if let Some(t) = &mut b.tail {
+        fold_expr(t);
+    }
+    if matches!(b.tail.as_deref(), Some(Expr::If { cond, .. }) if lit_bool(cond).is_some()) {
+        let Some(Expr::If { cond, then, els }) = b.tail.take().map(|t| *t) else {
+            unreachable!()
+        };
+        let ch = chosen_branch(&cond, then, els).unwrap();
+        b.stmts.extend(ch.stmts);
+        b.tail = ch.tail;
+    }
+}
+
+fn fold_stmt(s: &mut Stmt) {
+    match s {
+        Stmt::Expr(e) | Stmt::Assign(_, e) | Stmt::BrIf(_, e) | Stmt::BrTable(_, _, e) => {
+            fold_expr(e)
+        }
+        Stmt::Return(Some(e)) | Stmt::Br(_, Some(e)) => fold_expr(e),
+        Stmt::While { cond, body, .. } => {
+            fold_expr(cond);
+            fold_block(body);
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inlining
+
+fn inline(m: &mut Module) {
+    for _round in 0..4 {
+        let funcs: HashMap<String, Func> = m
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Func(f) => Some((f.name.clone(), f.clone())),
+                _ => None,
+            })
+            .collect();
+        let globals: HashSet<String> = m
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Global(g) => Some(g.name.clone()),
+                _ => None,
+            })
+            .collect();
+
+        let graph: HashMap<&String, Vec<String>> =
+            funcs.iter().map(|(n, f)| (n, calls(f))).collect();
+        let mut count: HashMap<&str, usize> = HashMap::new();
+        for cs in graph.values() {
+            for c in cs {
+                *count.entry(c.as_str()).or_default() += 1;
+            }
+        }
+        let recursive = |start: &String| -> bool {
+            let mut seen = HashSet::new();
+            let mut work: Vec<&String> = graph
+                .get(start)
+                .map(|v| v.iter().collect())
+                .unwrap_or_default();
+            while let Some(n) = work.pop() {
+                if n == start {
+                    return true;
+                }
+                if seen.insert(n)
+                    && let Some(next) = graph.get(n)
+                {
+                    work.extend(next.iter());
+                }
+            }
+            false
+        };
+        let cands: HashMap<String, (Func, HashSet<String>)> = funcs
+            .iter()
+            .filter(|(n, f)| {
+                !recursive(n)
+                    && (size(f) <= INLINE_SIZE
+                        || (count.get(n.as_str()) == Some(&1) && f.export.is_none()))
+            })
+            .map(|(n, f)| (n.clone(), (f.clone(), global_uses(f))))
+            .collect();
+        if cands.is_empty() {
+            return;
+        }
+
+        let mut changed = false;
+        for item in &mut m.items {
+            let Item::Func(f) = item else { continue };
+            let own: HashSet<String> = f
+                .params
+                .iter()
+                .map(|p| p.name.clone())
+                .chain(f.locals.iter().map(|l| l.name.clone()))
+                .collect();
+            let mut cx = Inliner {
+                cands: &cands,
+                caller: f.name.clone(),
+                names: own.iter().cloned().chain(globals.iter().cloned()).collect(),
+                labels: labels(f),
+                own,
+                new_locals: Vec::new(),
+                changed: false,
+            };
+            for l in &mut f.locals {
+                if let Some(e) = &mut l.init {
+                    cx.expr(e, false);
+                }
+            }
+            cx.block(&mut f.body, false);
+            f.locals.extend(cx.new_locals);
+            changed |= cx.changed;
+        }
+        if !changed {
+            return;
+        }
+    }
+}
+
+struct Inliner<'a> {
+    cands: &'a HashMap<String, (Func, HashSet<String>)>,
+    caller: String,
+    /// Every name in use in the caller, so new ones do not clash.
+    names: HashSet<String>,
+    labels: HashSet<String>,
+    /// The caller's own params and locals.
+    own: HashSet<String>,
+    new_locals: Vec<Local>,
+    changed: bool,
+}
+
+impl Inliner<'_> {
+    fn fresh(&mut self, base: &str) -> String {
+        let mut n = 1;
+        loop {
+            let name = format!("{base}_{n}");
+            if self.names.insert(name.clone()) {
+                return name;
+            }
+            n += 1;
+        }
+    }
+
+    fn fresh_label(&mut self, base: &str) -> String {
+        let mut n = 1;
+        loop {
+            let name = format!("{base}_{n}");
+            if self.labels.insert(name.clone()) {
+                return name;
+            }
+            n += 1;
+        }
+    }
+
+    fn block(&mut self, b: &mut Block, in_loop: bool) {
+        for s in &mut b.stmts {
+            match s {
+                Stmt::Expr(e) | Stmt::Assign(_, e) | Stmt::BrIf(_, e) | Stmt::BrTable(_, _, e) => {
+                    self.expr(e, in_loop)
+                }
+                Stmt::Return(Some(e)) | Stmt::Br(_, Some(e)) => self.expr(e, in_loop),
+                Stmt::While { cond, body, .. } => {
+                    self.expr(cond, true);
+                    self.block(body, true);
+                }
+                _ => {}
+            }
+        }
+        if let Some(t) = &mut b.tail {
+            self.expr(t, in_loop);
+        }
+    }
+
+    fn expr(&mut self, e: &mut Expr, in_loop: bool) {
+        match e {
+            Expr::Lit(..) | Expr::Var(_) => {}
+            Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Tee(_, x) => self.expr(x, in_loop),
+            Expr::Binary(_, a, b) => {
+                self.expr(a, in_loop);
+                self.expr(b, in_loop);
+            }
+            Expr::Call(_, args) | Expr::Op { args, .. } => {
+                args.iter_mut().for_each(|a| self.expr(a, in_loop))
+            }
+            Expr::If { cond, then, els } => {
+                self.expr(cond, in_loop);
+                self.block(then, in_loop);
+                if let Some(b) = els {
+                    self.block(b, in_loop);
+                }
+            }
+            Expr::Block { body, .. } => self.block(body, in_loop),
+            Expr::Loop { body, .. } => self.block(body, true),
+        }
+        let Expr::Call(name, args) = e else { return };
+        if *name == self.caller {
+            return;
+        }
+        let Some((callee, callee_globals)) = self.cands.get(name) else {
+            return;
+        };
+        // A caller local with the same name as a global the callee uses would
+        // capture it after inlining.
+        if callee_globals.iter().any(|g| self.own.contains(g)) {
+            return;
+        }
+        let args = std::mem::take(args);
+        *e = self.expand(callee, args, in_loop);
+        self.changed = true;
+    }
+
+    fn expand(&mut self, callee: &Func, args: Vec<Expr>, in_loop: bool) -> Expr {
+        let mut assigned = HashSet::new();
+        walk_func(callee, &mut |n| match n {
+            Node::Stmt(Stmt::Assign(x, _)) | Node::Expr(Expr::Tee(x, _)) => {
+                assigned.insert(x.clone());
+            }
+            _ => {}
+        });
+        // Could an argument change a caller local while it runs?
+        let mut args_write = false;
+        for a in &args {
+            walk_expr(a, &mut |n| {
+                if matches!(
+                    n,
+                    Node::Expr(
+                        Expr::Tee(..) | Expr::Block { .. } | Expr::Loop { .. } | Expr::If { .. }
+                    )
+                ) {
+                    args_write = true;
+                }
+            });
+        }
+
+        let mut vars: HashMap<String, Expr> = HashMap::new();
+        let mut prologue = Vec::new();
+        for (p, a) in callee.params.iter().zip(args) {
+            // Literals and caller locals can stand in for a parameter the
+            // callee never changes, with no extra local.
+            let pure = matches!(a, Expr::Lit(..))
+                || (matches!(&a, Expr::Var(x) if self.own.contains(x)) && !args_write);
+            if pure && !assigned.contains(&p.name) {
+                vars.insert(p.name.clone(), a);
+            } else {
+                let n = self.fresh(&p.name);
+                self.new_locals.push(Local {
+                    ty: p.ty,
+                    name: n.clone(),
+                    init: None,
+                });
+                prologue.push(Stmt::Assign(n.clone(), a));
+                vars.insert(p.name.clone(), Expr::Var(n));
+            }
+        }
+        let mut local_inits = Vec::new();
+        for l in &callee.locals {
+            let n = self.fresh(&l.name);
+            self.new_locals.push(Local {
+                ty: l.ty,
+                name: n.clone(),
+                init: None,
+            });
+            vars.insert(l.name.clone(), Expr::Var(n.clone()));
+            local_inits.push((n, l));
+        }
+        // Locals start at zero on every call, so inside a loop reset them.
+        for (n, l) in local_inits {
+            match &l.init {
+                Some(init) => {
+                    let mut init = init.clone();
+                    rename_expr(&mut init, &vars, &HashMap::new(), "");
+                    prologue.push(Stmt::Assign(n, init));
+                }
+                None if in_loop => prologue.push(Stmt::Assign(n, zero(l.ty))),
+                None => {}
+            }
+        }
+
+        let mut label_map = HashMap::new();
+        for l in labels(callee) {
+            let fresh = self.fresh_label(&l);
+            label_map.insert(l, fresh);
+        }
+        let ret = self.fresh_label(&format!("{}_ret", callee.name));
+        let mut body = callee.body.clone();
+        let mut has_return = false;
+        walk_block(&body, &mut |n| {
+            if matches!(n, Node::Stmt(Stmt::Return(_))) {
+                has_return = true;
+            }
+        });
+        rename_block(&mut body, &vars, &label_map, &ret);
+
+        if prologue.is_empty()
+            && body.stmts.is_empty()
+            && !has_return
+            && let Some(t) = body.tail
+        {
+            return *t;
+        }
+        prologue.extend(body.stmts);
+        Expr::Block {
+            label: ret,
+            ty: callee.result,
+            body: Block {
+                stmts: prologue,
+                tail: body.tail,
+            },
+        }
+    }
+}
+
+fn zero(t: Ty) -> Expr {
+    match t {
+        Ty::Float | Ty::Double => Expr::Lit(
+            LitVal::Float("0.0".into()),
+            if t == Ty::Float { Some(t) } else { None },
+        ),
+        t => Expr::Lit(LitVal::Int(0), if t == Ty::Int { None } else { Some(t) }),
+    }
+}
+
+fn var_name(vars: &HashMap<String, Expr>, n: &mut String) {
+    if let Some(Expr::Var(new)) = vars.get(n) {
+        *n = new.clone();
+    }
+}
+
+fn label_name(labels: &HashMap<String, String>, l: &mut String) {
+    if let Some(new) = labels.get(l) {
+        *l = new.clone();
+    }
+}
+
+/// Renames a callee's variables and labels for its new home, and turns
+/// `return` into a branch out of the inlined block labeled `ret`.
+fn rename_block(
+    b: &mut Block,
+    vars: &HashMap<String, Expr>,
+    labels: &HashMap<String, String>,
+    ret: &str,
+) {
+    for s in &mut b.stmts {
+        match s {
+            Stmt::Expr(e) => rename_expr(e, vars, labels, ret),
+            Stmt::Assign(n, e) => {
+                var_name(vars, n);
+                rename_expr(e, vars, labels, ret);
+            }
+            Stmt::While { label, cond, body } => {
+                if let Some(l) = label {
+                    label_name(labels, l);
+                }
+                rename_expr(cond, vars, labels, ret);
+                rename_block(body, vars, labels, ret);
+            }
+            Stmt::Break(Some(l)) | Stmt::Continue(Some(l)) => label_name(labels, l),
+            Stmt::Return(v) => {
+                let mut v = v.take();
+                if let Some(e) = &mut v {
+                    rename_expr(e, vars, labels, ret);
+                }
+                *s = Stmt::Br(ret.to_string(), v);
+            }
+            Stmt::Br(l, v) => {
+                label_name(labels, l);
+                if let Some(e) = v {
+                    rename_expr(e, vars, labels, ret);
+                }
+            }
+            Stmt::BrIf(l, e) => {
+                label_name(labels, l);
+                rename_expr(e, vars, labels, ret);
+            }
+            Stmt::BrTable(ls, d, e) => {
+                ls.iter_mut().for_each(|l| label_name(labels, l));
+                label_name(labels, d);
+                rename_expr(e, vars, labels, ret);
+            }
+            Stmt::Break(None)
+            | Stmt::Continue(None)
+            | Stmt::Unreachable
+            | Stmt::Nop
+            | Stmt::Comment(_) => {}
+        }
+    }
+    if let Some(t) = &mut b.tail {
+        rename_expr(t, vars, labels, ret);
+    }
+}
+
+fn rename_expr(
+    e: &mut Expr,
+    vars: &HashMap<String, Expr>,
+    labels: &HashMap<String, String>,
+    ret: &str,
+) {
+    match e {
+        Expr::Lit(..) => {}
+        Expr::Var(n) => {
+            if let Some(r) = vars.get(n) {
+                *e = r.clone();
+            }
+        }
+        Expr::Tee(n, x) => {
+            var_name(vars, n);
+            rename_expr(x, vars, labels, ret);
+        }
+        Expr::Unary(_, x) | Expr::Cast(x, _) => rename_expr(x, vars, labels, ret),
+        Expr::Binary(_, a, b) => {
+            rename_expr(a, vars, labels, ret);
+            rename_expr(b, vars, labels, ret);
+        }
+        Expr::Call(_, args) | Expr::Op { args, .. } => args
+            .iter_mut()
+            .for_each(|a| rename_expr(a, vars, labels, ret)),
+        Expr::If { cond, then, els } => {
+            rename_expr(cond, vars, labels, ret);
+            rename_block(then, vars, labels, ret);
+            if let Some(b) = els {
+                rename_block(b, vars, labels, ret);
+            }
+        }
+        Expr::Block { label, body, .. } | Expr::Loop { label, body, .. } => {
+            label_name(labels, label);
+            rename_block(body, vars, labels, ret);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tree shaking
+
+fn shake(m: &mut Module) {
+    let exported_any = m.items.iter().any(|i| match i {
+        Item::Func(f) => f.export.is_some(),
+        Item::Global(g) => g.export.is_some(),
+        Item::Memory(mm) => mm.export.is_some(),
+        Item::Import(_) => false,
+    });
+    if !exported_any {
+        // With nothing exported, nothing is reachable; keep the module as written.
+        return;
+    }
+    let funcs: HashMap<&String, &Func> = m
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Func(f) => Some((&f.name, f)),
+            _ => None,
+        })
+        .collect();
+    let mut live: HashSet<String> = HashSet::new();
+    let mut work: Vec<String> = funcs
+        .values()
+        .filter(|f| f.export.is_some())
+        .map(|f| f.name.clone())
+        .collect();
+    live.extend(work.iter().cloned());
+    while let Some(n) = work.pop() {
+        if let Some(f) = funcs.get(&n) {
+            for c in calls(f) {
+                if live.insert(c.clone()) {
+                    work.push(c);
+                }
+            }
+        }
+    }
+    let mut live_globals = HashSet::new();
+    let mut uses_memory = false;
+    for n in &live {
+        if let Some(f) = funcs.get(n) {
+            live_globals.extend(global_uses(f));
+            walk_func(f, &mut |node| {
+                if let Node::Expr(Expr::Op { name, .. }) = node
+                    && crate::instr::row(name).is_some_and(|r| r.mem)
+                {
+                    uses_memory = true;
+                }
+            });
+        }
+    }
+    m.items.retain(|i| match i {
+        Item::Func(f) => live.contains(&f.name),
+        Item::Import(im) => live.contains(&im.name),
+        Item::Global(g) => g.export.is_some() || live_globals.contains(&g.name),
+        Item::Memory(mm) => mm.export.is_some() || uses_memory,
+    });
+}

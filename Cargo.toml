@@ -1,0 +1,16 @@
+[package]
+name = "wasmveneer"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "A thin, strictly typed syntax over WebAssembly that compiles to wasm and decompiles wasm back"
+
+[dependencies]
+wasm-encoder = { version = "0.264.0", features = ["wasmparser"] }
+wasmparser = "0.264.0"
+wasmprinter = "0.264.0"
+wat = "1.264.0"
+
+[dev-dependencies]
+wast = "264.0.0"
+wasmi = { version = "2.0.5", features = ["simd"] }

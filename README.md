@@ -1,0 +1,122 @@
+# WasmVeneer
+
+A thin, nicer syntax over WebAssembly. Source compiles to a wasm binary (and wat),
+and wasm or wat decompiles back to source that compiles to the same bytes.
+
+```
+fn multiply(int a, int b) : int {
+  a * b
+}
+```
+
+## Commands
+
+```
+cargo run -- build file.vn [-o out.wasm]
+cargo run -- wat file.vn
+cargo run -- decompile file.wasm   (or file.wat)
+cargo run -- roundtrip file        (.vn, .wasm or .wat)
+```
+
+## The language
+
+Types are strict: nothing converts on its own, and every conversion is written with `as`.
+
+**Types.** `bool`, `int`, `uint` (i32), `long`, `ulong` (i64), `float` (f32), `double` (f64).
+Signed and unsigned share a wasm type. The sign picks the instruction:
+`/` on `int` is `i32.div_s`, on `uint` it is `i32.div_u`. The same goes for `%`, `>>`, `<`, `<=`, `>` and `>=`.
+
+**bool.** Comparisons give `bool`. `if`, `while`, `br_if` and `select` need a `bool`,
+so write `x != 0` rather than `x` (it costs nothing: wasm already treats nonzero as true).
+`!b`, `a && b` and `a || b` (both skip the right side when they can), and `&`, `|`, `^`,
+`==`, `!=` on two bools. `b as int` gives 0 or 1.
+
+**Operators** follow Rust's precedence: `* / %`, `+ -`, `<< >>`, `&`, `^`, `|`, comparisons, `&&`, `||`.
+`-x`, `!b`, `x as long`. Both sides of an operator must have the same type.
+
+**Literals** have a fixed type: `2` is `int`, `2.0` is `double`. Suffixes pick others:
+`5u`, `5L`, `5uL`, `1.5f`, `5f`, `1.5d`, and `true`/`false`.
+So with `x: long`, write `x * 2L`; `x * 2` is an error that suggests the fix.
+Special floats: `float.inf`, `double.nan`, `float.nan:0x1`.
+
+**Conversions** with `as`: between all number types (extend, wrap, convert, truncate,
+promote, demote), and from `bool` to integer types. Nothing converts to `bool`; compare instead.
+Bit-for-bit conversions are instruction calls: `f32.reinterpret_i32(x)`.
+
+**Wasm instructions can also be called as functions**: `i32.popcnt(x)`, `i32.div_u(a, b)`,
+`f64.sqrt(x)`, `select(a, b, cond)`, `memory.grow(1)`. This covers the core number
+instructions, conversions, sign extension, saturating truncation, loads and stores,
+`memory.size` and `memory.grow` (the list is in `src/ops.rs`). SIMD, bulk memory,
+reference types and atomics are not in it yet.
+Loads and stores take options: `i32.load[offset=16, align=1](p)`.
+
+**Functions** return their last expression. Locals must be declared at the top:
+
+```
+export fn sum(int n) : int {
+  int i = 0;
+  int total = 0;
+  while i < n {
+    total = total + i;
+    i = i + 1;
+  }
+  total
+}
+```
+
+**Control flow**: `if`/`else` (also as a value), `while` with `break`/`continue`
+(labels: `while 'outer c { ... break 'outer; }`), `return`.
+Raw wasm structure is available too:
+`block 'L : int { ... br 'L value; ... }`, `loop 'L { ... }`, `br_if 'L c;`,
+`br_table ['a, 'b] 'default index;`, `unreachable;`, `nop;`, `(x := e)` (local.tee).
+
+**Module items**:
+
+```
+export memory 1, 16;              // min and max pages; export name "memory"
+export global mut int count = 0;  // global mut int; export it as "count"
+import "env" "log" fn log(int v);
+export "other_name" fn f() { }
+```
+
+## Optimizing
+
+`build` and `wat` optimize by default; add `--exact` to compile every function and
+instruction as written. The optimizer:
+
+- inlines small functions, and functions called from only one place, at their call sites;
+- folds constants: `2 * 3 + 1` becomes `7`, `if true { a } else { b }` becomes `a`
+  (it never folds anything that traps at run time, such as `7 / 0`);
+- removes functions, imports, globals and memory that nothing exported can reach.
+
+Errors never depend on the mode: the whole program is type-checked as written first.
+
+## How the decompiler works
+
+Wasm runs on a value stack. The decompiler replays the instructions with a
+pretend stack of expression trees: `local.get a; local.get b; i32.mul` builds `a * b`.
+It recognizes the shape the compiler gives `while`. Unsigned instructions come back
+as explicit calls (`i32.div_u(a, b)`), because the decompiler types every value as signed.
+
+Values are typed as `int`, `long`, `float` or `double`, so the decompiler adds what
+strict typing needs: `(a < b) as int` where a comparison is stored in an int, and `x != 0`
+where an int is used as a condition. Both compile to no extra instructions.
+
+Code that can never run, after a jump that always leaves, is dropped. A comment says
+how many instructions were dropped and where.
+
+Anything else that would not compile back to the same instructions is an error that
+names what is missing, never a guess.
+
+## Not supported yet
+
+- Tables and `call_indirect`, data and element segments, start function
+- Imports of memories and globals; more than one memory
+- SIMD, reference types, GC, exceptions, threads, multi-value
+- Code that is not tree-shaped (a value left on the stack across a statement),
+  blocks with parameters
+- Working out `uint` from how a value is used, when decompiling
+
+## License
+
+Copyright 2026 Maddox Labs LLC. Licensed under the [Apache License, Version 2.0](LICENSE).
