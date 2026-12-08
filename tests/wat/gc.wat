@@ -73,6 +73,13 @@
       (drop (br_on_cast_fail $no anyref (ref $square) (local.get $a)))
       (ref.null any)))
 
+  ;; The label takes an int besides the reference: it travels below it.
+  (func (export "carry") (param $n i32) (param $r (ref null $node)) (result i32)
+    (block $l (result i32)
+      (br_on_null $l (local.get $n) (local.get $r))
+      (drop)
+      (return)))
+
   (func (export "convert") (param $e externref) (result externref)
     (extern.convert_any (any.convert_extern (local.get $e))))
 )

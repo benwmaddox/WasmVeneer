@@ -172,11 +172,20 @@ impl Parser {
     /// The type starting here, and how many tokens it takes (`ref func` is two,
     /// `ref null Point` three).
     fn peek_ty_len(&self) -> Option<(Ty, usize)> {
-        match (self.peek(), self.peek_at(1)) {
-            (Tok::Ident(r), Tok::Ident(n)) if r == "ref" && n == "null" => match self.peek_at(2) {
-                Tok::Ident(h) => RefTy::from_words(&["ref", "null", h]).map(|t| (Ty::Ref(t), 3)),
-                _ => None,
-            },
+        self.peek_ty_len_at(0)
+    }
+
+    /// The same, `k` tokens ahead.
+    fn peek_ty_len_at(&self, k: usize) -> Option<(Ty, usize)> {
+        match (self.peek_at(k), self.peek_at(k + 1)) {
+            (Tok::Ident(r), Tok::Ident(n)) if r == "ref" && n == "null" => {
+                match self.peek_at(k + 2) {
+                    Tok::Ident(h) => {
+                        RefTy::from_words(&["ref", "null", h]).map(|t| (Ty::Ref(t), 3))
+                    }
+                    _ => None,
+                }
+            }
             (Tok::Ident(r), Tok::Ident(h)) if r == "ref" => {
                 RefTy::from_words(&["ref", h]).map(|t| (Ty::Ref(t), 2))
             }
@@ -708,6 +717,26 @@ impl Parser {
         Ok(out)
     }
 
+    /// `(int a = x, int b = y)` at the head of a block, loop or if.
+    fn block_params(&mut self) -> R<Vec<BlockParam>> {
+        self.expect_punct("(")?;
+        let mut params = Vec::new();
+        if self.eat_punct(")") {
+            return Ok(params);
+        }
+        loop {
+            let ty = self.ty()?;
+            let name = self.ident()?;
+            self.expect_punct("=")?;
+            let init = self.expr()?;
+            params.push(BlockParam { ty, name, init });
+            if self.eat_punct(")") {
+                return Ok(params);
+            }
+            self.expect_punct(",")?;
+        }
+    }
+
     // ---- blocks and statements ----
 
     fn block(&mut self) -> R<Block> {
@@ -1078,20 +1107,11 @@ impl Parser {
             let is_loop = self.is_kw("loop");
             self.next();
             let label = self.label()?;
-            let mut params = Vec::new();
-            if self.eat_punct("(") && !self.eat_punct(")") {
-                loop {
-                    let ty = self.ty()?;
-                    let name = self.ident()?;
-                    self.expect_punct("=")?;
-                    let init = self.expr()?;
-                    params.push(BlockParam { ty, name, init });
-                    if self.eat_punct(")") {
-                        break;
-                    }
-                    self.expect_punct(",")?;
-                }
-            }
+            let params = if matches!(self.peek(), Tok::Punct("(")) {
+                self.block_params()?
+            } else {
+                vec![]
+            };
             let results = self.results()?;
             let ty = if self.eat_kw("as") {
                 Some(self.ident()?)
@@ -1156,7 +1176,27 @@ impl Parser {
         } else {
             None
         };
+        // `(int a = x, ...)`: params, told apart from a condition in parentheses.
+        let params = if matches!(self.peek(), Tok::Punct("("))
+            && let Some((_, n)) = self.peek_ty_len_at(1)
+            && matches!(self.peek_at(1 + n), Tok::Ident(_))
+            && matches!(self.peek_at(2 + n), Tok::Punct("="))
+        {
+            self.block_params()?
+        } else {
+            vec![]
+        };
         let cond = self.expr()?;
+        let results = if matches!(self.peek(), Tok::Punct(":")) {
+            Some(self.results()?)
+        } else {
+            None
+        };
+        let ty = if self.eat_kw("as") {
+            Some(self.ident()?)
+        } else {
+            None
+        };
         let then = self.block()?;
         let els = if self.eat_kw("else") {
             if self.eat_kw("if") {
@@ -1172,7 +1212,10 @@ impl Parser {
         };
         Ok(Expr::If {
             label,
+            params,
             cond: Box::new(cond),
+            results,
+            ty,
             then,
             els,
         })

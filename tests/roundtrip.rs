@@ -797,7 +797,7 @@ fn gc_errors_are_clear() {
         ),
         (
             "fn f(ref null P p) : int { block 'L : int { struct.get[P, x](br_on_null 'L p) } }",
-            "the label takes int, which br_on_null cannot carry yet",
+            "the label takes int, but the branch carries no value; write the others first",
         ),
         (
             "fn f(ref P p) : int { array.len(p) }",
@@ -896,6 +896,9 @@ fn block_params_run_the_same_after_round_trip() {
         "loop 'L0 (int s0 = n) {",
         "block 'L0 : int as one {",
         "block 'L0 : (int, int) {",
+        "if (int s0 = a, int s1 = b) c != 0 : int {",
+        "if c != 0 : (int, long, int) {",
+        "let s0, s1 = br_if 'L0 (1, 2) if c != 0;",
     ] {
         assert!(
             src.contains(needed),
@@ -916,6 +919,20 @@ fn block_params_run_the_same_after_round_trip() {
         assert_eq!(call!(s, i, "sum_to", (i32) -> i32, (4,)), 10);
         assert_eq!(call!(s, i, "named", () -> i32, ()), 7);
         assert_eq!(call!(s, i, "pair", () -> (i32, i32), ()), (3, 4));
+        assert_eq!(call!(s, i, "pick", (i32, i32, i32) -> i32, (1, 10, 3)), 7);
+        assert_eq!(call!(s, i, "pick", (i32, i32, i32) -> i32, (0, 10, 3)), 13);
+        assert_eq!(
+            call!(s, i, "three", (i32) -> (i32, i64, i32), (1,)),
+            (1, 2, 3)
+        );
+        assert_eq!(
+            call!(s, i, "three", (i32) -> (i32, i64, i32), (0,)),
+            (-1, -2, -3)
+        );
+        assert_eq!(call!(s, i, "brif2", (i32) -> i32, (1,)), 3);
+        assert_eq!(call!(s, i, "brif2", (i32) -> i32, (0,)), 102);
+        assert_eq!(call!(s, i, "maybe_inc", (i32, i32) -> i32, (1, 5)), 6);
+        assert_eq!(call!(s, i, "maybe_inc", (i32, i32) -> i32, (0, 5)), 5);
     }
 }
 
@@ -959,9 +976,37 @@ fn block_params_from_source() {
             "fn f() { loop 'l (int a = 1) { br 'l; } }",
             "needs a value of type int",
         ),
+        (
+            "fn f(bool c) : long { if (int a = 1) c : long { 2L } }",
+            "an if with no else must give back its params unchanged",
+        ),
+        (
+            "fn f(bool c) : int { let a, b = block 'b : (int, int) { ((br_if 'b (1, 2) if c) + 1, 2) }; a + b }",
+            "br_if 'b gives 2 values",
+        ),
     ];
     for (src, want) in cases {
         let e = compile_err(src);
         assert!(e.contains(want), "{src}: got {e}");
+    }
+}
+
+#[test]
+fn multi_value_example_runs() {
+    let src = std::fs::read_to_string("examples/multi_value.vn").unwrap();
+    for wasm in [compile(&src), compile_opt(&src)] {
+        let (mut s, i) = instance(&wasm);
+        assert_eq!(call!(s, i, "digit_sum", (i32) -> i32, (1234,)), 10);
+        assert_eq!(call!(s, i, "triangle", (i32) -> i32, (4,)), 10);
+        assert_eq!(call!(s, i, "apply", (i32, i32, i32) -> i32, (1, 5, 3)), 8);
+        assert_eq!(call!(s, i, "apply", (i32, i32, i32) -> i32, (0, 5, 3)), 2);
+        assert_eq!(
+            call!(s, i, "min_max", (i32, i32) -> (i32, i32), (5, 3)),
+            (3, 5)
+        );
+        assert_eq!(
+            call!(s, i, "min_max", (i32, i32) -> (i32, i32), (2, 9)),
+            (2, 9)
+        );
     }
 }

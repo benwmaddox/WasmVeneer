@@ -86,8 +86,13 @@ fn walk_expr<'a>(e: &'a Expr, f: &mut dyn FnMut(Node<'a>)) {
         }
         Expr::BrOn { value, .. } => walk_expr(value, f),
         Expr::If {
-            cond, then, els, ..
+            params,
+            cond,
+            then,
+            els,
+            ..
         } => {
+            params.iter().for_each(|p| walk_expr(&p.init, f));
             walk_expr(cond, f);
             walk_block(then, f);
             if let Some(b) = els {
@@ -347,8 +352,13 @@ fn fold_expr(e: &mut Expr) {
         }
         Expr::BrOn { value, .. } => fold_expr(value),
         Expr::If {
-            cond, then, els, ..
+            params,
+            cond,
+            then,
+            els,
+            ..
         } => {
+            params.iter_mut().for_each(|p| fold_expr(&mut p.init));
             fold_expr(cond);
             fold_block(then);
             if let Some(b) = els {
@@ -367,10 +377,13 @@ fn fold_expr(e: &mut Expr) {
     // An if with a known condition whose chosen branch is a single value.
     if let Expr::If {
         label: None,
+        params,
         cond,
         then,
         els,
+        ..
     } = e
+        && params.is_empty()
         && let Some(c) = lit_bool(cond)
     {
         let chosen = if c { Some(then) } else { els.as_mut() };
@@ -396,10 +409,12 @@ fn fold_block(b: &mut Block) {
         match s {
             Stmt::Expr(Expr::If {
                 label: None,
+                params,
                 cond,
                 then,
                 els,
-            }) if lit_bool(&cond).is_some() => {
+                ..
+            }) if params.is_empty() && lit_bool(&cond).is_some() => {
                 let ch = chosen_branch(&cond, then, els).unwrap();
                 b.stmts.extend(ch.stmts);
                 if let Some(t) = ch.tail {
@@ -417,7 +432,7 @@ fn fold_block(b: &mut Block) {
     if let Some(t) = &mut b.tail {
         fold_expr(t);
     }
-    if matches!(b.tail.as_deref(), Some(Expr::If { label: None, cond, .. }) if lit_bool(cond).is_some())
+    if matches!(b.tail.as_deref(), Some(Expr::If { label: None, params, cond, .. }) if params.is_empty() && lit_bool(cond).is_some())
     {
         let Some(Expr::If {
             cond, then, els, ..
@@ -621,8 +636,15 @@ impl Inliner<'_> {
             }
             Expr::BrOn { value, .. } => self.expr(value, in_loop),
             Expr::If {
-                cond, then, els, ..
+                params,
+                cond,
+                then,
+                els,
+                ..
             } => {
+                params
+                    .iter_mut()
+                    .for_each(|p| self.expr(&mut p.init, in_loop));
                 self.expr(cond, in_loop);
                 self.block(then, in_loop);
                 if let Some(b) = els {
@@ -911,12 +933,17 @@ fn rename_expr(
         }
         Expr::If {
             label,
+            params,
             cond,
             then,
             els,
+            ..
         } => {
             if let Some(l) = label {
                 label_name(labels, l);
+            }
+            for p in params {
+                rename_expr(&mut p.init, vars, labels, ret);
             }
             rename_expr(cond, vars, labels, ret);
             rename_block(then, vars, labels, ret);

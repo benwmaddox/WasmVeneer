@@ -1,0 +1,46 @@
+// Several values at once (the multi-value proposal).
+fn divmod(uint a, uint b) : (uint, uint) {
+  (a / b, a % b)
+}
+
+// `let` names several values; each is used once, like any `let`.
+export fn digit_sum(uint n) : uint {
+  uint total = 0u;
+  while n != 0u {
+    let q, r = divmod(n, 10u);
+    total = r + total; // r is on top of the stack: it goes first, before other code
+    n = q;
+  }
+  total
+}
+
+// A loop can carry values instead of storing them: `br 'L v` starts it again with v.
+export fn triangle(int n) : int {
+  int total = 0;
+  int i = 0;
+  loop 'next (int k = n) {
+    i = k;
+    total = total + i;
+    br_if 'next i - 1 if i > 1;
+  }
+  total
+}
+
+// Both branches of an if start with its params.
+export fn apply(bool add, int a, int b) : int {
+  if (int x = a, int y = b) add : int {
+    x + y
+  } else {
+    x - y
+  }
+}
+
+// A block that gives two values.
+export fn min_max(int a, int b) : (int, int) {
+  block 'done : (int, int) {
+    if a < b {
+      br 'done (a, b);
+    }
+    (b, a)
+  }
+}

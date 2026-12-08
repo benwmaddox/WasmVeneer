@@ -488,12 +488,32 @@ impl Printer {
             }
             Expr::If {
                 label,
+                params,
                 cond,
+                results: rs,
+                ty,
                 then,
                 els,
             } => {
                 let l = label.as_ref().map_or(String::new(), |l| format!("'{l} "));
-                let mut s = format!("if {l}{} {}", self.expr(cond, 0), self.block_text(then));
+                let ps = self.block_params(params);
+                // `: ()` keeps `as T` from reading as a cast of the condition.
+                let rs = match rs {
+                    None => String::new(),
+                    Some(rs) if rs.is_empty() => " : ()".to_string(),
+                    Some(rs) => results(rs),
+                };
+                let mut s = format!(
+                    "if {l}{}{}{rs}{} {}",
+                    ps.trim_start(),
+                    if ps.is_empty() {
+                        self.expr(cond, 0)
+                    } else {
+                        format!(" {}", self.expr(cond, 0))
+                    },
+                    type_suffix(ty),
+                    self.block_text(then)
+                );
                 if let Some(els) = els {
                     if els.stmts.is_empty() && matches!(els.tail.as_deref(), Some(Expr::If { .. }))
                     {
@@ -523,15 +543,7 @@ impl Printer {
                 } else {
                     "block"
                 };
-                let ps = if params.is_empty() {
-                    String::new()
-                } else {
-                    let ps: Vec<String> = params
-                        .iter()
-                        .map(|p| format!("{} {} = {}", p.ty.name(), p.name, self.expr(&p.init, 0)))
-                        .collect();
-                    format!(" ({})", ps.join(", "))
-                };
+                let ps = self.block_params(params);
                 (
                     format!(
                         "{kw} '{label}{ps}{}{} {}",
@@ -548,6 +560,18 @@ impl Printer {
         } else {
             text
         }
+    }
+
+    /// ` (int a = x, int b = y)`, or nothing.
+    fn block_params(&mut self, params: &[BlockParam]) -> String {
+        if params.is_empty() {
+            return String::new();
+        }
+        let ps: Vec<String> = params
+            .iter()
+            .map(|p| format!("{} {} = {}", p.ty.name(), p.name, self.expr(&p.init, 0)))
+            .collect();
+        format!(" ({})", ps.join(", "))
     }
 
     fn args(&mut self, args: &[Expr]) -> String {
@@ -633,9 +657,14 @@ fn nested_jump(b: &Block, label: &str) -> bool {
                 label: l, value, ..
             } => l == label || in_expr(value, label, deep),
             Expr::If {
-                cond, then, els, ..
+                params,
+                cond,
+                then,
+                els,
+                ..
             } => {
-                in_expr(cond, label, deep)
+                params.iter().any(|p| in_expr(&p.init, label, deep))
+                    || in_expr(cond, label, deep)
                     || in_block(then, label, deep)
                     || els.as_ref().is_some_and(|b| in_block(b, label, deep))
             }

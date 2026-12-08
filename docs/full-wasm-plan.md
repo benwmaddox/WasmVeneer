@@ -149,9 +149,16 @@ keeping dead code when an exact round trip is wanted.
   `return (a, b);`, `br 'fn (a, b);` and `br_table` carry them. The decompiler names
   several results with `let s0, s1 = f();` and gives `f()` back when they pass straight on.
   The optimizer does not inline functions with several results, or with tail calls.
-- Spec suite: 2344 of 2570 (91.2%), 212 files fully.
-- Next: blocks and loops with params and several results; `if` with params; `br_if` and
-  `br_on_*` with several values.
+- Step 2 done: `block 'L (int a = x) : (int, int) as T { ... }` and the same for `loop`.
+  Params are computed before the block and are stack values inside it; a branch to a loop
+  carries its params. Blocks that need a function type get one after the functions' types,
+  in emission order; `as T` names a declared one when the compiler would not pick it.
+- Step 3 done: `if 'L (int a = x) c : (int, long) as T { ... } else { ... }` (both branches
+  start with the params; an if with no else must give them back unchanged), `br_if 'L (a, b)
+  if c`, and `br_on_null 'L (a, r)` with the label's other values below the reference.
+  An if whose branches both jump away is written `: int` instead of refused.
+- Spec suite: 2351 of 2570 (91.5%), 215 files fully. Multi-value is complete; what is left
+  is `br_table` targets with different but compatible types (1 module).
 
 ## parse_http_date leaderboard entries (2026-12-08)
 

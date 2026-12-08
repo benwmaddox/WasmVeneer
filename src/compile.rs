@@ -217,6 +217,14 @@ struct Compiler {
     temps_as_locals: bool,
 }
 
+/// The values of a br_on_* before the reference, and the reference.
+fn split_br_on(value: &Expr) -> (&[Expr], &Expr) {
+    match value {
+        Expr::Tuple(es) if !es.is_empty() => (&es[..es.len() - 1], &es[es.len() - 1]),
+        _ => (&[], value),
+    }
+}
+
 /// A block needs a function type for its params or several results; otherwise
 /// it is written with no type or one value type.
 fn needs_func_type(params: &[BlockParam], results: &[Ty]) -> bool {
@@ -470,6 +478,17 @@ impl Compiler {
         let mut block_sigs = vec![];
         for f in &funcs {
             blocks_in_order(&f.body, &mut |e| {
+                if let Expr::If {
+                    params,
+                    results: Some(results),
+                    ty: None,
+                    ..
+                } = e
+                    && needs_func_type(params, results)
+                {
+                    let ps: Vec<Ty> = params.iter().map(|p| p.ty).collect();
+                    block_sigs.push(sig_of(&ps, results));
+                }
                 if let Expr::Block {
                     params,
                     results,
@@ -1210,8 +1229,16 @@ impl<'a> FnCompiler<'a> {
             }
             Expr::BrOn { value, .. } => self.temps_in_expr(value),
             Expr::If {
-                cond, then, els, ..
+                params,
+                cond,
+                then,
+                els,
+                ..
             } => {
+                for p in params {
+                    self.temps_in_expr(&p.init)?;
+                    self.add_temp(&p.name, p.ty)?;
+                }
                 self.temps_in_expr(cond)?;
                 self.collect_temps(then)?;
                 if let Some(b) = els {
@@ -1393,20 +1420,20 @@ impl<'a> FnCompiler<'a> {
                     one(name, op_results(name, &sig)).or_else(|e| self.err(e))?
                 }
             },
+            Expr::If {
+                results: Some(rs), ..
+            } => one("this if", rs.clone()).or_else(|e| self.err(e))?,
             Expr::If { then, els, .. } => match els {
                 None => None,
                 Some(els) => self.if_type(then, els)?,
             },
-            Expr::BrIf { value, .. } => self.infer(value)?,
+            Expr::BrIf { label, value, .. } => {
+                let ts = self.infer_n(value)?;
+                one(&format!("br_if '{label}"), ts).or_else(|e| self.err(e))?
+            }
             Expr::BrOn { on, value, .. } => {
-                let v = match on {
-                    BrOn::Cast(from, _) | BrOn::CastFail(from, _) => *from,
-                    _ => match self.infer(value)? {
-                        Some(Ty::Ref(r)) => r,
-                        _ => return self.err(format!("{} takes a reference", on.word())),
-                    },
-                };
-                on.falls(v).map(Ty::Ref)
+                let ts = self.br_on_types(*on, value)?;
+                one(on.word(), ts).or_else(|e| self.err(e))?
             }
             Expr::Block { results, .. } | Expr::Loop { results, .. } => {
                 one("this block", results.clone()).or_else(|e| self.err(e))?
@@ -1433,6 +1460,24 @@ impl<'a> FnCompiler<'a> {
             )),
             (a, b) => Ok(a.or(b)),
         }
+    }
+
+    /// What a br_on_* gives when it does not jump, from its values alone.
+    fn br_on_types(&self, on: BrOn, value: &Expr) -> R<Vec<Ty>> {
+        let (extra, r) = split_br_on(value);
+        let v = match on {
+            BrOn::Cast(from, _) | BrOn::CastFail(from, _) => from,
+            _ => match self.infer(r)? {
+                Some(Ty::Ref(v)) => v,
+                _ => return self.err(format!("{} takes a reference", on.word())),
+            },
+        };
+        let mut out = extra
+            .iter()
+            .map(|x| self.value_ty(x))
+            .collect::<R<Vec<_>>>()?;
+        out.extend(on.falls(v).map(Ty::Ref));
+        Ok(out)
     }
 
     fn value_ty(&self, e: &Expr) -> R<Ty> {
@@ -1685,60 +1730,95 @@ impl<'a> FnCompiler<'a> {
                 one(name, ts).or_else(|e| self.err(e))
             }
             Expr::Tuple(_) => self.err(TUPLE_HERE),
-            Expr::BrOn { on, label, value } => self.br_on(*on, label, value),
+            Expr::BrOn { on, label, value } => {
+                let ts = self.br_on(*on, label, value)?;
+                one(on.word(), ts).or_else(|e| self.err(e))
+            }
             Expr::BrIf { label, value, cond } => {
                 let (d, ts, _) = self.label_depth(label)?;
-                let t = match ts.as_slice() {
-                    [t] => *t,
-                    [] => {
-                        return self.err(format!(
-                            "br_if '{label} carries no value; write `br_if '{label} condition;`"
+                let t =
+                    match ts.as_slice() {
+                        [t] => *t,
+                        [] => {
+                            return self.err(format!(
+                                "br_if '{label} carries no value; write `br_if '{label} condition;`"
+                            ));
+                        }
+                        ts => {
+                            return self.err(format!(
+                            "br_if '{label} gives {} values; name them with `let {} = br_if ...;`",
+                            ts.len(),
+                            (0..ts.len()).map(|k| format!("v{k}")).collect::<Vec<_>>().join(", ")
                         ));
-                    }
-                    ts => {
-                        return self.err(format!(
-                            "br_if '{label} would carry {}; br_if with several values is not supported yet",
-                            types_name(ts)
-                        ));
-                    }
-                };
+                        }
+                    };
                 self.emit_as(value, t)?;
                 self.emit_cond(cond)?;
                 self.out.push(I::BrIf(d));
                 Ok(Some(t))
             }
-            Expr::If {
-                label,
-                cond,
-                then,
-                els,
-            } => {
-                let ty = match els {
-                    None => None,
-                    Some(els) => self.if_type(then, els)?,
-                };
-                self.emit_cond(cond)?;
-                self.out.push(I::If(self.block_type(ty)?));
-                let tys: Vec<Ty> = ty.into_iter().collect();
-                self.frames.push(Frame {
-                    kind: Kind::If,
-                    label: label.clone(),
-                    carries: tys.clone(),
-                });
-                self.block(then, &tys)?;
-                if let Some(els) = els {
-                    self.out.push(I::Else);
-                    self.block(els, &tys)?;
-                }
-                self.frames.pop();
-                self.out.push(I::End);
-                Ok(ty)
+            Expr::If { .. } => {
+                let ts = self.emit_if(e)?;
+                one("this if", ts).or_else(|e| self.err(e))
             }
             Expr::Block { .. } | Expr::Loop { .. } => {
                 let ts = self.emit_block(e)?;
                 one("this block", ts).or_else(|e| self.err(e))
             }
         }
+    }
+
+    /// An if: its params' values, the condition, then the branches, each
+    /// starting with the params on its stack.
+    fn emit_if(&mut self, e: &Expr) -> R<Vec<Ty>> {
+        let Expr::If {
+            label,
+            params,
+            cond,
+            results,
+            ty,
+            then,
+            els,
+        } = e
+        else {
+            unreachable!("emit_if takes an if")
+        };
+        let tys: Vec<Ty> = match (results, els) {
+            (Some(rs), _) => rs.clone(),
+            (None, None) => vec![],
+            (None, Some(els)) => self.if_type(then, els)?.into_iter().collect(),
+        };
+        let ptys: Vec<Ty> = params.iter().map(|p| p.ty).collect();
+        if els.is_none() && ptys != tys {
+            return self.err(format!(
+                "an if with no else must give back its params unchanged: it takes {} and gives {}",
+                types_name(&ptys),
+                types_name(&tys)
+            ));
+        }
+        for p in params {
+            self.emit_as(&p.init, p.ty)?;
+        }
+        self.emit_cond(cond)?;
+        let bt = self.block_type_of(label.as_deref().unwrap_or("if"), params, &tys, ty)?;
+        self.out.push(I::If(bt));
+        self.frames.push(Frame {
+            kind: Kind::If,
+            label: label.clone(),
+            carries: tys.clone(),
+        });
+        self.block_with(then, &tys, params)?;
+        if let Some(els) = els {
+            self.out.push(I::Else);
+            // Each branch has the params once.
+            for p in params {
+                self.used_temps.remove(&p.name);
+            }
+            self.block_with(els, &tys, params)?;
+        }
+        self.frames.pop();
+        self.out.push(I::End);
+        Ok(tys)
     }
 
     /// A block or loop: its params' values, then the block.
@@ -1868,6 +1948,16 @@ impl<'a> FnCompiler<'a> {
                 Ok(ts)
             }
             Expr::Block { .. } | Expr::Loop { .. } => self.emit_block(e),
+            Expr::If { .. } => self.emit_if(e),
+            Expr::BrOn { on, label, value } => self.br_on(*on, label, value),
+            // Several values: when the branch is not taken, they stay.
+            Expr::BrIf { label, value, cond } if self.label_depth(label)?.1.len() > 1 => {
+                let (d, ts, _) = self.label_depth(label)?;
+                self.emit_values(Some(value), &ts, &format!("br_if '{label}"))?;
+                self.emit_cond(cond)?;
+                self.out.push(I::BrIf(d));
+                Ok(ts)
+            }
             _ => Ok(self.emit(e)?.into_iter().collect()),
         }
     }
@@ -1894,7 +1984,14 @@ impl<'a> FnCompiler<'a> {
                 Ok(op_results(name, &sig))
             }
             Expr::Tuple(es) => es.iter().map(|x| self.value_ty(x)).collect(),
-            Expr::Block { results, .. } | Expr::Loop { results, .. } => Ok(results.clone()),
+            Expr::Block { results, .. }
+            | Expr::Loop { results, .. }
+            | Expr::If {
+                results: Some(results),
+                ..
+            } => Ok(results.clone()),
+            Expr::BrIf { value, .. } => self.infer_n(value),
+            Expr::BrOn { on, value, .. } => self.br_on_types(*on, value),
             _ => Ok(self.infer(e)?.into_iter().collect()),
         }
     }
@@ -2123,54 +2220,59 @@ impl<'a> FnCompiler<'a> {
         self.err(format!("no enclosing {what}"))
     }
 
-    fn br_on(&mut self, on: BrOn, label: &str, value: &Expr) -> R<Option<Ty>> {
+    /// `br_on_null 'L r`, or `br_on_null 'L (a, b, r)` when the label takes
+    /// more: the values before the reference travel with it either way.
+    fn br_on(&mut self, on: BrOn, label: &str, value: &Expr) -> R<Vec<Ty>> {
         let (d, lts, _) = self.label_depth(label)?;
         let w = on.word();
-        let lty = match lts.as_slice() {
-            [] => None,
-            [l] => Some(*l),
-            ts => {
-                return self.err(format!(
-                    "{w} '{label}: the label takes {}, which {w} cannot carry yet",
-                    types_name(ts)
-                ));
-            }
-        };
+        let (extra, r) = split_br_on(value);
+        // What the label takes besides the reference the branch may carry.
+        let n_label_extra = lts.len().saturating_sub(usize::from(on.carries_ref()));
+        if extra.len() != n_label_extra || lts.len() < usize::from(on.carries_ref()) {
+            let carries = if on.carries_ref() { 1 } else { 0 };
+            return self.err(format!(
+                "{w} '{label}: the label takes {}, but the branch carries {}{}",
+                if lts.is_empty() {
+                    "no value".to_string()
+                } else {
+                    types_name(&lts)
+                },
+                match extra.len() + carries {
+                    0 => "no value".to_string(),
+                    1 => "1 value".to_string(),
+                    n => format!("{n} values"),
+                },
+                if lts.len() > carries {
+                    format!("; write the others first: `{w} '{label} (a, ..., r)`")
+                } else {
+                    String::new()
+                }
+            ));
+        }
+        for (x, t) in extra.iter().zip(&lts) {
+            self.emit_as(x, *t)?;
+        }
         let v = match on {
             BrOn::Cast(from, _) | BrOn::CastFail(from, _) => {
-                self.emit_as(value, Ty::Ref(from))?;
+                self.emit_as(r, Ty::Ref(from))?;
                 from
             }
-            _ => match self.value_ty(value)? {
-                Ty::Ref(r) => {
-                    self.emit(value)?;
-                    r
+            _ => match self.value_ty(r)? {
+                Ty::Ref(v) => {
+                    self.emit(r)?;
+                    v
                 }
                 t => return self.err(format!("{w} takes a reference, found {}", t.name())),
             },
         };
-        match (on.carries(v), lty) {
-            (None, None) => {}
-            (Some(c), Some(l)) if self.m.mt.fits(Ty::Ref(c), l) => {}
-            (Some(c), Some(l)) => {
-                return self.err(format!(
-                    "{w} '{label} carries {}, but '{label} takes {}",
-                    c.name(),
-                    l.name()
-                ));
-            }
-            (Some(c), None) => {
-                return self.err(format!(
-                    "{w} '{label} carries {}, but '{label} takes no value",
-                    c.name()
-                ));
-            }
-            (None, Some(l)) => {
-                return self.err(format!(
-                    "{w} '{label}: the label takes {}, which {w} cannot carry yet",
-                    l.name()
-                ));
-            }
+        if let (Some(c), Some(l)) = (on.carries(v), lts.last())
+            && !self.m.mt.fits(Ty::Ref(c), *l)
+        {
+            return self.err(format!(
+                "{w} '{label} carries {}, but '{label} takes {}",
+                c.name(),
+                l.name()
+            ));
         }
         let rt = |r: RefTy| ref_type(&self.m.mt, r).or_else(|e| self.err(e));
         self.out.push(match on {
@@ -2187,7 +2289,9 @@ impl<'a> FnCompiler<'a> {
                 to_ref_type: rt(t)?,
             },
         });
-        Ok(on.falls(v).map(Ty::Ref))
+        let mut out = lts[..n_label_extra].to_vec();
+        out.extend(on.falls(v).map(Ty::Ref));
+        Ok(out)
     }
 
     fn label_depth(&self, l: &str) -> R<(u32, Vec<Ty>, Kind)> {

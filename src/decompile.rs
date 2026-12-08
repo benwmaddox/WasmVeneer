@@ -678,7 +678,7 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
     };
     for f in func_items.iter_mut() {
         visit_exprs(&mut f.body, &mut |e| {
-            if let Expr::Block { ty, .. } | Expr::Loop { ty, .. } = e
+            if let Expr::Block { ty, .. } | Expr::Loop { ty, .. } | Expr::If { ty, .. } = e
                 && ty.as_deref().is_some_and(|n| !keep(n))
             {
                 *ty = None;
@@ -959,6 +959,8 @@ struct DFrame {
     inits: Vec<BlockParam>,
     /// The function type the block is written with, if any.
     type_name: Option<String>,
+    /// Written with a function type.
+    typed: bool,
     stmts: Vec<Stmt>,
     /// Expressions waiting to be used, each with its source type.
     stack: Vec<(Expr, Ty)>,
@@ -981,6 +983,7 @@ impl DFrame {
             params: vec![],
             inits: vec![],
             type_name: None,
+            typed: false,
             stmts: vec![],
             stack: vec![],
             dead: false,
@@ -1301,6 +1304,48 @@ impl<'a> FnDec<'a> {
         Ok((conv(p)?, conv(r)?, Some(t)))
     }
 
+    /// Starts a block, loop or if. Its params come off the stack (below an if's
+    /// condition) as `int s0 = ...`, and wait on the new block's stack by name.
+    fn open(&mut self, kind: DK, blockty: WBlockType) -> R<()> {
+        let (params, results, index) = self.block_sig(blockty)?;
+        let c = if kind == DK::If {
+            let (c, t) = self.pop()?;
+            Some(cond(c, t))
+        } else {
+            None
+        };
+        let label = if kind == DK::If {
+            String::new()
+        } else {
+            self.new_label()
+        };
+        let vs = self.pop_n(params.len())?;
+        let mut f = DFrame::new(kind, label, results);
+        f.cond = c;
+        if let Some(t) = index {
+            self.ctx.block_types.borrow_mut().push(t);
+            f.type_name = self.ctx.names.get(&(Space::Type, t)).cloned();
+            f.typed = true;
+        }
+        let mut names = vec![];
+        for ((e, t), p) in vs.into_iter().zip(&params) {
+            let name = self.namer.fresh(&format!("s{}", self.temps.len()));
+            self.temps.insert(name.clone());
+            f.inits.push(BlockParam {
+                ty: *p,
+                name: name.clone(),
+                init: fit(e, t, *p),
+            });
+            names.push((name, *p));
+        }
+        f.params = params;
+        self.frames.push(f);
+        for (n, t) in names {
+            self.push(Expr::Var(n), t);
+        }
+        Ok(())
+    }
+
     fn block_ty(&self, bt: WBlockType) -> R<Vec<Ty>> {
         match bt {
             WBlockType::Empty => Ok(vec![]),
@@ -1333,35 +1378,35 @@ impl<'a> FnDec<'a> {
         Ok(t)
     }
 
-    /// br_on_null and friends. The label may take at most the one value the branch carries.
+    /// br_on_null and friends. Values the label takes besides the reference
+    /// sit below it and travel with it: `br_on_null 'L (a, r)`.
     fn br_on(&mut self, on: BrOn, depth: u32) -> R<()> {
         let (label, lty) = self.target(depth)?;
         let (e, t) = self.pop()?;
         let Ty::Ref(v) = t else {
             return self.err(format!("{} on a value that is not a reference", on.word()));
         };
-        if lty.len() > 1 {
-            return self.err(format!(
-                "{} to a label that takes several values is not supported yet",
-                on.word()
-            ));
-        }
-        if on.carries(v).is_none() && !lty.is_empty() {
-            return self.err(format!(
-                "{} to a label that takes a value is not supported yet",
-                on.word()
-            ));
-        }
+        let n_extra = lty.len().saturating_sub(usize::from(on.carries_ref()));
+        let extra = self.pop_n(n_extra)?;
+        let value = if extra.is_empty() {
+            e
+        } else {
+            let mut es: Vec<Expr> = extra
+                .into_iter()
+                .zip(&lty)
+                .map(|((x, xt), w)| fit(x, xt, *w))
+                .collect();
+            es.push(e);
+            Expr::Tuple(es)
+        };
         let e = Expr::BrOn {
             on,
             label,
-            value: Box::new(e),
+            value: Box::new(value),
         };
-        match on.falls(v) {
-            Some(r) => self.push(e, Ty::Ref(r)),
-            None => self.stmt(Stmt::Expr(e))?,
-        }
-        Ok(())
+        let mut gives = lty[..n_extra].to_vec();
+        gives.extend(on.falls(v).map(Ty::Ref));
+        self.produce_n(e, gives)
     }
 
     fn target(&mut self, depth: u32) -> R<(String, Vec<Ty>)> {
@@ -1443,55 +1488,22 @@ impl<'a> FnDec<'a> {
             return Ok(());
         }
         match op {
-            Operator::Block { blockty } | Operator::Loop { blockty } => {
-                let (params, results, index) = self.block_sig(blockty)?;
-                let kind = if matches!(op, Operator::Loop { .. }) {
-                    DK::Loop
-                } else {
-                    DK::Block
-                };
-                let label = self.new_label();
-                let vs = self.pop_n(params.len())?;
-                let mut f = DFrame::new(kind, label, results);
-                if let Some(t) = index {
-                    self.ctx.block_types.borrow_mut().push(t);
-                    f.type_name = self.ctx.names.get(&(Space::Type, t)).cloned();
-                }
-                let mut names = vec![];
-                let ptys = params.clone();
-                for ((e, t), p) in vs.into_iter().zip(&params) {
-                    let name = self.namer.fresh(&format!("s{}", self.temps.len()));
-                    self.temps.insert(name.clone());
-                    f.inits.push(BlockParam {
-                        ty: *p,
-                        name: name.clone(),
-                        init: fit(e, t, *p),
-                    });
-                    names.push(name);
-                }
-                f.params = params;
-                self.frames.push(f);
-                for (n, t) in names.into_iter().zip(ptys) {
-                    self.push(Expr::Var(n), t);
-                }
-            }
-            Operator::If { blockty } => {
-                if matches!(blockty, WBlockType::FuncType(_)) {
-                    return self.err("an if with params or several results is not supported yet");
-                }
-                let ty = self.block_ty(blockty)?;
-                let (c, t) = self.pop()?;
-                let mut f = DFrame::new(DK::If, String::new(), ty);
-                f.cond = Some(cond(c, t));
-                self.frames.push(f);
-            }
+            Operator::Block { blockty } => self.open(DK::Block, blockty)?,
+            Operator::Loop { blockty } => self.open(DK::Loop, blockty)?,
+            Operator::If { blockty } => self.open(DK::If, blockty)?,
             Operator::Else => {
                 let mut f = self.frames.pop().unwrap();
                 let then = self.finish(&mut f)?;
                 f.then = Some(then);
                 f.then_ty = f.tail_ty.take();
                 f.kind = DK::Else;
+                // The else branch starts with the params again.
+                let ps: Vec<(String, Ty)> =
+                    f.inits.iter().map(|p| (p.name.clone(), p.ty)).collect();
                 self.frames.push(f);
+                for (n, t) in ps {
+                    self.push(Expr::Var(n), t);
+                }
             }
             Operator::End => {
                 let mut f = self.frames.pop().unwrap();
@@ -1529,16 +1541,15 @@ impl<'a> FnDec<'a> {
                             Some(then) => (then, Some(body)),
                             None => (body, None),
                         };
-                        // A branch may end in a jump instead of a value, but the type has
-                        // to come from somewhere: at least one branch must give a value.
-                        if !f.ty.is_empty()
-                            && then.tail.is_none()
-                            && els.as_ref().is_none_or(|b| b.tail.is_none())
-                        {
-                            return self.err("an if with a value where neither branch has one is not supported yet");
-                        }
+                        // The type comes from the branches unless it is written: for a
+                        // function type, or when neither branch ends in a value.
+                        let typed = f.typed
+                            || (!f.ty.is_empty()
+                                && then.tail.is_none()
+                                && els.as_ref().is_none_or(|b| b.tail.is_none()));
                         let label = Some(f.label).filter(|l| !l.is_empty());
                         if label.is_none()
+                            && !typed
                             && let Some(e) =
                                 logical(&cond, &then, els.as_ref(), f.then_ty, f.tail_ty)
                         {
@@ -1546,7 +1557,10 @@ impl<'a> FnDec<'a> {
                         }
                         Expr::If {
                             label,
+                            params: f.inits,
                             cond,
+                            results: typed.then(|| f.ty.clone()),
+                            ty: f.type_name,
                             then,
                             els,
                         }
@@ -1564,7 +1578,13 @@ impl<'a> FnDec<'a> {
                 let (l, ty) = self.target(relative_depth)?;
                 let (c, t) = self.pop()?;
                 if ty.len() > 1 {
-                    return self.err("br_if with several values is not supported yet");
+                    let v = self.take_values(&ty)?.expect("several values");
+                    let e = Expr::BrIf {
+                        label: l,
+                        value: Box::new(v),
+                        cond: Box::new(cond(c, t)),
+                    };
+                    return self.produce_n(e, ty);
                 }
                 match ty.first().copied() {
                     // The value stays on the stack when the branch is not taken.
@@ -2067,8 +2087,13 @@ fn visit_exprs(b: &mut Block, f: &mut dyn FnMut(&mut Expr)) {
             }
             Expr::BrOn { value, .. } => expr(value, f),
             Expr::If {
-                cond, then, els, ..
+                params,
+                cond,
+                then,
+                els,
+                ..
             } => {
+                params.iter_mut().for_each(|p| expr(&mut p.init, f));
                 expr(cond, f);
                 block(then, f);
                 if let Some(b) = els {
@@ -2116,8 +2141,17 @@ fn visit_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Stmt) -> bool) -> bool {
         Expr::BrIf { value, cond, .. } => visit_expr(value, f) && visit_expr(cond, f),
         Expr::BrOn { value, .. } => visit_expr(value, f),
         Expr::If {
-            cond, then, els, ..
-        } => visit_expr(cond, f) && visit(then, f) && els.as_mut().is_none_or(|b| visit(b, f)),
+            params,
+            cond,
+            then,
+            els,
+            ..
+        } => {
+            params.iter_mut().all(|p| visit_expr(&mut p.init, f))
+                && visit_expr(cond, f)
+                && visit(then, f)
+                && els.as_mut().is_none_or(|b| visit(b, f))
+        }
         Expr::Block { params, body, .. } | Expr::Loop { params, body, .. } => {
             params.iter_mut().all(|p| visit_expr(&mut p.init, f)) && visit(body, f)
         }

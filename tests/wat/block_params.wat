@@ -38,4 +38,31 @@
   ;; The same signature as $pair, which comes first.
   (func (export "pair") (result i32 i32)
     (block (type $pair) (i32.const 3) (i32.const 4)))
+
+  ;; An if with params: each branch starts with them.
+  (func (export "pick") (param $c i32) (param $a i32) (param $b i32) (result i32)
+    (local.get $a) (local.get $b)
+    (if (param i32 i32) (result i32) (local.get $c)
+      (then (i32.sub))
+      (else (i32.add))))
+
+  ;; An if that gives three values.
+  (func (export "three") (param $c i32) (result i32 i64 i32)
+    (if (result i32 i64 i32) (local.get $c)
+      (then (i32.const 1) (i64.const 2) (i32.const 3))
+      (else (i32.const -1) (i64.const -2) (i32.const -3))))
+
+  ;; br_if with two values: they stay when the branch is not taken.
+  (func (export "brif2") (param $c i32) (result i32)
+    (block (result i32 i32)
+      (br_if 0 (i32.const 1) (i32.const 2) (local.get $c))
+      (i32.mul)
+      (i32.const 100))
+    (i32.add))
+
+  ;; An if with params and no else passes them through when false.
+  (func (export "maybe_inc") (param $c i32) (param $x i32) (result i32)
+    (local.get $x)
+    (if (param i32) (result i32) (local.get $c)
+      (then (i32.const 1) (i32.add))))
 )

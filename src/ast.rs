@@ -721,10 +721,17 @@ pub enum Expr {
     Tuple(Vec<Expr>),
     /// `(x := e)`: store into a local and also produce the value.
     Tee(String, Box<Expr>),
+    /// `if 'L (int a = x) c : (int, int) as T { ... } else { ... }`. Params,
+    /// results and type name are written only when the if needs a function type.
     If {
         /// `if 'L c { ... }`: set when a branch jumps to the end of the if.
         label: Option<String>,
+        /// Computed before the condition; each branch starts with them on its stack.
+        params: Vec<BlockParam>,
         cond: Box<Expr>,
+        /// None: the type comes from the branches.
+        results: Option<Vec<Ty>>,
+        ty: Option<String>,
         then: Block,
         els: Option<Block>,
     },
@@ -784,6 +791,11 @@ pub enum BrOn {
 }
 
 impl BrOn {
+    /// True when a taken branch carries the reference (null never is carried).
+    pub fn carries_ref(self) -> bool {
+        !matches!(self, BrOn::Null)
+    }
+
     pub fn word(self) -> &'static str {
         match self {
             BrOn::Null => "br_on_null",
@@ -828,8 +840,8 @@ impl BrOn {
     }
 }
 
-/// Calls `f` on every block and loop in `b`, in the order the compiler emits
-/// their `block` and `loop` instructions: a block's params come before it.
+/// Calls `f` on every block, loop and if in `b`, in the order the compiler
+/// emits their instructions: a block's params come before it.
 pub fn blocks_in_order<'a>(b: &'a Block, f: &mut dyn FnMut(&'a Expr)) {
     fn stmt<'a>(s: &'a Stmt, f: &mut dyn FnMut(&'a Expr)) {
         match s {
@@ -865,9 +877,15 @@ pub fn blocks_in_order<'a>(b: &'a Block, f: &mut dyn FnMut(&'a Expr)) {
             }
             Expr::BrOn { value, .. } => expr(value, f),
             Expr::If {
-                cond, then, els, ..
+                params,
+                cond,
+                then,
+                els,
+                ..
             } => {
+                params.iter().for_each(|p| expr(&p.init, f));
                 expr(cond, f);
+                f(e);
                 blocks_in_order(then, f);
                 if let Some(b) = els {
                     blocks_in_order(b, f);

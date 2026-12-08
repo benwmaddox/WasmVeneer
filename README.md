@@ -103,6 +103,26 @@ fn digits(uint n) : uint {
 several can be returned or passed straight on. Anywhere else a value with several parts
 is an error that says how to name them.
 
+Blocks, loops and ifs can take params and give several results. A param is computed
+before the block and is a stack value inside it; a branch to a loop carries its params,
+so a loop can keep a counter on the stack:
+
+```
+loop 'next (int k = n) {
+  i = k;
+  total = total + i;
+  br_if 'next i - 1 if i > 1;
+}
+
+if (int x = a, int y = b) add : int { x + y } else { x - y }
+
+let lo, hi = block 'done : (int, int) { ... br 'done (a, b); ... };
+```
+
+`as T` after the results names a declared function type, when a block should use it
+(`block 'L : int as T { ... }`). `br_if 'L (a, b) if c` and `br_on_null 'L (a, r)` carry
+several values the same way. See [examples/multi_value.vn](examples/multi_value.vn).
+
 **References**: `funcref` and `externref` (nullable), `ref func` and `ref extern` (never null),
 and the GC names such as `anyref`. A non-null reference fits where a nullable one is expected.
 `ref.null[func]()`, `ref.func[f]()`, `ref.is_null(r)` (a `bool`), `ref.as_non_null(r)`,
@@ -181,9 +201,8 @@ names what is missing, never a guess.
 
 ## Not supported yet
 
-- Exceptions (tags, `try_table`), blocks with parameters or several results,
-  stack switching, custom descriptors and exact types
-- `br_on_null` to a label that takes values, and `br_table` targets that take different types
+- Exceptions (tags, `try_table`), stack switching, custom descriptors and exact types
+- `br_table` targets that take different types
 - Code after an unconditional jump is dropped when decompiling, so such modules come back smaller
 - Numbers padded to a fixed width (as LLVM writes them for linking) come back unpadded
 - Working out `uint` from how a value is used, when decompiling
