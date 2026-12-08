@@ -90,6 +90,14 @@ fn run(args: &[String]) -> Result<(), String> {
                     wasm1.len(),
                     wasm2.len()
                 );
+            } else if wasmveneer::to_wat(&wasmveneer::without_custom_sections(&wasm1)?)?
+                == wasmveneer::to_wat(&wasmveneer::without_custom_sections(&wasm2)?)?
+            {
+                println!(
+                    "ok: identical instructions; the original pads some numbers (as LLVM does for linking), so the bytes differ ({} -> {} bytes)",
+                    wasm1.len(),
+                    wasm2.len()
+                );
             } else {
                 return Err(format!(
                     "code differs ({} vs {} bytes)",

@@ -226,6 +226,7 @@ impl Compiler {
         let mut elems: Vec<&Elem> = vec![];
         let mut start: Option<&String> = None;
         let mut data_count = false;
+        let mut module_names = 0;
         for item in &m.items {
             match item {
                 Item::Import(x) => imports.push(x),
@@ -242,7 +243,13 @@ impl Compiler {
                     }
                 }
                 Item::DataCount => data_count = true,
-                Item::Export(_) => {}
+                Item::ModuleName(_) => {
+                    module_names += 1;
+                    if module_names > 1 {
+                        return Err("a module has at most one `module \"name\";`".into());
+                    }
+                }
+                Item::Export(_) | Item::Custom { .. } | Item::NamesHere => {}
             }
         }
         // Each index space lists imported items first.
@@ -590,7 +597,14 @@ impl Compiler {
         );
         // Subsections go in id order: functions 1, locals 2, then the rest.
         let mut name_sec = NameSection::new();
-        let any_names = any_locals || !names.maps.is_empty();
+        let module_name = m.items.iter().find_map(|i| match i {
+            Item::ModuleName(n) => Some(n),
+            _ => None,
+        });
+        if let Some(n) = module_name {
+            name_sec.module(n);
+        }
+        let any_names = any_locals || !names.maps.is_empty() || module_name.is_some();
         names.maps.sort_by_key(|(sub, _)| *sub);
         let mut locals_done = !any_locals;
         for (sub, map) in &names.maps {
@@ -654,8 +668,24 @@ impl Compiler {
         if !data_sec.is_empty() {
             module.section(&data_sec);
         }
-        if any_names {
+        // The name section comes first among custom sections unless `custom "name";` places it.
+        let placed = m.items.iter().any(|i| matches!(i, Item::NamesHere));
+        if any_names && !placed {
             module.section(&name_sec);
+        }
+        for item in &m.items {
+            match item {
+                Item::Custom { name, bytes } => {
+                    module.section(&wasm_encoder::CustomSection {
+                        name: Cow::Borrowed(name),
+                        data: Cow::Borrowed(bytes),
+                    });
+                }
+                Item::NamesHere if any_names => {
+                    module.section(&name_sec);
+                }
+                _ => {}
+            }
         }
         Ok(module.finish())
     }

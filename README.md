@@ -92,6 +92,10 @@ and the GC names such as `anyref`. A non-null reference fits where a nullable on
 another table), and `select[funcref](a, b, c)` for references. Tables can start full:
 `table ops : funcref[4] = ref.func[f]();`.
 
+**Custom sections** are kept: `module "name";` is the module's name, `custom "producers" = "...";`
+holds a custom section's bytes, and `custom "name";` marks where the name section goes when
+other custom sections come first.
+
 **Module items**:
 
 ```

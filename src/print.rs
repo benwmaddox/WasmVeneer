@@ -203,22 +203,12 @@ impl Printer {
                         }
                     }
                 };
-                let chunks: Vec<String> = if d.bytes.is_empty() {
-                    vec![quote_bytes(&[])]
-                } else {
-                    d.bytes.chunks(48).map(quote_bytes).collect()
-                };
-                if chunks.len() == 1 {
-                    self.line(&format!("{head} {};", chunks[0]));
-                } else {
-                    self.line(&head);
-                    self.indent += 1;
-                    let last = chunks.len() - 1;
-                    for (k, c) in chunks.iter().enumerate() {
-                        self.line(&format!("{c}{}", if k == last { ";" } else { "" }));
-                    }
-                    self.indent -= 1;
-                }
+                self.byte_lines(&head, &d.bytes);
+            }
+            Item::ModuleName(n) => self.line(&format!("module {};", quote(n))),
+            Item::NamesHere => self.line("custom \"name\";"),
+            Item::Custom { name, bytes } => {
+                self.byte_lines(&format!("custom {} =", quote(name)), bytes);
             }
             Item::Elem(e) => {
                 let default = e.name.starts_with('e') && e.name[1..].parse::<u32>().is_ok();
@@ -296,6 +286,26 @@ impl Printer {
         match label {
             Some(l) if self.whiles.last() != Some(&Some(l.clone())) => format!(" '{l}"),
             _ => String::new(),
+        }
+    }
+
+    /// `head "bytes";`, split into 48-byte strings on their own lines when long.
+    fn byte_lines(&mut self, head: &str, bytes: &[u8]) {
+        let chunks: Vec<String> = if bytes.is_empty() {
+            vec![quote_bytes(&[])]
+        } else {
+            bytes.chunks(48).map(quote_bytes).collect()
+        };
+        if chunks.len() == 1 {
+            self.line(&format!("{head} {};", chunks[0]));
+        } else {
+            self.line(head);
+            self.indent += 1;
+            let last = chunks.len() - 1;
+            for (k, c) in chunks.iter().enumerate() {
+                self.line(&format!("{c}{}", if k == last { ";" } else { "" }));
+            }
+            self.indent -= 1;
         }
     }
 

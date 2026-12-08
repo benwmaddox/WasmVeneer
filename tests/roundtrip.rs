@@ -689,3 +689,23 @@ fn reference_type_errors_are_clear() {
     // A non-null reference fits where a nullable one is expected.
     compile("fn f() : funcref { ref.func[f]() } elem declare = [f];");
 }
+
+#[test]
+fn custom_sections_and_module_name_are_kept() {
+    let wasm = wat::parse_str(
+        r#"(module $tool_output
+             (func (export "one") (result i32) (i32.const 1))
+             (@custom "producers" "made by hand")
+             (@custom "target_features" "\01+\08sign-ext"))"#,
+    )
+    .unwrap();
+    let src = wasmveneer::decompile_bytes(&wasm).unwrap();
+    assert!(src.contains("module \"tool_output\";"), "{src}");
+    assert!(
+        src.contains("custom \"producers\" = \"made by hand\";"),
+        "{src}"
+    );
+    let back = compile(&src);
+    // Every byte, custom sections included.
+    assert_eq!(wasm, back, "{src}");
+}

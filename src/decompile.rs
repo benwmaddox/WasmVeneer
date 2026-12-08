@@ -35,6 +35,9 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
     let mut elems: Vec<wasmparser::Element> = Vec::new();
     let mut datas: Vec<wasmparser::Data> = Vec::new();
     let mut data_count = false;
+    let mut module_name: Option<String> = None;
+    let mut customs: Vec<Item> = Vec::new();
+    let mut names_at: Option<usize> = None;
     let mut bodies: Vec<FunctionBody> = Vec::new();
     let mut names: HashMap<(Space, u32), String> = HashMap::new();
     let mut local_names: HashMap<u32, HashMap<u32, String>> = HashMap::new();
@@ -108,9 +111,14 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
             Payload::CodeSectionEntry(body) => bodies.push(body),
             Payload::CustomSection(r) => {
                 let KnownCustom::Name(nr) = r.as_known() else {
-                    // Other custom sections (producers, debug info) are left out for now.
+                    customs.push(Item::Custom {
+                        name: r.name().to_string(),
+                        bytes: r.data().to_vec(),
+                    });
                     continue;
                 };
+                // How many custom sections came before the name section.
+                names_at = Some(customs.len());
                 for n in nr {
                     // Names are optional; a malformed name section is ignored, not fatal.
                     let Ok(n) = n else { break };
@@ -123,6 +131,10 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
                         Name::Data(m) => (Space::Data, m),
                         Name::Element(m) => (Space::Elem, m),
                         Name::Tag(m) => (Space::Tag, m),
+                        Name::Module { name, .. } => {
+                            module_name = Some(name.to_string());
+                            continue;
+                        }
                         Name::Local(imap) => {
                             for f in imap.into_iter().flatten() {
                                 let m = local_names.entry(f.index).or_default();
@@ -557,6 +569,15 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
     if let Some(s) = start {
         out.push(Item::Start(name(Space::Func, s)));
     }
+    if let Some(n) = module_name {
+        out.insert(0, Item::ModuleName(n));
+    }
+    if let Some(k) = names_at
+        && k > 0
+    {
+        customs.insert(k, Item::NamesHere);
+    }
+    out.extend(customs);
     Ok(Module { items: out })
 }
 

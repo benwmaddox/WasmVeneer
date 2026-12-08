@@ -277,6 +277,17 @@ pub enum Item {
     Export(Export),
     /// `data count;`: the data count section, which bulk memory instructions need.
     DataCount,
+    /// `module "name";`: the module's name in the name section.
+    ModuleName(String),
+    /// `custom "producers" = "...";`: a custom section, kept as bytes. Written after
+    /// the name section, in source order.
+    Custom {
+        name: String,
+        bytes: Vec<u8>,
+    },
+    /// `custom "name";`: where the name section goes among the custom sections,
+    /// when it is not first.
+    NamesHere,
 }
 
 /// Where an imported item comes from: `import "env" "memory" memory 1;`

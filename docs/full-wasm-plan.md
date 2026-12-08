@@ -111,5 +111,22 @@ keeping dead code when an exact round trip is wanted.
   typed `select[t]`. Element entries and table initial values are ordinary constant expressions.
 - `elem declare name = [...]` keeps a declared segment's name when `table.init` uses it.
 - Spec suite: 1963 of 2570 (76.4%), 164 files fully.
+- Custom sections round-trip (`custom "x" = "...";`, `module "name";`, `custom "name";` for placement).
+  They are written after all other sections; one placed between other sections moves to the end.
 - Not yet: concrete reference types (`ref $T`, `call_ref`, function references), GC instructions,
   exceptions. The ~40 modules that come back different now mostly drop dead code after `unreachable`.
+
+## parse_http_date leaderboard entries (2026-12-08)
+
+All seven ranked entries decompile and compile back:
+
+| Entry | Bytes | Gzipped | Round trip |
+|---|---|---|---|
+| Mitochondria, smallest | 1,890 | 1,283 | identical bytes |
+| WAT, #2 smallest | 2,122 | 1,356 | identical bytes |
+| WAT, #3 fastest | 3,605 | 2,183 | identical bytes |
+| WAT, #2 fastest | 6,342 | 2,174 | identical bytes |
+| Odin | 3,886 | 1,959 | same instructions; LLVM's padded numbers are dropped (3,750 bytes) |
+| Mitochondria, fastest suite | 13,773 | 4,001 | dead code dropped (13,092 bytes) |
+| Zig, #1 fastest | 447,429 | 104,128 | same instructions, padding dropped; 442,793 bytes are one data table |
+

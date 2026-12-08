@@ -150,6 +150,15 @@ impl Parser {
         String::from_utf8(b).or_else(|_| self.err("a name must be valid UTF-8"))
     }
 
+    /// One or more strings in a row, joined: `"abc" "def"`.
+    fn byte_strings(&mut self) -> R<Vec<u8>> {
+        let mut bytes = self.bytes()?;
+        while let Tok::Str(_) = self.peek() {
+            bytes.extend(self.bytes()?);
+        }
+        Ok(bytes)
+    }
+
     fn bytes(&mut self) -> R<Vec<u8>> {
         match self.peek().clone() {
             Tok::Str(s) => {
@@ -429,6 +438,21 @@ impl Parser {
                 results,
             }));
         }
+        if self.eat_kw("module") {
+            let n = self.string()?;
+            self.expect_punct(";")?;
+            return Ok(Item::ModuleName(n));
+        }
+        if self.eat_kw("custom") {
+            let name = self.string()?;
+            if name == "name" && self.eat_punct(";") {
+                return Ok(Item::NamesHere);
+            }
+            self.expect_punct("=")?;
+            let bytes = self.byte_strings()?;
+            self.expect_punct(";")?;
+            return Ok(Item::Custom { name, bytes });
+        }
         if self.eat_kw("start") {
             let f = self.ident()?;
             self.expect_punct(";")?;
@@ -458,10 +482,7 @@ impl Parser {
                 (name, Some((mem, offset)))
             };
             self.datas += 1;
-            let mut bytes = self.bytes()?;
-            while let Tok::Str(_) = self.peek() {
-                bytes.extend(self.bytes()?);
-            }
+            let bytes = self.byte_strings()?;
             self.expect_punct(";")?;
             return Ok(Item::Data(Data {
                 name,
@@ -1092,7 +1113,9 @@ pub fn is_keyword(s: &str) -> bool {
         || STMT_KEYWORDS.contains(&s)
         || matches!(
             s,
-            "fn" | "import"
+            "fn" | "module"
+                | "custom"
+                | "import"
                 | "export"
                 | "memory"
                 | "table"
