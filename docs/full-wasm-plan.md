@@ -25,7 +25,7 @@ must decompile, recompile and match. The pass rate is the progress number.
 | Start | `start init;` | start section |
 | All imports | `import "env" "mem" memory 1;` / `... global mut int g;` / `... table t : funcref[1];` | import kinds |
 | Several memories | `memory heap 1; memory scratch 1;` and `i32.load[scratch](p)` | multi-memory |
-| 64-bit memory | `memory big : long 1;` | memory64 |
+| 64-bit memory | `memory big 1L, 4L;` (the `L` limits mark 64-bit addresses) | memory64 |
 | Shared memory, atomics | `memory 1, 16 shared;` and `i32.atomic.rmw.add(p, v)` | threads |
 | References | `funcref`, `externref`, `ref BinOp`, `ref? BinOp`; `f.ref`, `null` | reference types |
 | GC structs | `type Point = struct { mut int x; mut int y; }`, `Point { x: 1, y: 2 }`, `p.x`, `p.x = 3;` | struct.new/get/set |
@@ -115,6 +115,13 @@ keeping dead code when an exact round trip is wanted.
   They are written after all other sections; one placed between other sections moves to the end.
 - Not yet: concrete reference types (`ref $T`, `call_ref`, function references), GC instructions,
   exceptions. The ~40 modules that come back different now mostly drop dead code after `unreachable`.
+
+## 64-bit memories and tables (2026-12-08)
+
+- `memory big 1L, 4L;` and `table t : funcref[1L];`: `L` limits mean 64-bit addresses. Addresses,
+  sizes, `memory.grow`/`table.grow` and data or element offsets are then `long`.
+- `memory m 1 page 1;`: custom page sizes, in bytes.
+- Spec suite: 2178 of 2570 (84.7%), 189 files fully.
 
 ## parse_http_date leaderboard entries (2026-12-08)
 

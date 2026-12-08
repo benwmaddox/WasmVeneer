@@ -100,6 +100,9 @@ other custom sections come first.
 
 ```
 export memory 1, 16;              // min and max pages; export name "memory"
+memory big 1L, 16L;               // 64-bit addresses: loads take long, memory.size() gives long
+memory bytes 1 page 1;            // a custom page size, in bytes
+table t : funcref[1L];            // a table with 64-bit indexes
 export global mut int count = 0;  // global mut int; export it as "count"
 import "env" "log" fn log(int v);
 export "other_name" fn f() { }

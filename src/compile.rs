@@ -33,7 +33,7 @@ pub fn compile_with(m: &Module, temps_as_locals: bool) -> R<Vec<u8>> {
     };
     let bytes = c.module(m)?;
     // Catch anything the type pass missed with wasm's own rules.
-    wasmparser::Validator::new()
+    wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all())
         .validate_all(&bytes)
         .map_err(|e| format!("internal error: produced invalid wasm: {e}"))?;
     Ok(bytes)
@@ -315,11 +315,13 @@ impl Compiler {
             types: self.types.clone(),
             funcs: func_types,
             tables: tables.iter().map(|t| t.elem).collect(),
+            mem64: memories.iter().map(|x| x.long).collect(),
+            table64: tables.iter().map(|t| t.long).collect(),
         };
 
         let table_type = |t: &Table| TableType {
             element_type: ref_type(t.elem),
-            table64: false,
+            table64: t.long,
             minimum: t.min,
             maximum: t.max,
             shared: false,
@@ -327,9 +329,9 @@ impl Compiler {
         let memory_type = |mm: &Memory| MemoryType {
             minimum: mm.min,
             maximum: mm.max,
-            memory64: false,
+            memory64: mm.long,
             shared: mm.shared,
-            page_size_log2: None,
+            page_size_log2: mm.page_size_log2,
         };
         let global_type = |g: &Global| GlobalType {
             val_type: val_type(g.ty.val()),
@@ -480,7 +482,12 @@ impl Compiler {
                             e.name
                         ));
                     };
-                    let offset = self.const_expr(&format!("elem {}", e.name), offset, Ty::Int)?;
+                    let at = if self.mt.table64[ti as usize] {
+                        Ty::Long
+                    } else {
+                        Ty::Int
+                    };
+                    let offset = self.const_expr(&format!("elem {}", e.name), offset, at)?;
                     elem_sec.active(t, &offset, items)
                 }
             };
@@ -494,7 +501,12 @@ impl Compiler {
                 }
                 Some((mem, offset)) => {
                     let mi = self.lookup(Space::Memory, mem)?;
-                    let offset = self.const_expr(&format!("data {}", d.name), offset, Ty::Int)?;
+                    let at = if self.mt.mem64[mi as usize] {
+                        Ty::Long
+                    } else {
+                        Ty::Int
+                    };
+                    let offset = self.const_expr(&format!("data {}", d.name), offset, at)?;
                     data_sec.active(mi, &offset, d.bytes.iter().copied());
                 }
             }

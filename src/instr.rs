@@ -173,6 +173,9 @@ pub struct ModTypes {
     pub funcs: Vec<u32>,
     /// Each table's element type, imports first.
     pub tables: Vec<RefTy>,
+    /// Which memories and tables use 64-bit addresses, imports first.
+    pub mem64: Vec<bool>,
+    pub table64: Vec<bool>,
 }
 
 /// An instruction's argument and result types, and whether code after it can run.
@@ -185,7 +188,64 @@ pub struct Sig {
 }
 
 /// The types of an instruction, or None when it is not supported as a call.
+/// Addresses into a 64-bit memory or table are `long`.
 pub fn sig(op: &Operator, m: &ModTypes) -> Option<Sig> {
+    let mut s = base_sig(op, m)?;
+    let f = index_fields(op);
+    let get = |k: &str| f.iter().find(|(n, _)| *n == k).map(|x| x.1);
+    let mem64 = |k: &str| get(k).is_some_and(|i| m.mem64.get(i as usize).copied().unwrap_or(false));
+    let t64 = |k: &str| get(k).is_some_and(|i| m.table64.get(i as usize).copied().unwrap_or(false));
+    let mut wide: Vec<usize> = vec![];
+    let mut wide_result = false;
+    match variant_of(op) {
+        "MemorySize" => wide_result = mem64("mem"),
+        "MemoryGrow" if mem64("mem") => {
+            wide.push(0);
+            wide_result = true;
+        }
+        "MemoryFill" if mem64("mem") => wide.extend([0, 2]),
+        "MemoryInit" if mem64("mem") => wide.push(0),
+        "MemoryCopy" => {
+            let (d, s) = (mem64("dst_mem"), mem64("src_mem"));
+            wide.extend(
+                [(d, 0), (s, 1), (d && s, 2)]
+                    .iter()
+                    .filter(|x| x.0)
+                    .map(|x| x.1),
+            );
+        }
+        "TableSize" => wide_result = t64("table"),
+        "TableGrow" if t64("table") => {
+            wide.push(1);
+            wide_result = true;
+        }
+        "TableGet" | "TableSet" | "TableInit" if t64("table") => wide.push(0),
+        "TableFill" if t64("table") => wide.extend([0, 2]),
+        "TableCopy" => {
+            let (d, s) = (t64("dst_table"), t64("src_table"));
+            wide.extend(
+                [(d, 0), (s, 1), (d && s, 2)]
+                    .iter()
+                    .filter(|x| x.0)
+                    .map(|x| x.1),
+            );
+        }
+        "CallIndirect" | "ReturnCallIndirect" if t64("table_index") => {
+            wide.push(s.params.len() - 1)
+        }
+        _ if mem64("memarg") => wide.push(0),
+        _ => {}
+    }
+    for i in wide {
+        s.params[i] = Val::I64;
+    }
+    if wide_result {
+        s.results[0] = Val::I64;
+    }
+    Some(s)
+}
+
+fn base_sig(op: &Operator, m: &ModTypes) -> Option<Sig> {
     let plain = |p: &[Val], r: &[Val]| Sig {
         params: p.to_vec(),
         results: r.to_vec(),
@@ -379,6 +439,11 @@ trait FromImm: Sized {
 trait ToImm {
     /// Adds this immediate to the output; false when not supported yet.
     fn to_imm(&self, field: &'static str, out: &mut Out) -> bool;
+
+    /// The memory or table index this immediate names, if it names one.
+    fn index_of(&self) -> Option<u32> {
+        None
+    }
 }
 
 impl FromImm for u32 {
@@ -404,6 +469,10 @@ impl FromImm for u32 {
     }
 }
 impl ToImm for u32 {
+    fn index_of(&self) -> Option<u32> {
+        Some(*self)
+    }
+
     fn to_imm(&self, field: &'static str, out: &mut Out) -> bool {
         match field_space(field) {
             Some((space, Some(key))) => {
@@ -599,6 +668,13 @@ impl FromImm for MemArg {
     }
 }
 impl ToImm for MemArg {
+    fn index_of(&self) -> Option<u32> {
+        match self.target {
+            MemArgTarget::Memory(m) => Some(m),
+            _ => None,
+        }
+    }
+
     fn to_imm(&self, _: &'static str, out: &mut Out) -> bool {
         let MemArgTarget::Memory(mem) = self.target else {
             return false;
@@ -802,6 +878,26 @@ macro_rules! build_and_describe {
                     ok.then_some(stringify!($op))
                 })*
                 _ => None,
+            }
+        }
+
+        /// The memories and tables an instruction names: (field, index).
+        fn index_fields(op: &Operator) -> Vec<(&'static str, u32)> {
+            #[allow(unused_variables, unused_mut)]
+            match op {
+                $(Operator::$op $({ $($arg),* })? => {
+                    let mut v = Vec::new();
+                    $($(
+                        let f = stringify!($arg);
+                        if matches!(f, "memarg" | "mem" | "dst_mem" | "src_mem" | "table" | "dst_table" | "src_table" | "table_index")
+                            && let Some(i) = ToImm::index_of($arg)
+                        {
+                            v.push((f, i));
+                        }
+                    )*)?
+                    v
+                })*
+                _ => vec![],
             }
         }
 

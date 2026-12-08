@@ -116,28 +116,33 @@ impl Printer {
                 self.line(&format!("type {} = fn({}){r};", ty.name, ps.join(", ")));
             }
             Item::Memory(m) => {
-                let max = m.max.map_or(String::new(), |x| format!(", {x}"));
+                let l = if m.long { "L" } else { "" };
+                let max = m.max.map_or(String::new(), |x| format!(", {x}{l}"));
                 let shared = if m.shared { " shared" } else { "" };
+                let page = m
+                    .page_size_log2
+                    .map_or(String::new(), |p| format!(" page {}", 1u64 << p));
                 let name = if m.name == "mem" {
                     String::new()
                 } else {
                     format!("{} ", m.name)
                 };
                 self.line(&format!(
-                    "{}{}memory {name}{}{max}{shared};",
+                    "{}{}memory {name}{}{l}{max}{shared}{page};",
                     import_prefix(&m.import),
                     export_prefix(&m.export, "memory"),
                     m.min
                 ));
             }
             Item::Table(tb) => {
-                let max = tb.max.map_or(String::new(), |x| format!(", {x}"));
+                let l = if tb.long { "L" } else { "" };
+                let max = tb.max.map_or(String::new(), |x| format!(", {x}{l}"));
                 let init = match &tb.init {
                     Some(e) => format!(" = {}", self.expr(e, 0)),
                     None => String::new(),
                 };
                 self.line(&format!(
-                    "{}{}table {} : {}[{}{max}]{init};",
+                    "{}{}table {} : {}[{}{l}{max}]{init};",
                     import_prefix(&tb.import),
                     export_prefix(&tb.export, &tb.name),
                     tb.name,

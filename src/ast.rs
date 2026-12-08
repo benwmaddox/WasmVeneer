@@ -309,6 +309,10 @@ pub struct Memory {
     pub max: Option<u64>,
     /// Shared between threads (needs a max).
     pub shared: bool,
+    /// 64-bit addresses (memory64), written with `L` limits: `memory 1L;`.
+    pub long: bool,
+    /// `page 1`: a custom page size in bytes, stored as its log2. None is the default 64 KiB.
+    pub page_size_log2: Option<u32>,
 }
 
 /// `table ops : funcref[4];` or `table ops : funcref[4, 8];`
@@ -320,6 +324,8 @@ pub struct Table {
     pub elem: RefTy,
     pub min: u64,
     pub max: Option<u64>,
+    /// 64-bit indexes (table64), written with `L` limits: `funcref[1L]`.
+    pub long: bool,
     /// `= e`: the value every slot starts with, instead of null.
     pub init: Option<Expr>,
 }

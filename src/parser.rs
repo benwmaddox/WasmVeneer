@@ -196,6 +196,40 @@ impl Parser {
         }
     }
 
+    /// `min[, max]`, both plain or both with `L` for 64-bit addresses.
+    fn limits(&mut self) -> R<(u64, Option<u64>, bool)> {
+        let (min, long) = self.uint_l()?;
+        let max = if self.eat_punct(",") {
+            let (m, l) = self.uint_l()?;
+            if l != long {
+                return self.err("both limits need L, or neither: 1L, 4L for 64-bit addresses");
+            }
+            Some(m)
+        } else {
+            None
+        };
+        Ok((min, max, long))
+    }
+
+    /// A whole number, with an optional `L` suffix.
+    fn uint_l(&mut self) -> R<(u64, bool)> {
+        if let Tok::Num {
+            text,
+            float: false,
+            suffix: Some(s),
+        } = self.peek().clone()
+            && s == "L"
+        {
+            self.next();
+            let v = parse_int_text(&text).map_err(|e| e.to_string())?;
+            return Ok((
+                u64::try_from(v).or_else(|_| self.err("number too large"))?,
+                true,
+            ));
+        }
+        Ok((self.uint()?, false))
+    }
+
     fn uint(&mut self) -> R<u64> {
         match self.peek().clone() {
             Tok::Num {
@@ -265,12 +299,7 @@ impl Parser {
                 _ => default_name("mem", self.memories),
             };
             self.memories += 1;
-            let min = self.uint()?;
-            let max = if self.eat_punct(",") {
-                Some(self.uint()?)
-            } else {
-                None
-            };
+            let (min, max, long) = self.limits()?;
             let shared = matches!(self.peek(), Tok::Ident(w) if w == "shared");
             if shared {
                 self.next();
@@ -278,6 +307,17 @@ impl Parser {
                     return self.err("a shared memory needs a maximum: memory 1, 4 shared;");
                 }
             }
+            let page_size_log2 = if matches!(self.peek(), Tok::Ident(w) if w == "page") {
+                self.next();
+                let bytes = self.uint()?;
+                if !bytes.is_power_of_two() {
+                    return self
+                        .err("a page size is a power of two, in bytes: page 1 or page 65536");
+                }
+                Some(bytes.trailing_zeros())
+            } else {
+                None
+            };
             self.expect_punct(";")?;
             let export = named(export, "memory");
             return Ok(Item::Memory(Memory {
@@ -287,6 +327,8 @@ impl Parser {
                 min,
                 max,
                 shared,
+                long,
+                page_size_log2,
             }));
         }
         if self.eat_kw("table") {
@@ -294,12 +336,7 @@ impl Parser {
             self.expect_punct(":")?;
             let elem = self.ref_kind()?;
             self.expect_punct("[")?;
-            let min = self.uint()?;
-            let max = if self.eat_punct(",") {
-                Some(self.uint()?)
-            } else {
-                None
-            };
+            let (min, max, long) = self.limits()?;
             self.expect_punct("]")?;
             let init = if self.eat_punct("=") {
                 Some(self.expr()?)
@@ -316,6 +353,7 @@ impl Parser {
                 elem,
                 min,
                 max,
+                long,
             }));
         }
         if self.eat_kw("global") {

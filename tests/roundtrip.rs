@@ -57,6 +57,7 @@ fn wat_files_round_trip() {
 fn instance(wasm: &[u8]) -> (Store<Vec<i32>>, wasmi::Instance) {
     let mut config = wasmi::Config::default();
     config.wasm_simd(true);
+    config.wasm_memory64(true);
     let engine = Engine::new(&config);
     let module = Module::new(&engine, wasm).unwrap();
     let mut store = Store::new(&engine, Vec::new());
@@ -708,4 +709,56 @@ fn custom_sections_and_module_name_are_kept() {
     let back = compile(&src);
     // Every byte, custom sections included.
     assert_eq!(wasm, back, "{src}");
+}
+
+#[test]
+fn memory64_runs_the_same_after_round_trip() {
+    // A 64-bit memory: addresses, sizes and data offsets are long.
+    let src = r#"
+        export memory 1L, 4L;
+        data mem[16L] = "\2a";
+        export fn read(long p) : int {
+          i32.load8_u(p)
+        }
+        export fn write_read(long p, int v) : int {
+          i32.store[offset=8](p, v);
+          i32.load[offset=8](p)
+        }
+        export fn grow() : long {
+          memory.grow(1L);
+          memory.size()
+        }
+        export fn fill() : int {
+          memory.fill(100L, 7, 4L);
+          i32.load(100L)
+        }
+    "#;
+    let exact = compile(src);
+    check_roundtrip(&exact, |b| strip_custom(b), "memory64");
+    let src2 = wasmveneer::decompile_bytes(&exact).unwrap();
+    assert!(src2.contains("memory 1L, 4L;"), "{src2}");
+    for wasm in [exact, compile_opt(src)] {
+        let (mut s, i) = instance(&wasm);
+        assert_eq!(call!(s, i, "read", (i64) -> i32, (16,)), 42);
+        assert_eq!(call!(s, i, "write_read", (i64, i32) -> i32, (40, -5)), -5);
+        assert_eq!(call!(s, i, "grow", () -> i64, ()), 2);
+        assert_eq!(call!(s, i, "fill", () -> i32, ()), 0x07070707);
+    }
+}
+
+#[test]
+fn memory64_errors_are_clear() {
+    let cases = [
+        ("memory 1L, 4;", "both limits need L, or neither"),
+        ("memory 1L; fn f() : int { i32.load(0) }", "found int"),
+        ("memory 1; fn f() : int { i32.load(0L) }", "found long"),
+        ("memory 1 page 3;", "a page size is a power of two"),
+    ];
+    for (src, want) in cases {
+        let e = compile_err(src);
+        assert!(e.contains(want), "{src}: expected '{want}' in: {e}");
+    }
+    // Custom page sizes round-trip.
+    let wasm = compile("memory 1 page 1; export fn f() : int { memory.size() }");
+    check_roundtrip(&wasm, |b| strip_custom(b), "page size");
 }

@@ -304,6 +304,8 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
                 .iter()
                 .map(|t| instr::ref_of(t.element_type).unwrap_or(RefTy::FUNCREF))
                 .collect(),
+            mem64: all_mems.iter().map(|x| x.memory64).collect(),
+            table64: all_tables.iter().map(|t| t.table64).collect(),
         },
         names: names.clone(),
         used_types: std::cell::Cell::new(false),
@@ -318,8 +320,8 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
         instr::ref_of(r).ok_or_else(|| format!("reference type {r:?} is not supported yet"))
     };
     let table_item = |i: u32, t: &wasmparser::TableType, import: ImportFrom| -> R<Table> {
-        if t.table64 || t.shared {
-            return Err("64-bit and shared tables are not supported yet".into());
+        if t.shared {
+            return Err("shared tables are not supported yet".into());
         }
         Ok(Table {
             name: name(Space::Table, i),
@@ -328,14 +330,14 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
             elem: ref_kind(t.element_type)?,
             min: t.initial,
             max: t.maximum,
+            long: t.table64,
             init: None,
         })
     };
     let memory_item = |i: u32, m: &wasmparser::MemoryType, import: ImportFrom| -> R<Memory> {
-        if m.memory64 || m.page_size_log2.is_some() {
-            return Err("64-bit memories and custom page sizes are not supported yet".into());
-        }
         Ok(Memory {
+            long: m.memory64,
+            page_size_log2: m.page_size_log2,
             name: name(Space::Memory, i),
             export: prefix_export(0, i),
             import,
@@ -462,7 +464,13 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
                 table_index,
                 offset_expr,
             } => {
-                let off = const_expr(&ctx, offset_expr, Ty::Int, &what)?;
+                let t64 = ctx.mt.table64[table_index.unwrap_or(0) as usize];
+                let off = const_expr(
+                    &ctx,
+                    offset_expr,
+                    if t64 { Ty::Long } else { Ty::Int },
+                    &what,
+                )?;
                 ElemMode::Active {
                     table: name(Space::Table, table_index.unwrap_or(0)),
                     explicit: table_index.is_some(),
@@ -507,7 +515,12 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
                 memory_index,
                 offset_expr,
             } => {
-                let off = const_expr(&ctx, offset_expr, Ty::Int, &format!("data {dname}"))?;
+                let at = if ctx.mt.mem64[*memory_index as usize] {
+                    Ty::Long
+                } else {
+                    Ty::Int
+                };
+                let off = const_expr(&ctx, offset_expr, at, &format!("data {dname}"))?;
                 Some((name(Space::Memory, *memory_index), off))
             }
         };
