@@ -4,6 +4,8 @@
 //! The suite is not committed. Put it in `testsuite/` (github.com/WebAssembly/testsuite),
 //! then run:  cargo test --release --test spec -- --nocapture
 //! Set SPEC_FILTER=simd to run only files whose path contains "simd".
+//! SPEC_DUMP=1 writes failing round trips to target/spec-diff; SPEC_DUMP_WASM=1
+//! writes every module's wasm to target/spec-wasm.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -94,6 +96,8 @@ fn spec_suite_round_trips() {
     let (mut total, mut same, mut differ) = (0, 0, 0);
     let mut reasons: BTreeMap<String, (usize, String, String)> = BTreeMap::new();
     let mut per_file: Vec<(String, usize, usize)> = Vec::new();
+    // Every failing module: reason, then file and module number.
+    let mut failures: Vec<String> = Vec::new();
     for f in &files {
         let name = f
             .strip_prefix(root)
@@ -108,7 +112,14 @@ fn spec_suite_round_trips() {
         for wasm in modules(f) {
             n += 1;
             let name = &name;
-            let result = std::panic::catch_unwind(|| -> Result<bool, String> {
+            // Ok(None): the same bytes; Ok(Some(dead)): different, and whether
+            // the decompiler dropped dead code.
+            if std::env::var("SPEC_DUMP_WASM").is_ok() {
+                std::fs::create_dir_all("target/spec-wasm").ok();
+                let stem = name.replace('/', "_");
+                std::fs::write(format!("target/spec-wasm/{stem}.{n}.wasm"), &wasm).ok();
+            }
+            let result = std::panic::catch_unwind(|| -> Result<Option<bool>, String> {
                 let src = wasmveneer::decompile_bytes(&wasm)?;
                 let back =
                     wasmveneer::compile_source(&src, wasmveneer::Mode::Exact).map_err(|e| {
@@ -131,7 +142,7 @@ fn spec_suite_round_trips() {
                             .validate_all(&opt)
                             .is_ok();
                     return if ok {
-                        Ok(true)
+                        Ok(None)
                     } else {
                         Err("optimized output is invalid".into())
                     };
@@ -144,6 +155,7 @@ fn spec_suite_round_trips() {
                 if ta.is_some() && ta == tb {
                     return Err("same code, different byte encoding (padded numbers)".into());
                 }
+                let dead = src.contains("could never run");
                 if std::env::var("SPEC_DUMP").is_ok() {
                     let dir = Path::new("target/spec-diff");
                     std::fs::create_dir_all(dir).ok();
@@ -160,14 +172,30 @@ fn spec_suite_round_trips() {
                     )
                     .ok();
                 }
-                Ok(false)
+                Ok(Some(dead))
             });
+            let why = match &result {
+                Ok(Ok(None)) => None,
+                Ok(Ok(Some(true))) => Some("bytes differ: dead code was dropped".to_string()),
+                Ok(Ok(Some(false))) => Some("bytes differ after round trip".to_string()),
+                Ok(Err(e)) => Some(reason(e)),
+                Err(_) => Some("panic".to_string()),
+            };
+            if let Some(w) = why {
+                failures.push(format!("{w}	{name}.{n}
+"));
+            }
             match result {
-                Ok(Ok(true)) => ok += 1,
-                Ok(Ok(false)) => {
+                Ok(Ok(None)) => ok += 1,
+                Ok(Ok(Some(dead))) => {
                     differ += 1;
+                    let why = if dead {
+                        "bytes differ: dead code was dropped"
+                    } else {
+                        "bytes differ after round trip"
+                    };
                     reasons
-                        .entry("bytes differ after round trip".into())
+                        .entry(why.into())
                         .or_insert((0, name.clone(), String::new()))
                         .0 += 1;
                 }
@@ -224,6 +252,7 @@ fn spec_suite_round_trips() {
     if filter.is_none() {
         assert!(same >= 2379, "spec round trips fell to {same} (was 2379)");
     }
+    std::fs::write("target/spec-failures.txt", failures.concat()).ok();
     std::fs::write(
         "target/spec-report.txt",
         per_file
