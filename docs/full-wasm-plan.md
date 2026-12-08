@@ -100,5 +100,16 @@ Then:
 Spec suite: 1922 of 2570 (74.8%), 155 of 278 files fully. Most of the 40 that decompile but come
 back different drop dead code after a jump on purpose; 18 use the compact-imports proposal encoding.
 
-Still to do in phase 2: multiple results and block params; tables with an initial value; custom
-sections (dropped now); keeping dead code when an exact round trip is wanted.
+Still to do in phase 2: multiple results and block params; custom sections (dropped now);
+keeping dead code when an exact round trip is wanted.
+
+## Reference types (phase 3 start, 2026-12-08)
+
+- Types: `funcref`, `externref`, every abstract heap type (`anyref`, `eqref`, `i31ref`, `structref`,
+  `arrayref`, `exnref`, the null types), and non-null `ref func` etc. Subtyping follows wasm.
+- Instructions: `ref.null[h]`, `ref.func[f]`, `ref.is_null`, `ref.as_non_null`, `table.get/set/grow/fill`,
+  typed `select[t]`. Element entries and table initial values are ordinary constant expressions.
+- `elem declare name = [...]` keeps a declared segment's name when `table.init` uses it.
+- Spec suite: 1963 of 2570 (76.4%), 164 files fully.
+- Not yet: concrete reference types (`ref $T`, `call_ref`, function references), GC instructions,
+  exceptions. The ~40 modules that come back different now mostly drop dead code after `unreachable`.

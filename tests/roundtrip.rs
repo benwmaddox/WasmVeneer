@@ -626,3 +626,66 @@ fn let_values_used_wrongly_are_refused() {
         assert!(e.contains(want), "{body}: expected '{want}' in: {e}");
     }
 }
+
+#[test]
+fn reference_types_run_the_same_after_round_trip() {
+    let original = wat::parse_file("tests/wat/refs.wat").unwrap();
+    let src = wasmveneer::decompile_bytes(&original).unwrap();
+    for needed in [
+        "global mut funcref saved = ref.null[func]();",
+        "select[funcref](",
+        "fn keep(externref e)",
+    ] {
+        assert!(src.contains(needed), "missing `{needed}` in\n{src}");
+    }
+    for wasm in [original, compile(&src), compile_opt(&src)] {
+        let (mut s, i) = instance(&wasm);
+        assert_eq!(call!(s, i, "call_slot", (i32, i32) -> i32, (0, 5)), 10);
+        assert_eq!(call!(s, i, "call_slot", (i32, i32) -> i32, (1, 5)), 25);
+        assert_eq!(call!(s, i, "slot_is_null", (i32) -> i32, (0,)), 0);
+        assert_eq!(call!(s, i, "swap_in_double", (i32) -> i32, (5,)), 10);
+        assert_eq!(call!(s, i, "grow", () -> i32, ()), 5);
+        assert_eq!(call!(s, i, "slot_is_null", (i32) -> i32, (4,)), 0);
+        assert_eq!(call!(s, i, "pick", (i32) -> i32, (1,)), 0);
+        assert_eq!(call!(s, i, "pick", (i32) -> i32, (0,)), 1);
+    }
+}
+
+#[test]
+fn reference_type_errors_are_clear() {
+    let cases = [
+        (
+            "fn f() { funcref x = 0; }",
+            "has no number literal; write ref.null[func]()",
+        ),
+        (
+            "fn f() : int { externref x; ref.is_null(1) as int }",
+            "ref.is_null takes a reference, found int",
+        ),
+        (
+            "fn f(funcref a, funcref b) : funcref { select(a, b, true) }",
+            "select[funcref](a, b, c)",
+        ),
+        (
+            "fn f(externref e) : funcref { e }",
+            "expected funcref, found externref",
+        ),
+        (
+            "fn f(funcref e) : ref func { e }",
+            "expected ref func, found funcref",
+        ),
+    ];
+    for (src, want) in cases {
+        let e = compile_err(src);
+        assert!(e.contains(want), "{src}: expected '{want}' in: {e}");
+    }
+    // A table's initial value (wasmi can't run these, so this only round-trips).
+    let wasm = wat::parse_file("tests/wat/table_init.wat").unwrap();
+    let src = wasmveneer::decompile_bytes(&wasm).unwrap();
+    assert!(
+        src.contains("table filled : funcref[3] = ref.func[square]();"),
+        "{src}"
+    );
+    // A non-null reference fits where a nullable one is expected.
+    compile("fn f() : funcref { ref.func[f]() } elem declare = [f];");
+}

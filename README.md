@@ -85,6 +85,13 @@ br_if 'again more;  // then the earlier result is used
 That is how optimizers such as wasm-opt shape code, so decompiled output uses it.
 The compiler refuses a `let` used twice, out of order, never, or inside a nested block.
 
+**References**: `funcref` and `externref` (nullable), `ref func` and `ref extern` (never null),
+and the GC names such as `anyref`. A non-null reference fits where a nullable one is expected.
+`ref.null[func]()`, `ref.func[f]()`, `ref.is_null(r)` (a `bool`), `ref.as_non_null(r)`,
+`table.get(i)`, `table.set(i, r)`, `table.grow(r, n)`, `table.fill(i, r, n)` (add `table=t` for
+another table), and `select[funcref](a, b, c)` for references. Tables can start full:
+`table ops : funcref[4] = ref.func[f]();`.
+
 **Module items**:
 
 ```

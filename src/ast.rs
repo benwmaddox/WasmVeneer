@@ -8,6 +8,153 @@ pub enum Val {
     F32,
     F64,
     V128,
+    Ref(RefTy),
+}
+
+/// What a reference points at. These are wasm's abstract heap types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Heap {
+    Func,
+    Extern,
+    Any,
+    Eq,
+    I31,
+    Struct,
+    Array,
+    Exn,
+    /// The bottom types: only null has them.
+    None,
+    NoFunc,
+    NoExtern,
+    NoExn,
+}
+
+pub const HEAPS: [Heap; 12] = [
+    Heap::Func,
+    Heap::Extern,
+    Heap::Any,
+    Heap::Eq,
+    Heap::I31,
+    Heap::Struct,
+    Heap::Array,
+    Heap::Exn,
+    Heap::None,
+    Heap::NoFunc,
+    Heap::NoExtern,
+    Heap::NoExn,
+];
+
+impl Heap {
+    /// The word for the heap type, as in `ref.null[func]` and `ref func`.
+    pub fn word(self) -> &'static str {
+        match self {
+            Heap::Func => "func",
+            Heap::Extern => "extern",
+            Heap::Any => "any",
+            Heap::Eq => "eq",
+            Heap::I31 => "i31",
+            Heap::Struct => "struct",
+            Heap::Array => "array",
+            Heap::Exn => "exn",
+            Heap::None => "none",
+            Heap::NoFunc => "nofunc",
+            Heap::NoExtern => "noextern",
+            Heap::NoExn => "noexn",
+        }
+    }
+
+    pub fn from_word(w: &str) -> Option<Heap> {
+        HEAPS.iter().copied().find(|h| h.word() == w)
+    }
+
+    /// True when every reference to `self` is also a reference to `other`.
+    pub fn sub(self, other: Heap) -> bool {
+        use Heap::*;
+        self == other
+            || matches!(
+                (self, other),
+                (None, Any | Eq | I31 | Struct | Array)
+                    | (I31 | Struct | Array, Eq | Any)
+                    | (Eq, Any)
+                    | (NoFunc, Func)
+                    | (NoExtern, Extern)
+                    | (NoExn, Exn)
+            )
+    }
+}
+
+/// A reference type: `funcref` is a nullable func reference, `ref func` one that is never null.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RefTy {
+    pub nullable: bool,
+    pub heap: Heap,
+}
+
+impl RefTy {
+    pub const FUNCREF: RefTy = RefTy {
+        nullable: true,
+        heap: Heap::Func,
+    };
+    pub const EXTERNREF: RefTy = RefTy {
+        nullable: true,
+        heap: Heap::Extern,
+    };
+
+    pub fn sub(self, other: RefTy) -> bool {
+        (other.nullable || !self.nullable) && self.heap.sub(other.heap)
+    }
+
+    pub fn name(self) -> &'static str {
+        use Heap::*;
+        if self.nullable {
+            match self.heap {
+                Func => "funcref",
+                Extern => "externref",
+                Any => "anyref",
+                Eq => "eqref",
+                I31 => "i31ref",
+                Struct => "structref",
+                Array => "arrayref",
+                Exn => "exnref",
+                None => "nullref",
+                NoFunc => "nullfuncref",
+                NoExtern => "nullexternref",
+                NoExn => "nullexnref",
+            }
+        } else {
+            match self.heap {
+                Func => "ref func",
+                Extern => "ref extern",
+                Any => "ref any",
+                Eq => "ref eq",
+                I31 => "ref i31",
+                Struct => "ref struct",
+                Array => "ref array",
+                Exn => "ref exn",
+                None => "ref none",
+                NoFunc => "ref nofunc",
+                NoExtern => "ref noextern",
+                NoExn => "ref noexn",
+            }
+        }
+    }
+
+    /// `funcref`, or `ref func` given as two words.
+    pub fn from_words(first: &str, second: Option<&str>) -> Option<RefTy> {
+        if first == "ref" {
+            return Some(RefTy {
+                nullable: false,
+                heap: Heap::from_word(second?)?,
+            });
+        }
+        HEAPS
+            .iter()
+            .map(|&heap| RefTy {
+                nullable: true,
+                heap,
+            })
+            .find(|r| r.name() == first)
+    }
 }
 
 /// A source-level type. Signed and unsigned integers share a wasm type;
@@ -24,6 +171,8 @@ pub enum Ty {
     Double,
     /// 128 bits of SIMD lanes. Lane operations are instruction calls such as `i32x4.add(a, b)`.
     V128,
+    /// A reference, such as `funcref` or `ref extern`.
+    Ref(RefTy),
 }
 
 impl Ty {
@@ -34,6 +183,7 @@ impl Ty {
             Ty::Float => Val::F32,
             Ty::Double => Val::F64,
             Ty::V128 => Val::V128,
+            Ty::Ref(r) => Val::Ref(r),
         }
     }
 
@@ -45,6 +195,7 @@ impl Ty {
             Val::F32 => Ty::Float,
             Val::F64 => Ty::Double,
             Val::V128 => Ty::V128,
+            Val::Ref(r) => Ty::Ref(r),
         }
     }
 
@@ -58,6 +209,7 @@ impl Ty {
             Ty::Float => "float",
             Ty::Double => "double",
             Ty::V128 => "v128",
+            Ty::Ref(r) => r.name(),
         }
     }
 
@@ -71,8 +223,21 @@ impl Ty {
             "float" => Ty::Float,
             "double" => Ty::Double,
             "v128" => Ty::V128,
-            _ => return None,
+            _ => return RefTy::from_words(s, None).map(Ty::Ref),
         })
+    }
+
+    /// True when a value of type `self` can be used where `want` is expected:
+    /// the same type, or a reference type that is a subtype.
+    pub fn fits(self, want: Ty) -> bool {
+        match (self, want) {
+            (Ty::Ref(a), Ty::Ref(b)) => a.sub(b),
+            _ => self == want,
+        }
+    }
+
+    pub fn is_ref(self) -> bool {
+        matches!(self, Ty::Ref(_))
     }
 
     pub fn is_float(self) -> bool {
@@ -135,31 +300,17 @@ pub struct Memory {
     pub shared: bool,
 }
 
-/// What a table holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RefKind {
-    Func,
-    Extern,
-}
-
-impl RefKind {
-    pub fn name(self) -> &'static str {
-        match self {
-            RefKind::Func => "funcref",
-            RefKind::Extern => "externref",
-        }
-    }
-}
-
 /// `table ops : funcref[4];` or `table ops : funcref[4, 8];`
 #[derive(Clone, Debug, PartialEq)]
 pub struct Table {
     pub name: String,
     pub export: Option<String>,
     pub import: ImportFrom,
-    pub elem: RefKind,
+    pub elem: RefTy,
     pub min: u64,
     pub max: Option<u64>,
+    /// `= e`: the value every slot starts with, instead of null.
+    pub init: Option<Expr>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -212,7 +363,7 @@ pub enum ElemItems {
     /// `[f, g]`: function names.
     Funcs(Vec<String>),
     /// `funcref [ref.func[f](), ref.null[func]()]`: one expression per entry.
-    Exprs(RefKind, Vec<Expr>),
+    Exprs(RefTy, Vec<Expr>),
 }
 
 #[derive(Clone, Debug, PartialEq)]

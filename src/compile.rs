@@ -13,9 +13,9 @@ use std::collections::{HashMap, HashSet};
 use wasm_encoder::{
     BlockType, CodeSection, ConstExpr, DataCountSection, DataSection, ElementSection, Elements,
     EntityType, ExportKind as WExportKind, ExportSection, Function, FunctionSection, GlobalSection,
-    GlobalType, HeapType, Ieee32, Ieee64, ImportSection, IndirectNameMap, Instruction as I,
-    MemorySection, MemoryType, NameMap, NameSection, RefType, StartSection, TableSection,
-    TableType, TypeSection, ValType,
+    GlobalType, Ieee32, Ieee64, ImportSection, IndirectNameMap, Instruction as I, MemorySection,
+    MemoryType, NameMap, NameSection, RefType, StartSection, TableSection, TableType, TypeSection,
+    ValType,
 };
 
 type R<T> = Result<T, String>;
@@ -71,8 +71,31 @@ fn local_name_map(params: &[Param], locals: &[Local]) -> (NameMap, u32) {
     (names, n)
 }
 
+pub fn ref_type(r: RefTy) -> RefType {
+    use wasm_encoder::AbstractHeapType as A;
+    let ty = match r.heap {
+        Heap::Func => A::Func,
+        Heap::Extern => A::Extern,
+        Heap::Any => A::Any,
+        Heap::Eq => A::Eq,
+        Heap::I31 => A::I31,
+        Heap::Struct => A::Struct,
+        Heap::Array => A::Array,
+        Heap::Exn => A::Exn,
+        Heap::None => A::None,
+        Heap::NoFunc => A::NoFunc,
+        Heap::NoExtern => A::NoExtern,
+        Heap::NoExn => A::NoExn,
+    };
+    RefType {
+        nullable: r.nullable,
+        heap_type: wasm_encoder::HeapType::Abstract { shared: false, ty },
+    }
+}
+
 pub fn val_type(v: Val) -> ValType {
     match v {
+        Val::Ref(r) => ValType::Ref(ref_type(r)),
         Val::I32 => ValType::I32,
         Val::I64 => ValType::I64,
         Val::F32 => ValType::F32,
@@ -192,38 +215,6 @@ impl Compiler {
         Ok(ConstExpr::extended(fc.out))
     }
 
-    /// An element entry written as an expression: `ref.func[f]()`, `ref.null[func]()` or a global.
-    fn elem_expr(&self, e: &Expr) -> R<ConstExpr> {
-        let bad = || {
-            Err(format!(
-                "an element entry must be ref.func[f](), ref.null[func]() or a global, found {e:?}"
-            ))
-        };
-        Ok(match e {
-            Expr::Op {
-                name,
-                imms,
-                keys,
-                args,
-            } if keys.is_empty() && args.is_empty() && imms.len() == 1 => {
-                match (name.as_str(), &imms[0]) {
-                    ("ref.func", Imm::Word(f)) => ConstExpr::ref_func(self.lookup(Space::Func, f)?),
-                    ("ref.null", Imm::Word(k)) if k == "func" || k == "extern" => {
-                        let ty = if k == "func" {
-                            HeapType::FUNC
-                        } else {
-                            HeapType::EXTERN
-                        };
-                        ConstExpr::ref_null(ty)
-                    }
-                    _ => return bad(),
-                }
-            }
-            Expr::Var(g) => ConstExpr::global_get(self.lookup(Space::Global, g)?),
-            _ => return bad(),
-        })
-    }
-
     fn module(mut self, m: &Module) -> R<Vec<u8>> {
         let mut imports: Vec<&Import> = vec![];
         let mut funcs: Vec<&Func> = vec![];
@@ -316,14 +307,11 @@ impl Compiler {
         self.mt = instr::ModTypes {
             types: self.types.clone(),
             funcs: func_types,
+            tables: tables.iter().map(|t| t.elem).collect(),
         };
 
         let table_type = |t: &Table| TableType {
-            element_type: if t.elem == RefKind::Func {
-                RefType::FUNCREF
-            } else {
-                RefType::EXTERNREF
-            },
+            element_type: ref_type(t.elem),
             table64: false,
             minimum: t.min,
             maximum: t.max,
@@ -373,7 +361,15 @@ impl Compiler {
 
         let mut table_sec = TableSection::new();
         for t in tables.iter().filter(|t| t.import.is_none()) {
-            table_sec.table(table_type(t));
+            match &t.init {
+                Some(init) => {
+                    let e = self.const_expr(&format!("table {}", t.name), init, Ty::Ref(t.elem))?;
+                    table_sec.table_with_init(table_type(t), &e);
+                }
+                None => {
+                    table_sec.table(table_type(t));
+                }
+            }
         }
         let mut mem_sec = MemorySection::new();
         for mm in memories.iter().filter(|x| x.import.is_none()) {
@@ -452,13 +448,9 @@ impl Compiler {
                 ElemItems::Exprs(kind, es) => {
                     exprs = es
                         .iter()
-                        .map(|x| self.elem_expr(x))
+                        .map(|x| self.const_expr(&format!("elem {}", e.name), x, Ty::Ref(*kind)))
                         .collect::<R<Vec<_>>>()?;
-                    let rt = if *kind == RefKind::Func {
-                        RefType::FUNCREF
-                    } else {
-                        RefType::EXTERNREF
-                    };
+                    let rt = ref_type(*kind);
                     Elements::Expressions(rt, Cow::Borrowed(&exprs))
                 }
             };
@@ -690,6 +682,13 @@ pub fn lit_instr(v: &LitVal, t: Ty) -> R<I<'static>> {
                 Ty::Float => I::F32Const(Ieee32::from(n as f32)),
                 Ty::Double => I::F64Const(Ieee64::from(n as f64)),
                 Ty::V128 => return Err("v128 has no plain literal; write v128.const[...]".into()),
+                Ty::Ref(r) => {
+                    return Err(format!(
+                        "a {} has no number literal; write ref.null[{}]()",
+                        r.name(),
+                        r.heap.word()
+                    ));
+                }
             }
         }
         LitVal::Float(text) => match t {
@@ -748,6 +747,13 @@ pub fn literal_hint(e: &Expr, want: Ty) -> String {
         Ty::Float => format!("{n}.0f"),
         Ty::Double => format!("{n}.0"),
         Ty::Bool if *n == 0 || *n == 1 => (if *n == 1 { "true" } else { "false" }).to_string(),
+        Ty::Ref(r) => {
+            return format!(
+                " (a {} has no number literal; write ref.null[{}]())",
+                r.name(),
+                r.heap.word()
+            );
+        }
         _ => return String::new(),
     };
     format!("; write {fix}")
@@ -1053,7 +1059,14 @@ impl<'a> FnCompiler<'a> {
                 keys,
                 args,
             } => match name.as_str() {
-                "select" if !args.is_empty() => self.infer(&args[0])?,
+                "select" if !args.is_empty() && imms.is_empty() => self.infer(&args[0])?,
+                "ref.as_non_null" if args.len() == 1 => match self.infer(&args[0])? {
+                    Some(Ty::Ref(r)) => Some(Ty::Ref(RefTy {
+                        nullable: false,
+                        ..r
+                    })),
+                    t => t,
+                },
                 _ => {
                     let (_, sig) = self.build_op(name, imms, keys)?;
                     op_result(name, &sig).or_else(|e| self.err(e))?
@@ -1101,7 +1114,7 @@ impl<'a> FnCompiler<'a> {
     /// Emits `e`, which must be exactly type `t`.
     fn emit_as(&mut self, e: &Expr, t: Ty) -> R<()> {
         match self.infer(e)? {
-            Some(got) if got == t => {}
+            Some(got) if got.fits(t) => {}
             Some(got) => {
                 // An operator with mismatched sides explains itself better.
                 if matches!(e, Expr::Binary(..)) {
@@ -1132,13 +1145,18 @@ impl<'a> FnCompiler<'a> {
                 "{name} takes numbers, found bool (convert with `as int`)"
             ));
         }
-        if t.val() != v {
+        let ok = match v {
+            Val::Ref(r) => matches!(t, Ty::Ref(a) if a.sub(r)),
+            _ => t.val() == v,
+        };
+        if !ok {
             let want = match v {
                 Val::I32 => "int or uint",
                 Val::I64 => "long or ulong",
                 Val::F32 => "float",
                 Val::F64 => "double",
                 Val::V128 => "v128",
+                Val::Ref(r) => r.name(),
             };
             return self.err(format!(
                 "{name} takes {want}, found {}{}",
@@ -1220,6 +1238,7 @@ impl<'a> FnCompiler<'a> {
                         self.out.push(I::I64Sub);
                     }
                     Ty::Bool => return self.err("'-' does not work on bool; use !"),
+                    Ty::Ref(_) => return self.err("'-' does not work on a reference"),
                     Ty::V128 => {
                         return self.err(
                             "'-' does not work on v128; call a lane instruction such as i32x4.neg",
@@ -1416,9 +1435,48 @@ impl<'a> FnCompiler<'a> {
         keys: &[(String, Imm)],
         args: &[Expr],
     ) -> R<Option<Ty>> {
+        // Instructions that take any reference.
+        if matches!(name, "ref.is_null" | "ref.as_non_null") {
+            if args.len() != 1 {
+                return self.err(format!("{name} takes 1 argument, given {}", args.len()));
+            }
+            let r = match self.value_ty(&args[0])? {
+                Ty::Ref(r) => r,
+                t => return self.err(format!("{name} takes a reference, found {}", t.name())),
+            };
+            let (instr, _) = self.build_op(name, imms, keys)?;
+            self.emit(&args[0])?;
+            self.out.push(instr);
+            return Ok(Some(if name == "ref.is_null" {
+                Ty::Bool
+            } else {
+                Ty::Ref(RefTy {
+                    nullable: false,
+                    ..r
+                })
+            }));
+        }
+        // `select[funcref](a, b, c)`: the typed form, whose condition is a bool like select's.
+        if name == "select" && !imms.is_empty() {
+            if args.len() != 3 {
+                return self.err(format!("select takes 3 arguments, given {}", args.len()));
+            }
+            let (instr, sig) = self.build_op(name, imms, keys)?;
+            let t = Ty::from_val(sig.results[0]);
+            self.emit_as(&args[0], t)?;
+            self.emit_as(&args[1], t)?;
+            self.emit_cond(&args[2])?;
+            self.out.push(instr);
+            return Ok(Some(t));
+        }
         if name == "select" {
-            if !imms.is_empty() || !keys.is_empty() {
+            if !keys.is_empty() {
                 return self.err("select takes no [...] immediates");
+            }
+            if let (Some(a), Some(b)) = (args.first(), args.get(1))
+                && (self.value_ty(a)?.is_ref() || self.value_ty(b)?.is_ref())
+            {
+                return self.err("select on references needs its type: select[funcref](a, b, c)");
             }
             if args.len() != 3 {
                 return self.err(format!("select takes 3 arguments, given {}", args.len()));
@@ -1701,7 +1759,7 @@ pub fn binop_instr(op: BinOp, t: Ty) -> Option<String> {
         Val::I64 => "i64",
         Val::F32 => "f32",
         Val::F64 => "f64",
-        Val::V128 => return None,
+        Val::V128 | Val::Ref(_) => return None,
     };
     let sx = if t.is_unsigned() { "_u" } else { "_s" };
     let float = t.is_float();

@@ -132,8 +132,12 @@ impl Printer {
             }
             Item::Table(tb) => {
                 let max = tb.max.map_or(String::new(), |x| format!(", {x}"));
+                let init = match &tb.init {
+                    Some(e) => format!(" = {}", self.expr(e, 0)),
+                    None => String::new(),
+                };
                 self.line(&format!(
-                    "{}{}table {} : {}[{}{max}];",
+                    "{}{}table {} : {}[{}{max}]{init};",
                     import_prefix(&tb.import),
                     export_prefix(&tb.export, &tb.name),
                     tb.name,
@@ -220,7 +224,8 @@ impl Printer {
                 let default = e.name.starts_with('e') && e.name[1..].parse::<u32>().is_ok();
                 let head = match &e.mode {
                     ElemMode::Passive => format!("elem {} =", e.name),
-                    ElemMode::Declared => "elem declare =".to_string(),
+                    ElemMode::Declared if default => "elem declare =".to_string(),
+                    ElemMode::Declared => format!("elem declare {} =", e.name),
                     ElemMode::Active {
                         table,
                         explicit,

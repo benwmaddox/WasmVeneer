@@ -27,6 +27,7 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
     let mut imports: Vec<(String, String, TypeRef)> = Vec::new();
     let mut func_types: Vec<u32> = Vec::new();
     let mut tables: Vec<wasmparser::TableType> = Vec::new();
+    let mut table_inits: Vec<Option<wasmparser::ConstExpr>> = Vec::new();
     let mut memories: Vec<wasmparser::MemoryType> = Vec::new();
     let mut globals: Vec<(wasmparser::GlobalType, wasmparser::ConstExpr)> = Vec::new();
     let mut exports: Vec<(String, ExternalKind, u32)> = Vec::new();
@@ -68,9 +69,10 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
             Payload::TableSection(r) => {
                 for t in r {
                     let t = t.map_err(e)?;
-                    if !matches!(t.init, wasmparser::TableInit::RefNull) {
-                        return Err("tables with an initial value are not supported yet".into());
-                    }
+                    table_inits.push(match t.init {
+                        wasmparser::TableInit::RefNull => None,
+                        wasmparser::TableInit::Expr(x) => Some(x),
+                    });
                     tables.push(t.ty);
                 }
             }
@@ -286,6 +288,10 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
         mt: instr::ModTypes {
             types: types.clone(),
             funcs: all_func_types.clone(),
+            tables: all_tables
+                .iter()
+                .map(|t| instr::ref_of(t.element_type).unwrap_or(RefTy::FUNCREF))
+                .collect(),
         },
         names: names.clone(),
         used_types: std::cell::Cell::new(false),
@@ -296,14 +302,8 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
         gnamer.used.insert(n.clone());
     }
 
-    let ref_kind = |r: wasmparser::RefType| -> R<RefKind> {
-        if r == wasmparser::RefType::FUNCREF {
-            Ok(RefKind::Func)
-        } else if r == wasmparser::RefType::EXTERNREF {
-            Ok(RefKind::Extern)
-        } else {
-            Err(format!("reference type {r:?} is not supported yet"))
-        }
+    let ref_kind = |r: wasmparser::RefType| -> R<RefTy> {
+        instr::ref_of(r).ok_or_else(|| format!("reference type {r:?} is not supported yet"))
     };
     let table_item = |i: u32, t: &wasmparser::TableType, import: ImportFrom| -> R<Table> {
         if t.table64 || t.shared {
@@ -316,6 +316,7 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
             elem: ref_kind(t.element_type)?,
             min: t.initial,
             max: t.maximum,
+            init: None,
         })
     };
     let memory_item = |i: u32, m: &wasmparser::MemoryType, import: ImportFrom| -> R<Memory> {
@@ -389,8 +390,13 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
         items.push(Item::Memory(memory_item(mi, m, None)?));
         mi += 1;
     }
-    for t in &tables {
-        items.push(Item::Table(table_item(ti, t, None)?));
+    for (k, t) in tables.iter().enumerate() {
+        let mut item = table_item(ti, t, None)?;
+        if let Some(init) = &table_inits[k] {
+            let what = format!("table {}", item.name);
+            item.init = Some(const_expr(&ctx, init, Ty::Ref(item.elem), &what)?);
+        }
+        items.push(Item::Table(item));
         ti += 1;
     }
     for (_, init) in &globals {
@@ -461,11 +467,17 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
                 ElemItems::Funcs(fs)
             }
             wasmparser::ElementItems::Expressions(rt, r) => {
+                let rt = ref_kind(*rt)?;
                 let mut es = Vec::new();
                 for x in r.clone() {
-                    es.push(elem_expr(&ctx, &x.map_err(e)?)?);
+                    es.push(const_expr(
+                        &ctx,
+                        &x.map_err(e)?,
+                        Ty::Ref(rt),
+                        "element entry",
+                    )?);
                 }
-                ElemItems::Exprs(ref_kind(*rt)?, es)
+                ElemItems::Exprs(rt, es)
             }
         };
         elem_items.push(Item::Elem(Elem {
@@ -577,49 +589,17 @@ fn const_expr(ctx: &Ctx, e: &wasmparser::ConstExpr, ty: Ty, what: &str) -> R<Exp
     }
 }
 
-/// An element entry: `ref.func[f]()`, `ref.null[func]()` or a global.
-fn elem_expr(ctx: &Ctx, e: &wasmparser::ConstExpr) -> R<Expr> {
-    let mut r = e.get_operators_reader();
-    let op = r.read().map_err(|e| e.to_string())?;
-    let x = match op {
-        Operator::RefFunc { function_index } => Expr::Op {
-            name: "ref.func".into(),
-            imms: vec![Imm::Word(ctx.names[&(Space::Func, function_index)].clone())],
-            keys: vec![],
-            args: vec![],
-        },
-        Operator::RefNull { hty } => {
-            let k = match hty {
-                wasmparser::HeapType::FUNC => "func",
-                wasmparser::HeapType::EXTERN => "extern",
-                other => return Err(format!("ref.null {other:?} is not supported yet")),
-            };
-            Expr::Op {
-                name: "ref.null".into(),
-                imms: vec![Imm::Word(k.into())],
-                keys: vec![],
-                args: vec![],
-            }
-        }
-        Operator::GlobalGet { global_index } => {
-            Expr::Var(ctx.globals[global_index as usize].0.clone())
-        }
-        other => return Err(format!("element entry {other:?} is not supported yet")),
-    };
-    if !matches!(r.read().map_err(|e| e.to_string())?, Operator::End) {
-        return Err("element entries longer than one instruction are not supported yet".into());
-    }
-    Ok(x)
-}
-
 fn val(v: ValType) -> R<Val> {
     Ok(match v {
+        ValType::Ref(r) => match instr::ref_of(r) {
+            Some(r) => Val::Ref(r),
+            None => return Err(format!("value type {v:?} is not supported yet")),
+        },
         ValType::I32 => Val::I32,
         ValType::I64 => Val::I64,
         ValType::F32 => Val::F32,
         ValType::F64 => Val::F64,
         ValType::V128 => Val::V128,
-        other => return Err(format!("value type {other:?} is not supported yet")),
     })
 }
 
@@ -1234,6 +1214,39 @@ impl<'a> FnDec<'a> {
             Operator::Drop => {
                 let (e, _) = self.pop()?;
                 self.stmt(Stmt::Expr(e))?;
+            }
+            Operator::RefAsNonNull => {
+                let (e, t) = self.pop()?;
+                let Ty::Ref(r) = t else {
+                    return self.err("ref.as_non_null on a value that is not a reference");
+                };
+                let e = Expr::Op {
+                    name: "ref.as_non_null".into(),
+                    imms: vec![],
+                    keys: vec![],
+                    args: vec![e],
+                };
+                self.push(
+                    e,
+                    Ty::Ref(RefTy {
+                        nullable: false,
+                        ..r
+                    }),
+                );
+            }
+            Operator::TypedSelect { ty } => {
+                let t = Ty::from_val(val(ty).or_else(|e| self.err(e))?);
+                let mut v = self.pop_n(3)?;
+                let (c, ct) = v.pop().unwrap();
+                let (b, _) = v.pop().unwrap();
+                let (a, _) = v.pop().unwrap();
+                let e = Expr::Op {
+                    name: "select".into(),
+                    imms: vec![Imm::Word(t.name().into())],
+                    keys: vec![],
+                    args: vec![a, b, cond(c, ct)],
+                };
+                self.push(e, t);
             }
             Operator::Select => {
                 let mut v = self.pop_n(3)?;

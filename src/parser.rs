@@ -160,17 +160,27 @@ impl Parser {
         }
     }
 
-    fn peek_ty(&self) -> Option<Ty> {
-        match self.peek() {
-            Tok::Ident(s) => Ty::from_name(s),
+    /// The type starting here, and how many tokens it takes (`ref func` is two).
+    fn peek_ty_len(&self) -> Option<(Ty, usize)> {
+        match (self.peek(), self.peek_at(1)) {
+            (Tok::Ident(r), Tok::Ident(h)) if r == "ref" => {
+                RefTy::from_words(r, Some(h)).map(|t| (Ty::Ref(t), 2))
+            }
+            (Tok::Ident(s), _) => Ty::from_name(s).map(|t| (t, 1)),
             _ => None,
         }
     }
 
+    fn peek_ty(&self) -> Option<Ty> {
+        self.peek_ty_len().map(|x| x.0)
+    }
+
     fn ty(&mut self) -> R<Ty> {
-        match self.peek_ty() {
-            Some(t) => {
-                self.next();
+        match self.peek_ty_len() {
+            Some((t, n)) => {
+                for _ in 0..n {
+                    self.next();
+                }
                 Ok(t)
             }
             None => self.err(format!("expected a type, found {}", describe(self.peek()))),
@@ -282,9 +292,15 @@ impl Parser {
                 None
             };
             self.expect_punct("]")?;
+            let init = if self.eat_punct("=") {
+                Some(self.expr()?)
+            } else {
+                None
+            };
             self.expect_punct(";")?;
             let export = named(export, &name);
             return Ok(Item::Table(Table {
+                init,
                 name,
                 export,
                 import,
@@ -340,8 +356,8 @@ impl Parser {
             }
             self.expect_punct("{")?;
             let mut locals = Vec::new();
-            while let Some(ty) = self.peek_ty() {
-                self.next();
+            while self.peek_ty().is_some() {
+                let ty = self.ty()?;
                 let name = self.ident()?;
                 let init = if self.eat_punct("=") {
                     Some(self.expr()?)
@@ -457,8 +473,16 @@ impl Parser {
             let k = self.elems;
             self.elems += 1;
             let (name, mode) = if self.eat_kw("declare") {
-                self.expect_punct("=")?;
-                (default_name("e", k), ElemMode::Declared)
+                // `elem declare = [...]`, or `elem declare name = [...]` when a
+                // table.init or elem.drop names it.
+                let name = if self.eat_punct("=") {
+                    default_name("e", k)
+                } else {
+                    let n = self.ident()?;
+                    self.expect_punct("=")?;
+                    n
+                };
+                (name, ElemMode::Declared)
             } else {
                 // [name] [table] tbl[offset], or name alone for a passive segment.
                 let mut name = None;
@@ -534,19 +558,15 @@ impl Parser {
         })
     }
 
-    fn ref_kind(&mut self) -> R<RefKind> {
-        match self.peek().clone() {
-            Tok::Ident(w) if w == "funcref" => {
-                self.next();
-                Ok(RefKind::Func)
-            }
-            Tok::Ident(w) if w == "externref" => {
-                self.next();
-                Ok(RefKind::Extern)
-            }
-            t => self.err(format!(
-                "expected funcref or externref, found {}",
-                describe(&t)
+    fn ref_kind(&mut self) -> R<RefTy> {
+        match self.peek_ty() {
+            Some(Ty::Ref(_)) => match self.ty()? {
+                Ty::Ref(r) => Ok(r),
+                _ => unreachable!(),
+            },
+            _ => self.err(format!(
+                "expected a reference type such as funcref, found {}",
+                describe(self.peek())
             )),
         }
     }
@@ -1007,6 +1027,16 @@ impl Parser {
                     }
                     keys.push((key, v));
                 }
+                // `select[ref func]`: a two-word type is one immediate.
+                Tok::Ident(w)
+                    if !neg && w == "ref" && self.peek_ty_len().is_some_and(|x| x.1 == 2) =>
+                {
+                    self.next();
+                    let Tok::Ident(h) = self.next() else {
+                        unreachable!()
+                    };
+                    imms.push(Imm::Word(format!("ref {h}")));
+                }
                 Tok::Ident(w) if !neg => {
                     self.next();
                     imms.push(Imm::Word(w));
@@ -1058,6 +1088,7 @@ pub fn parse_int_text(text: &str) -> Result<i128, String> {
 
 pub fn is_keyword(s: &str) -> bool {
     Ty::from_name(s).is_some()
+        || s == "ref"
         || STMT_KEYWORDS.contains(&s)
         || matches!(
             s,

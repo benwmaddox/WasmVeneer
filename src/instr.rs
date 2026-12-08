@@ -13,7 +13,7 @@
 //! An immediate that picks a module item (a function, type, table, memory,
 //! global, data or element segment) is written with the item's name.
 
-use crate::ast::{Imm, Val};
+use crate::ast::{Heap, Imm, RefTy, Ty, Val};
 pub use crate::op_table::Row;
 use crate::op_table::{OPS, SPECIAL};
 use std::collections::HashMap;
@@ -122,6 +122,15 @@ const CALLABLE_SPECIALS: &[(&str, &str)] = &[
     ("table.init", "TableInit"),
     ("table.copy", "TableCopy"),
     ("table.size", "TableSize"),
+    ("table.get", "TableGet"),
+    ("table.set", "TableSet"),
+    ("table.grow", "TableGrow"),
+    ("table.fill", "TableFill"),
+    ("ref.null", "RefNull"),
+    ("ref.is_null", "RefIsNull"),
+    ("ref.func", "RefFunc"),
+    ("ref.as_non_null", "RefAsNonNull"),
+    ("select", "TypedSelect"),
 ];
 
 /// True for comparisons and lane tests, whose 0-or-1 i32 result WasmVeneer types as `bool`.
@@ -129,6 +138,9 @@ pub fn returns_bool(name: &str) -> bool {
     let Some((prefix, op)) = name.split_once('.') else {
         return false;
     };
+    if name == "ref.is_null" {
+        return true;
+    }
     if op == "any_true" || op == "all_true" {
         return true;
     }
@@ -159,6 +171,8 @@ pub struct ModTypes {
     pub types: Vec<(Vec<Val>, Vec<Val>)>,
     /// Each function's type index, imports first.
     pub funcs: Vec<u32>,
+    /// Each table's element type, imports first.
+    pub tables: Vec<RefTy>,
 }
 
 /// An instruction's argument and result types, and whether code after it can run.
@@ -204,6 +218,50 @@ pub fn sig(op: &Operator, m: &ModTypes) -> Option<Sig> {
         }
         Operator::TableInit { .. } | Operator::TableCopy { .. } => plain(&[Val::I32; 3], &[]),
         Operator::TableSize { .. } => plain(&[], &[Val::I32]),
+        Operator::TableGet { table } => {
+            plain(&[Val::I32], &[Val::Ref(*m.tables.get(*table as usize)?)])
+        }
+        Operator::TableSet { table } => {
+            plain(&[Val::I32, Val::Ref(*m.tables.get(*table as usize)?)], &[])
+        }
+        Operator::TableGrow { table } => plain(
+            &[Val::Ref(*m.tables.get(*table as usize)?), Val::I32],
+            &[Val::I32],
+        ),
+        Operator::TableFill { table } => plain(
+            &[
+                Val::I32,
+                Val::Ref(*m.tables.get(*table as usize)?),
+                Val::I32,
+            ],
+            &[],
+        ),
+        Operator::RefNull { hty } => plain(
+            &[],
+            &[Val::Ref(RefTy {
+                nullable: true,
+                heap: heap_of(*hty)?,
+            })],
+        ),
+        Operator::RefFunc { .. } => plain(
+            &[],
+            &[Val::Ref(RefTy {
+                nullable: false,
+                heap: Heap::Func,
+            })],
+        ),
+        // Takes any reference; the compiler and decompiler check the argument themselves.
+        Operator::RefIsNull => plain(
+            &[Val::Ref(RefTy {
+                nullable: true,
+                heap: Heap::Any,
+            })],
+            &[Val::I32],
+        ),
+        Operator::TypedSelect { ty } => {
+            let v = val_of(*ty)?;
+            plain(&[v, v, Val::I32], &[v])
+        }
         _ => return None,
     })
 }
@@ -579,13 +637,136 @@ macro_rules! not_yet {
         }
     )*};
 }
+/// wasmparser's abstract heap types, and back.
+pub fn heap_of(h: wasmparser::HeapType) -> Option<Heap> {
+    use wasmparser::AbstractHeapType as A;
+    let wasmparser::HeapType::Abstract { shared: false, ty } = h else {
+        return None;
+    };
+    Some(match ty {
+        A::Func => Heap::Func,
+        A::Extern => Heap::Extern,
+        A::Any => Heap::Any,
+        A::Eq => Heap::Eq,
+        A::I31 => Heap::I31,
+        A::Struct => Heap::Struct,
+        A::Array => Heap::Array,
+        A::Exn => Heap::Exn,
+        A::None => Heap::None,
+        A::NoFunc => Heap::NoFunc,
+        A::NoExtern => Heap::NoExtern,
+        A::NoExn => Heap::NoExn,
+        _ => return None,
+    })
+}
+
+pub fn wasm_heap(h: Heap) -> wasmparser::HeapType {
+    use wasmparser::AbstractHeapType as A;
+    let ty = match h {
+        Heap::Func => A::Func,
+        Heap::Extern => A::Extern,
+        Heap::Any => A::Any,
+        Heap::Eq => A::Eq,
+        Heap::I31 => A::I31,
+        Heap::Struct => A::Struct,
+        Heap::Array => A::Array,
+        Heap::Exn => A::Exn,
+        Heap::None => A::None,
+        Heap::NoFunc => A::NoFunc,
+        Heap::NoExtern => A::NoExtern,
+        Heap::NoExn => A::NoExn,
+    };
+    wasmparser::HeapType::Abstract { shared: false, ty }
+}
+
+pub fn ref_of(r: wasmparser::RefType) -> Option<RefTy> {
+    Some(RefTy {
+        nullable: r.is_nullable(),
+        heap: heap_of(r.heap_type())?,
+    })
+}
+
+pub fn val_of(v: wasmparser::ValType) -> Option<Val> {
+    use wasmparser::ValType as V;
+    Some(match v {
+        V::I32 => Val::I32,
+        V::I64 => Val::I64,
+        V::F32 => Val::F32,
+        V::F64 => Val::F64,
+        V::V128 => Val::V128,
+        V::Ref(r) => Val::Ref(ref_of(r)?),
+    })
+}
+
+fn wasm_val(v: Val) -> wasmparser::ValType {
+    use wasmparser::ValType as V;
+    match v {
+        Val::I32 => V::I32,
+        Val::I64 => V::I64,
+        Val::F32 => V::F32,
+        Val::F64 => V::F64,
+        Val::V128 => V::V128,
+        Val::Ref(r) => {
+            V::Ref(wasmparser::RefType::new(r.nullable, wasm_heap(r.heap)).expect("abstract heap"))
+        }
+    }
+}
+
+/// `ref.null[func]`: a heap type is a word.
+impl FromImm for wasmparser::HeapType {
+    fn from_imm(field: &'static str, c: &mut Cursor) -> R<Self> {
+        let w = c.word(field)?;
+        let h = Heap::from_word(w).ok_or_else(|| {
+            format!(
+                "{}: '{w}' is not a heap type (func, extern, any, ...)",
+                c.name
+            )
+        })?;
+        Ok(wasm_heap(h))
+    }
+}
+impl ToImm for wasmparser::HeapType {
+    fn to_imm(&self, _: &'static str, out: &mut Out) -> bool {
+        match heap_of(*self) {
+            Some(h) => {
+                out.pos.push(Imm::Word(h.word().into()));
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// `select[funcref]`: a value type, written as its source type.
+impl FromImm for wasmparser::ValType {
+    fn from_imm(field: &'static str, c: &mut Cursor) -> R<Self> {
+        let w = c.word(field)?;
+        let t = Ty::from_name(w)
+            .or_else(|| {
+                let (a, b) = w.split_once(' ')?;
+                RefTy::from_words(a, Some(b)).map(Ty::Ref)
+            })
+            .ok_or_else(|| format!("{}: '{w}' is not a type", c.name))?;
+        Ok(wasm_val(t.val()))
+    }
+}
+impl ToImm for wasmparser::ValType {
+    fn to_imm(&self, _: &'static str, out: &mut Out) -> bool {
+        match val_of(*self) {
+            Some(v) => {
+                out.pos.push(Imm::Word(Ty::from_val(v).name().into()));
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 not_yet!(
     wasmparser::Ieee32,
     wasmparser::Ieee64,
     wasmparser::BlockType,
-    wasmparser::ValType,
     Vec<wasmparser::ValType>,
-    wasmparser::HeapType,
     wasmparser::RefType,
     wasmparser::ResumeTable,
     wasmparser::TryTable

@@ -732,6 +732,12 @@ fn zero(t: Ty) -> Expr {
             LitVal::Float("0.0".into()),
             if t == Ty::Float { Some(t) } else { None },
         ),
+        Ty::Ref(r) => Expr::Op {
+            name: "ref.null".into(),
+            imms: vec![Imm::Word(r.heap.word().into())],
+            keys: vec![],
+            args: vec![],
+        },
         t => Expr::Lit(LitVal::Int(0), if t == Ty::Int { None } else { Some(t) }),
     }
 }
@@ -896,6 +902,7 @@ fn shake(m: &mut Module) {
                 }
             }
             Item::Data(d) => const_exprs.extend(d.active.iter().map(|(_, off)| off)),
+            Item::Table(t) => const_exprs.extend(t.init.iter()),
             _ => {}
         }
     }
