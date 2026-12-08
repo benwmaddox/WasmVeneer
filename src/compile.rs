@@ -8,6 +8,7 @@ use crate::ast::*;
 use crate::instr;
 use crate::instr::Space;
 use crate::parser::default_name;
+use crate::types::{CompVal, FieldVal, ModTypes, StorageVal, TypeInfo};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use wasm_encoder::{
@@ -71,7 +72,7 @@ fn local_name_map(params: &[Param], locals: &[Local]) -> (NameMap, u32) {
     (names, n)
 }
 
-pub fn ref_type(r: RefTy) -> RefType {
+pub fn ref_type(m: &ModTypes, r: RefTy) -> R<RefType> {
     use wasm_encoder::AbstractHeapType as A;
     let ty = match r.heap {
         Heap::Func => A::Func,
@@ -86,22 +87,81 @@ pub fn ref_type(r: RefTy) -> RefType {
         Heap::NoFunc => A::NoFunc,
         Heap::NoExtern => A::NoExtern,
         Heap::NoExn => A::NoExn,
+        Heap::Type(n) => {
+            let i = m
+                .type_index(n)
+                .ok_or_else(|| format!("unknown type '{n}'"))?;
+            return Ok(RefType {
+                nullable: r.nullable,
+                heap_type: wasm_encoder::HeapType::Concrete(i),
+            });
+        }
     };
-    RefType {
+    Ok(RefType {
         nullable: r.nullable,
         heap_type: wasm_encoder::HeapType::Abstract { shared: false, ty },
-    }
+    })
 }
 
-pub fn val_type(v: Val) -> ValType {
-    match v {
-        Val::Ref(r) => ValType::Ref(ref_type(r)),
+pub fn val_type(m: &ModTypes, v: Val) -> R<ValType> {
+    Ok(match v {
+        Val::Ref(r) => ValType::Ref(ref_type(m, r)?),
         Val::I32 => ValType::I32,
         Val::I64 => ValType::I64,
         Val::F32 => ValType::F32,
         Val::F64 => ValType::F64,
         Val::V128 => ValType::V128,
+    })
+}
+
+fn storage_val(s: Storage) -> StorageVal {
+    match s {
+        Storage::Byte => StorageVal::I8,
+        Storage::Short => StorageVal::I16,
+        Storage::Val(t) => StorageVal::Val(t.val()),
     }
+}
+
+fn field_val(f: FieldTy) -> FieldVal {
+    FieldVal {
+        mutable: f.mutable,
+        st: storage_val(f.ty),
+    }
+}
+
+/// The encoder's form of a type section entry.
+fn sub_type(m: &ModTypes, t: &TypeInfo) -> R<wasm_encoder::SubType> {
+    use wasm_encoder::{CompositeInnerType as C, FieldType, StorageType};
+    let field = |f: &FieldVal| -> R<FieldType> {
+        Ok(FieldType {
+            element_type: match f.st {
+                StorageVal::I8 => StorageType::I8,
+                StorageVal::I16 => StorageType::I16,
+                StorageVal::Val(v) => StorageType::Val(val_type(m, v)?),
+            },
+            mutable: f.mutable,
+        })
+    };
+    let inner = match &t.comp {
+        CompVal::Func(p, r) => C::Func(wasm_encoder::FuncType::new(
+            p.iter().map(|v| val_type(m, *v)).collect::<R<Vec<_>>>()?,
+            r.iter().map(|v| val_type(m, *v)).collect::<R<Vec<_>>>()?,
+        )),
+        CompVal::Struct(fs) => C::Struct(wasm_encoder::StructType {
+            fields: fs.iter().map(field).collect::<R<Vec<_>>>()?.into(),
+        }),
+        CompVal::Array(f) => C::Array(wasm_encoder::ArrayType(field(f)?)),
+    };
+    Ok(wasm_encoder::SubType {
+        is_final: t.fin,
+        supertype_idxs: t.sup.into_iter().collect(),
+        composite_type: wasm_encoder::CompositeType {
+            inner,
+            shared: false,
+            descriptor: None,
+            describes: None,
+        },
+    })
 }
 
 struct FuncInfo {
@@ -123,7 +183,8 @@ struct Compiler {
     /// Every named module item, for names in instruction immediates.
     spaces: HashMap<(Space, String), u32>,
     memories: u32,
-    types: Vec<(Vec<Val>, Vec<Val>)>,
+    /// The type section: declared types, then the function types the compiler adds.
+    types: Vec<TypeInfo>,
     /// Types and function types, for instructions whose types depend on the module.
     mt: instr::ModTypes,
     /// Set when a function uses memory.init or data.drop, which need the data count section.
@@ -188,23 +249,36 @@ impl Compiler {
         params: &[Param],
         result: Option<Ty>,
     ) -> R<u32> {
-        let sig = sig_of(
+        let (p, r) = sig_of(
             &params.iter().map(|p| p.ty).collect::<Vec<_>>(),
             &result.into_iter().collect::<Vec<_>>(),
         );
         if let Some(t) = ty {
             let i = self.lookup(Space::Type, t)?;
-            if self.types[i as usize] != sig {
-                return Err(format!(
-                    "fn {what}: its parameters and result do not match type {t}"
-                ));
+            match &self.types[i as usize].comp {
+                CompVal::Func(tp, tr) if *tp == p && *tr == r => {}
+                CompVal::Func(..) => {
+                    return Err(format!(
+                        "fn {what}: its parameters and result do not match type {t}"
+                    ));
+                }
+                _ => return Err(format!("fn {what}: type {t} is not a function type")),
             }
             return Ok(i);
         }
-        if let Some(i) = self.types.iter().position(|t| *t == sig) {
+        if let Some(i) = self
+            .types
+            .iter()
+            .position(|t| t.plain_func() == Some((&p, &r)))
+        {
             return Ok(i as u32);
         }
-        self.types.push(sig);
+        self.types.push(TypeInfo {
+            comp: CompVal::Func(p, r),
+            sup: None,
+            fin: true,
+            rec: None,
+        });
         Ok((self.types.len() - 1) as u32)
     }
 
@@ -221,7 +295,10 @@ impl Compiler {
         let mut globals: Vec<&Global> = vec![];
         let mut memories: Vec<&Memory> = vec![];
         let mut tables: Vec<&Table> = vec![];
-        let mut types: Vec<&TypeDef> = vec![];
+        // Declared types, each with its rec group (first index, length) when explicit.
+        let mut types: Vec<(&TypeDef, Option<(u32, u32)>)> = vec![];
+        // Explicit rec groups by first index and length; empty ones count too.
+        let mut groups: Vec<(usize, usize)> = vec![];
         let mut datas: Vec<&Data> = vec![];
         let mut elems: Vec<&Elem> = vec![];
         let mut start: Option<&String> = None;
@@ -234,7 +311,12 @@ impl Compiler {
                 Item::Global(x) => globals.push(x),
                 Item::Memory(x) => memories.push(x),
                 Item::Table(x) => tables.push(x),
-                Item::Type(x) => types.push(x),
+                Item::Type(x) => types.push((x, None)),
+                Item::Rec(xs) => {
+                    let g = (types.len() as u32, xs.len() as u32);
+                    groups.push((types.len(), xs.len()));
+                    types.extend(xs.iter().map(|x| (x, Some(g))));
+                }
                 Item::Data(x) => datas.push(x),
                 Item::Elem(x) => elems.push(x),
                 Item::Start(f) => {
@@ -259,9 +341,48 @@ impl Compiler {
         tables.sort_by_key(|x| by_import(&x.import));
         self.memories = memories.len() as u32;
 
-        for (k, t) in types.iter().enumerate() {
+        for (k, (t, _)) in types.iter().enumerate() {
             self.bind(Space::Type, &t.name, k as u32)?;
-            self.types.push(sig_of(&t.params, &t.results));
+        }
+        for (k, (t, rec)) in types.iter().enumerate() {
+            let sup = match &t.sup {
+                Some(s) => {
+                    let i = self.lookup(Space::Type, s)?;
+                    if i as usize >= k {
+                        return Err(format!(
+                            "type {}: its supertype {s} must be declared before it",
+                            t.name
+                        ));
+                    }
+                    Some(i)
+                }
+                None => None,
+            };
+            let comp = match &t.comp {
+                Comp::Func { params, results } => {
+                    let (p, r) = sig_of(params, results);
+                    CompVal::Func(p, r)
+                }
+                Comp::Struct(fs) => {
+                    let mut seen = HashSet::new();
+                    for f in fs {
+                        if !seen.insert(&f.name) {
+                            return Err(format!(
+                                "type {}: field {} is declared twice",
+                                t.name, f.name
+                            ));
+                        }
+                    }
+                    CompVal::Struct(fs.iter().map(|f| field_val(f.ty)).collect())
+                }
+                Comp::Array(f) => CompVal::Array(field_val(*f)),
+            };
+            self.types.push(TypeInfo {
+                comp,
+                sup,
+                fin: !t.open,
+                rec: *rec,
+            });
         }
         let sigs = imports
             .iter()
@@ -312,19 +433,42 @@ impl Compiler {
             func_types.push(t);
         }
         self.mt = instr::ModTypes {
-            types: self.types.clone(),
             funcs: func_types,
             tables: tables.iter().map(|t| t.elem).collect(),
             mem64: memories.iter().map(|x| x.long).collect(),
             table64: tables.iter().map(|t| t.long).collect(),
+            ..Default::default()
         };
+        // Types the compiler added have no names; `#k` can never be written in source.
+        let type_names = (0..self.types.len())
+            .map(|k| match types.get(k) {
+                Some((t, _)) => intern(&t.name),
+                None => intern(&format!("#{k}")),
+            })
+            .collect();
+        self.mt.fields = (0..self.types.len())
+            .map(|k| match types.get(k) {
+                Some((
+                    TypeDef {
+                        comp: Comp::Struct(fs),
+                        ..
+                    },
+                    _,
+                )) => fs.iter().map(|f| intern(&f.name)).collect(),
+                _ => vec![],
+            })
+            .collect();
+        self.mt.set_types(self.types.clone(), type_names);
+        let mt = self.mt.clone();
 
-        let table_type = |t: &Table| TableType {
-            element_type: ref_type(t.elem),
-            table64: t.long,
-            minimum: t.min,
-            maximum: t.max,
-            shared: false,
+        let table_type = |t: &Table| -> R<TableType> {
+            Ok(TableType {
+                element_type: ref_type(&mt, t.elem)?,
+                table64: t.long,
+                minimum: t.min,
+                maximum: t.max,
+                shared: false,
+            })
         };
         let memory_type = |mm: &Memory| MemoryType {
             minimum: mm.min,
@@ -333,10 +477,12 @@ impl Compiler {
             shared: mm.shared,
             page_size_log2: mm.page_size_log2,
         };
-        let global_type = |g: &Global| GlobalType {
-            val_type: val_type(g.ty.val()),
-            mutable: g.mutable,
-            shared: false,
+        let global_type = |g: &Global| -> R<GlobalType> {
+            Ok(GlobalType {
+                val_type: val_type(&mt, g.ty.val())?,
+                mutable: g.mutable,
+                shared: false,
+            })
         };
 
         // Imports, in the order they are written.
@@ -357,10 +503,10 @@ impl Compiler {
                     (x.import.as_ref().unwrap(), memory_type(x).into())
                 }
                 Item::Table(x) if x.import.is_some() => {
-                    (x.import.as_ref().unwrap(), table_type(x).into())
+                    (x.import.as_ref().unwrap(), table_type(x)?.into())
                 }
                 Item::Global(x) if x.import.is_some() => {
-                    (x.import.as_ref().unwrap(), global_type(x).into())
+                    (x.import.as_ref().unwrap(), global_type(x)?.into())
                 }
                 _ => continue,
             };
@@ -373,10 +519,10 @@ impl Compiler {
             match &t.init {
                 Some(init) => {
                     let e = self.const_expr(&format!("table {}", t.name), init, Ty::Ref(t.elem))?;
-                    table_sec.table_with_init(table_type(t), &e);
+                    table_sec.table_with_init(table_type(t)?, &e);
                 }
                 None => {
-                    table_sec.table(table_type(t));
+                    table_sec.table(table_type(t)?);
                 }
             }
         }
@@ -391,7 +537,7 @@ impl Compiler {
                 .as_ref()
                 .ok_or_else(|| format!("global '{}' needs a value", g.name))?;
             let init = self.const_expr(&format!("global {}", g.name), init, g.ty)?;
-            global_sec.global(global_type(g), &init);
+            global_sec.global(global_type(g)?, &init);
         }
 
         // Exports, in the order they are written.
@@ -459,7 +605,7 @@ impl Compiler {
                         .iter()
                         .map(|x| self.const_expr(&format!("elem {}", e.name), x, Ty::Ref(*kind)))
                         .collect::<R<Vec<_>>>()?;
-                    let rt = ref_type(*kind);
+                    let rt = ref_type(&self.mt, *kind)?;
                     Elements::Expressions(rt, Cow::Borrowed(&exprs))
                 }
             };
@@ -533,11 +679,24 @@ impl Compiler {
         }
 
         let mut type_sec = TypeSection::new();
-        for (p, r) in &self.types {
-            type_sec.ty().function(
-                p.iter().map(|v| val_type(*v)),
-                r.iter().map(|v| val_type(*v)),
-            );
+        let mut k = 0;
+        let mut groups = groups.into_iter().peekable();
+        while k < self.types.len() || groups.peek().is_some() {
+            match groups.peek() {
+                Some(&(start, len)) if start == k => {
+                    let group = self.types[k..k + len]
+                        .iter()
+                        .map(|t| sub_type(&self.mt, t))
+                        .collect::<R<Vec<_>>>()?;
+                    type_sec.ty().rec(group);
+                    groups.next();
+                    k += len;
+                }
+                _ => {
+                    type_sec.ty().subtype(&sub_type(&self.mt, &self.types[k])?);
+                    k += 1;
+                }
+            }
         }
 
         // The name section holds only names the decompiler would not give anyway.
@@ -577,8 +736,27 @@ impl Compiler {
             types
                 .iter()
                 .enumerate()
-                .map(|(k, t)| (k as u32, t.name.clone(), format!("T{k}"))),
+                .map(|(k, (t, _))| (k as u32, t.name.clone(), format!("T{k}"))),
         );
+        // Field names, for struct types whose fields are not f0, f1, ...
+        let mut field_names = IndirectNameMap::new();
+        let mut any_fields = false;
+        for (k, (t, _)) in types.iter().enumerate() {
+            if let Comp::Struct(fs) = &t.comp {
+                let mut map = NameMap::new();
+                let mut n = 0;
+                for (j, f) in fs.iter().enumerate() {
+                    if f.name != format!("f{j}") {
+                        map.append(j as u32, &f.name);
+                        n += 1;
+                    }
+                }
+                if n > 0 {
+                    field_names.append(k as u32, &map);
+                    any_fields = true;
+                }
+            }
+        }
         names.add(
             5,
             tables
@@ -616,7 +794,7 @@ impl Compiler {
         if let Some(n) = module_name {
             name_sec.module(n);
         }
-        let any_names = any_locals || !names.maps.is_empty() || module_name.is_some();
+        let any_names = any_locals || any_fields || !names.maps.is_empty() || module_name.is_some();
         names.maps.sort_by_key(|(sub, _)| *sub);
         let mut locals_done = !any_locals;
         for (sub, map) in &names.maps {
@@ -638,9 +816,12 @@ impl Compiler {
         if !locals_done {
             name_sec.locals(&local_names);
         }
+        if any_fields {
+            name_sec.fields(&field_names);
+        }
 
         let mut module = wasm_encoder::Module::new();
-        if !self.types.is_empty() {
+        if !type_sec.is_empty() {
             module.section(&type_sec);
         }
         if n_imports > 0 {
@@ -948,6 +1129,7 @@ impl<'a> FnCompiler<'a> {
                 self.temps_in_expr(value)?;
                 self.temps_in_expr(cond)
             }
+            Expr::BrOn { value, .. } => self.temps_in_expr(value),
             Expr::If {
                 cond, then, els, ..
             } => {
@@ -1043,7 +1225,8 @@ impl<'a> FnCompiler<'a> {
             .map(|l| l.ty)
             .chain(self.extra_locals.iter().copied())
         {
-            let v = val_type(t.val());
+            let v =
+                val_type(&self.m.mt, t.val()).map_err(|e| format!("in fn {}: {e}", self.fname))?;
             match runs.last_mut() {
                 Some((n, t)) if *t == v => *n += 1,
                 _ => runs.push((1, v)),
@@ -1102,6 +1285,16 @@ impl<'a> FnCompiler<'a> {
                 args,
             } => match name.as_str() {
                 "select" if !args.is_empty() && imms.is_empty() => self.infer(&args[0])?,
+                "any.convert_extern" | "extern.convert_any" if args.len() == 1 => {
+                    let nullable = !matches!(
+                        self.infer(&args[0])?,
+                        Some(Ty::Ref(RefTy {
+                            nullable: false,
+                            ..
+                        }))
+                    );
+                    Some(convert_result(name, nullable))
+                }
                 "ref.as_non_null" if args.len() == 1 => match self.infer(&args[0])? {
                     Some(Ty::Ref(r)) => Some(Ty::Ref(RefTy {
                         nullable: false,
@@ -1119,6 +1312,16 @@ impl<'a> FnCompiler<'a> {
                 Some(els) => self.if_type(then, els)?,
             },
             Expr::BrIf { value, .. } => self.infer(value)?,
+            Expr::BrOn { on, value, .. } => {
+                let v = match on {
+                    BrOn::Cast(from, _) | BrOn::CastFail(from, _) => *from,
+                    _ => match self.infer(value)? {
+                        Some(Ty::Ref(r)) => r,
+                        _ => return self.err(format!("{} takes a reference", on.word())),
+                    },
+                };
+                on.falls(v).map(Ty::Ref)
+            }
             Expr::Block { ty, .. } | Expr::Loop { ty, .. } => *ty,
         })
     }
@@ -1153,10 +1356,17 @@ impl<'a> FnCompiler<'a> {
 
     // ---- emission ----
 
+    fn block_type(&self, t: Option<Ty>) -> R<BlockType> {
+        Ok(match t {
+            None => BlockType::Empty,
+            Some(t) => BlockType::Result(val_type(&self.m.mt, t.val()).or_else(|e| self.err(e))?),
+        })
+    }
+
     /// Emits `e`, which must be exactly type `t`.
     fn emit_as(&mut self, e: &Expr, t: Ty) -> R<()> {
         match self.infer(e)? {
-            Some(got) if got.fits(t) => {}
+            Some(got) if self.m.mt.fits(got, t) => {}
             Some(got) => {
                 // An operator with mismatched sides explains itself better.
                 if matches!(e, Expr::Binary(..)) {
@@ -1167,6 +1377,9 @@ impl<'a> FnCompiler<'a> {
                     t.name(),
                     got.name(),
                     match literal_hint(e, t) {
+                        h if h.is_empty() && got.is_ref() && t.is_ref() => {
+                            format!(" (check it with ref.cast[{}](...))", t.name())
+                        }
                         h if h.is_empty() => " (convert with `as`)".to_string(),
                         h => h,
                     }
@@ -1188,7 +1401,7 @@ impl<'a> FnCompiler<'a> {
             ));
         }
         let ok = match v {
-            Val::Ref(r) => matches!(t, Ty::Ref(a) if a.sub(r)),
+            Val::Ref(r) => matches!(t, Ty::Ref(a) if self.m.mt.ref_sub(a, r)),
             _ => t.val() == v,
         };
         if !ok {
@@ -1399,6 +1612,7 @@ impl<'a> FnCompiler<'a> {
                 keys,
                 args,
             } => self.emit_op(name, imms, keys, args),
+            Expr::BrOn { on, label, value } => self.br_on(*on, label, value),
             Expr::BrIf { label, value, cond } => {
                 let (d, ty, kind) = self.label_depth(label)?;
                 let ty = if kind == Kind::Loop { None } else { ty };
@@ -1423,7 +1637,7 @@ impl<'a> FnCompiler<'a> {
                     Some(els) => self.if_type(then, els)?,
                 };
                 self.emit_cond(cond)?;
-                self.out.push(I::If(block_type(ty)));
+                self.out.push(I::If(self.block_type(ty)?));
                 self.frames.push(Frame {
                     kind: Kind::If,
                     label: label.clone(),
@@ -1441,9 +1655,9 @@ impl<'a> FnCompiler<'a> {
             Expr::Block { label, ty, body } | Expr::Loop { label, ty, body } => {
                 let is_loop = matches!(e, Expr::Loop { .. });
                 self.out.push(if is_loop {
-                    I::Loop(block_type(*ty))
+                    I::Loop(self.block_type(*ty)?)
                 } else {
-                    I::Block(block_type(*ty))
+                    I::Block(self.block_type(*ty)?)
                 });
                 let kind = if is_loop { Kind::Loop } else { Kind::Block };
                 self.frames.push(Frame {
@@ -1497,6 +1711,20 @@ impl<'a> FnCompiler<'a> {
                     ..r
                 })
             }));
+        }
+        // Converting between extern and any keeps whether the value can be null.
+        if matches!(name, "any.convert_extern" | "extern.convert_any") && args.len() == 1 {
+            let (instr, sig) = self.build_op(name, imms, keys)?;
+            self.emit_arg(name, &args[0], sig.params[0])?;
+            self.out.push(instr);
+            let nullable = !matches!(
+                self.value_ty(&args[0])?,
+                Ty::Ref(RefTy {
+                    nullable: false,
+                    ..
+                })
+            );
+            return Ok(Some(convert_result(name, nullable)));
         }
         // `select[funcref](a, b, c)`: the typed form, whose condition is a bool like select's.
         if name == "select" && !imms.is_empty() {
@@ -1619,6 +1847,64 @@ impl<'a> FnCompiler<'a> {
             }
         }
         self.err(format!("no enclosing {what}"))
+    }
+
+    fn br_on(&mut self, on: BrOn, label: &str, value: &Expr) -> R<Option<Ty>> {
+        let (d, lty, kind) = self.label_depth(label)?;
+        let lty = if kind == Kind::Loop { None } else { lty };
+        let w = on.word();
+        let v = match on {
+            BrOn::Cast(from, _) | BrOn::CastFail(from, _) => {
+                self.emit_as(value, Ty::Ref(from))?;
+                from
+            }
+            _ => match self.value_ty(value)? {
+                Ty::Ref(r) => {
+                    self.emit(value)?;
+                    r
+                }
+                t => return self.err(format!("{w} takes a reference, found {}", t.name())),
+            },
+        };
+        match (on.carries(v), lty) {
+            (None, None) => {}
+            (Some(c), Some(l)) if self.m.mt.fits(Ty::Ref(c), l) => {}
+            (Some(c), Some(l)) => {
+                return self.err(format!(
+                    "{w} '{label} carries {}, but '{label} takes {}",
+                    c.name(),
+                    l.name()
+                ));
+            }
+            (Some(c), None) => {
+                return self.err(format!(
+                    "{w} '{label} carries {}, but '{label} takes no value",
+                    c.name()
+                ));
+            }
+            (None, Some(l)) => {
+                return self.err(format!(
+                    "{w} '{label}: the label takes {}, which {w} cannot carry yet",
+                    l.name()
+                ));
+            }
+        }
+        let rt = |r: RefTy| ref_type(&self.m.mt, r).or_else(|e| self.err(e));
+        self.out.push(match on {
+            BrOn::Null => I::BrOnNull(d),
+            BrOn::NonNull => I::BrOnNonNull(d),
+            BrOn::Cast(f, t) => I::BrOnCast {
+                relative_depth: d,
+                from_ref_type: rt(f)?,
+                to_ref_type: rt(t)?,
+            },
+            BrOn::CastFail(f, t) => I::BrOnCastFail {
+                relative_depth: d,
+                from_ref_type: rt(f)?,
+                to_ref_type: rt(t)?,
+            },
+        });
+        Ok(on.falls(v).map(Ty::Ref))
     }
 
     fn label_depth(&self, l: &str) -> R<(u32, Option<Ty>, Kind)> {
@@ -1775,11 +2061,16 @@ impl<'a> FnCompiler<'a> {
     }
 }
 
-fn block_type(t: Option<Ty>) -> BlockType {
-    match t {
-        None => BlockType::Empty,
-        Some(t) => BlockType::Result(val_type(t.val())),
-    }
+/// The result of any.convert_extern or extern.convert_any.
+fn convert_result(name: &str, nullable: bool) -> Ty {
+    Ty::Ref(RefTy {
+        nullable,
+        heap: if name == "any.convert_extern" {
+            Heap::Any
+        } else {
+            Heap::Extern
+        },
+    })
 }
 
 /// The instruction name an operator becomes for a given operand type.

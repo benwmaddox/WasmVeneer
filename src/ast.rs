@@ -1,6 +1,22 @@
 //! The syntax tree shared by the parser, compiler, decompiler and printer.
 
-/// A WebAssembly value type. Only the four number types for now.
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
+
+/// Keeps one copy of each type name for the life of the program, so a
+/// concrete reference type (`ref Point`) can be `Copy` like the others.
+pub fn intern(s: &str) -> &'static str {
+    static NAMES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut set = NAMES.get_or_init(Default::default).lock().unwrap();
+    if let Some(x) = set.get(s) {
+        return x;
+    }
+    let x: &'static str = Box::leak(s.to_string().into_boxed_str());
+    set.insert(x);
+    x
+}
+
+/// A WebAssembly value type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Val {
     I32,
@@ -27,6 +43,8 @@ pub enum Heap {
     NoFunc,
     NoExtern,
     NoExn,
+    /// A type the module declares, by name: `ref Point`.
+    Type(&'static str),
 }
 
 pub const HEAPS: [Heap; 12] = [
@@ -60,14 +78,17 @@ impl Heap {
             Heap::NoFunc => "nofunc",
             Heap::NoExtern => "noextern",
             Heap::NoExn => "noexn",
+            Heap::Type(n) => n,
         }
     }
 
+    /// An abstract heap type's word; declared types are not found here.
     pub fn from_word(w: &str) -> Option<Heap> {
         HEAPS.iter().copied().find(|h| h.word() == w)
     }
 
     /// True when every reference to `self` is also a reference to `other`.
+    /// Declared types need the module to answer; see `ModTypes::heap_sub`.
     pub fn sub(self, other: Heap) -> bool {
         use Heap::*;
         self == other
@@ -106,6 +127,13 @@ impl RefTy {
 
     pub fn name(self) -> &'static str {
         use Heap::*;
+        if let Type(n) = self.heap {
+            return intern(&if self.nullable {
+                format!("ref null {n}")
+            } else {
+                format!("ref {n}")
+            });
+        }
         if self.nullable {
             match self.heap {
                 Func => "funcref",
@@ -120,6 +148,7 @@ impl RefTy {
                 NoFunc => "nullfuncref",
                 NoExtern => "nullexternref",
                 NoExn => "nullexnref",
+                Type(_) => unreachable!(),
             }
         } else {
             match self.heap {
@@ -135,18 +164,32 @@ impl RefTy {
                 NoFunc => "ref nofunc",
                 NoExtern => "ref noextern",
                 NoExn => "ref noexn",
+                Type(_) => unreachable!(),
             }
         }
     }
 
-    /// `funcref`, or `ref func` given as two words.
-    pub fn from_words(first: &str, second: Option<&str>) -> Option<RefTy> {
-        if first == "ref" {
-            return Some(RefTy {
-                nullable: false,
-                heap: Heap::from_word(second?)?,
-            });
+    /// `funcref`, `ref func`, `ref Point` or `ref null Point`, one word each.
+    pub fn from_words(words: &[&str]) -> Option<RefTy> {
+        let heap =
+            |w: &str| Heap::from_word(w).or_else(|| is_type_name(w).then(|| Heap::Type(intern(w))));
+        match words {
+            ["ref", "null", h] => {
+                return Some(RefTy {
+                    nullable: true,
+                    heap: heap(h)?,
+                });
+            }
+            ["ref", h] => {
+                return Some(RefTy {
+                    nullable: false,
+                    heap: heap(h)?,
+                });
+            }
+            [_] => {}
+            _ => return None,
         }
+        let first = words[0];
         HEAPS
             .iter()
             .map(|&heap| RefTy {
@@ -223,17 +266,8 @@ impl Ty {
             "float" => Ty::Float,
             "double" => Ty::Double,
             "v128" => Ty::V128,
-            _ => return RefTy::from_words(s, None).map(Ty::Ref),
+            _ => return RefTy::from_words(&s.split(' ').collect::<Vec<_>>()).map(Ty::Ref),
         })
-    }
-
-    /// True when a value of type `self` can be used where `want` is expected:
-    /// the same type, or a reference type that is a subtype.
-    pub fn fits(self, want: Ty) -> bool {
-        match (self, want) {
-            (Ty::Ref(a), Ty::Ref(b)) => a.sub(b),
-            _ => self == want,
-        }
     }
 
     pub fn is_ref(self) -> bool {
@@ -254,6 +288,14 @@ impl Ty {
     }
 }
 
+/// True for a word that can name a declared type.
+fn is_type_name(w: &str) -> bool {
+    let mut cs = w.chars();
+    cs.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+        && cs.all(|c| c.is_alphanumeric() || c == '_')
+        && w != "null"
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Module {
     pub items: Vec<Item>,
@@ -261,8 +303,10 @@ pub struct Module {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
-    /// `type BinOp = fn(int, int) : int;`
+    /// `type BinOp = fn(int, int) : int;`, or a struct or array type.
     Type(TypeDef),
+    /// `rec { type A = ...; type B = ...; }`: types that may name each other.
+    Rec(Vec<TypeDef>),
     Memory(Memory),
     Table(Table),
     Global(Global),
@@ -293,11 +337,66 @@ pub enum Item {
 /// Where an imported item comes from: `import "env" "memory" memory 1;`
 pub type ImportFrom = Option<(String, String)>;
 
+/// `type Circle : Shape = struct { double r; };`
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypeDef {
     pub name: String,
-    pub params: Vec<Ty>,
-    pub results: Vec<Ty>,
+    /// `open type`: other types may name this one as their supertype (wasm's non-final).
+    pub open: bool,
+    /// `: Shape`: the declared supertype.
+    pub sup: Option<String>,
+    pub comp: Comp,
+}
+
+/// What a declared type is.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Comp {
+    /// `fn(int, int) : int`
+    Func { params: Vec<Ty>, results: Vec<Ty> },
+    /// `struct { mut double x; double y; }`
+    Struct(Vec<Field>),
+    /// `array<mut byte>`
+    Array(FieldTy),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Field {
+    pub name: String,
+    pub ty: FieldTy,
+}
+
+/// A struct field or array element: `mut byte`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FieldTy {
+    pub mutable: bool,
+    pub ty: Storage,
+}
+
+/// What a field holds. `byte` and `short` are packed: 8 and 16 bits, read back
+/// as int with a sign or without (`struct.get_s`, `struct.get_u`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Storage {
+    Byte,
+    Short,
+    Val(Ty),
+}
+
+impl Storage {
+    pub fn name(self) -> &'static str {
+        match self {
+            Storage::Byte => "byte",
+            Storage::Short => "short",
+            Storage::Val(t) => t.name(),
+        }
+    }
+
+    /// The type a read gives: packed fields read as int.
+    pub fn unpacked(self) -> Ty {
+        match self {
+            Storage::Byte | Storage::Short => Ty::Int,
+            Storage::Val(t) => t,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -630,6 +729,13 @@ pub enum Expr {
         value: Box<Expr>,
         cond: Box<Expr>,
     },
+    /// `br_on_null 'L x`, `br_on_cast[anyref, ref T] 'L x`, ...: branches on
+    /// what a reference is. See `BrOn` for what each carries and gives.
+    BrOn {
+        on: BrOn,
+        label: String,
+        value: Box<Expr>,
+    },
     Block {
         label: String,
         ty: Option<Ty>,
@@ -640,6 +746,64 @@ pub enum Expr {
         ty: Option<Ty>,
         body: Block,
     },
+}
+
+/// The four branches on a reference.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BrOn {
+    /// Jumps when the value is null; otherwise gives it, now never null.
+    Null,
+    /// Jumps carrying the value when it is not null; otherwise gives nothing.
+    NonNull,
+    /// `[from, to]`: jumps carrying the value when it is a `to`; otherwise gives it.
+    Cast(RefTy, RefTy),
+    /// `[from, to]`: jumps carrying the value when it is not a `to`; otherwise gives it as a `to`.
+    CastFail(RefTy, RefTy),
+}
+
+impl BrOn {
+    pub fn word(self) -> &'static str {
+        match self {
+            BrOn::Null => "br_on_null",
+            BrOn::NonNull => "br_on_non_null",
+            BrOn::Cast(..) => "br_on_cast",
+            BrOn::CastFail(..) => "br_on_cast_fail",
+        }
+    }
+
+    /// `from` without the values `to` takes: null only when `from` allows it and `to` does not.
+    fn minus(from: RefTy, to: RefTy) -> RefTy {
+        RefTy {
+            nullable: from.nullable && !to.nullable,
+            ..from
+        }
+    }
+
+    /// What the branch carries to its label, for a value of type `v`.
+    pub fn carries(self, v: RefTy) -> Option<RefTy> {
+        match self {
+            BrOn::Null => None,
+            BrOn::NonNull => Some(RefTy {
+                nullable: false,
+                ..v
+            }),
+            BrOn::Cast(_, to) => Some(to),
+            BrOn::CastFail(from, to) => Some(Self::minus(from, to)),
+        }
+    }
+
+    /// What it gives when it does not jump.
+    pub fn falls(self, v: RefTy) -> Option<RefTy> {
+        match self {
+            BrOn::Null => Some(RefTy {
+                nullable: false,
+                ..v
+            }),
+            BrOn::NonNull => None,
+            BrOn::Cast(from, to) => Some(Self::minus(from, to)),
+            BrOn::CastFail(_, to) => Some(to),
+        }
+    }
 }
 
 impl Expr {

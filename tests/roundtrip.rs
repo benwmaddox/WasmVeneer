@@ -762,3 +762,57 @@ fn memory64_errors_are_clear() {
     let wasm = compile("memory 1 page 1; export fn f() : int { memory.size() }");
     check_roundtrip(&wasm, |b| strip_custom(b), "page size");
 }
+
+#[test]
+fn gc_errors_are_clear() {
+    let types = "type P = struct { int x; mut int y; }; open type A = struct {}; type B : A = struct {}; type Fixed = array<int>;";
+    let cases = [
+        (
+            "fn f(ref P p) : int { struct.get[P, z](p) }",
+            "unknown field 'z'",
+        ),
+        (
+            "fn f() : ref P { struct.new[P](1.5, 2) }",
+            "struct.new takes int or uint, found double",
+        ),
+        (
+            "fn f(anyref a) : ref P { ref.cast[P](a) }",
+            "write ref.cast[ref P]",
+        ),
+        ("fn f(ref Q q) { }", "unknown type 'Q'"),
+        (
+            "fn f(ref P p) { struct.set[P, x](p, 1); }",
+            "field x of P is not mut",
+        ),
+        (
+            "fn f(ref Fixed a) { array.set[Fixed](a, 0, 1); }",
+            "the elements of Fixed are not mut",
+        ),
+        (
+            "fn f(ref A a) : ref B { a }",
+            "expected ref B, found ref A (check it with ref.cast[ref B](...))",
+        ),
+        (
+            "fn f(ref null P p) : int { block 'L : int { struct.get[P, x](br_on_null 'L p) } }",
+            "the label takes int, which br_on_null cannot carry yet",
+        ),
+        (
+            "fn f(ref P p) : int { array.len(p) }",
+            "array.len takes arrayref, found ref P",
+        ),
+    ];
+    for (body, want) in cases {
+        let src = format!("{types} {body}");
+        let e = compile_err(&src);
+        assert!(e.contains(want), "{body}: expected '{want}' in: {e}");
+    }
+    let e = compile_err("type C : D = struct {}; open type D = struct {};");
+    assert!(
+        e.contains("its supertype D must be declared before it"),
+        "{e}"
+    );
+    // A subtype fits where its supertype is expected, and casts go back down.
+    compile(&format!(
+        "{types} fn up(ref B b) : ref A {{ b }} fn down(ref A a) : ref B {{ ref.cast[ref B](a) }}"
+    ));
+}

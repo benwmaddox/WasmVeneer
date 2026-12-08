@@ -92,6 +92,30 @@ and the GC names such as `anyref`. A non-null reference fits where a nullable on
 another table), and `select[funcref](a, b, c)` for references. Tables can start full:
 `table ops : funcref[4] = ref.func[f]();`.
 
+**GC types** (see `examples/gc.vn`): structs, arrays and function types that reference each
+other by name. `ref Point` is never null; `ref null Point` may be.
+
+```
+rec {                                   // types that name each other go in one rec group
+  type Node = struct { int value; ref null Node next; };
+}
+open type Shape = struct { int sides; };   // open: other types may extend it
+type Square : Shape = struct { int sides; mut double side; };
+type Bytes = array<mut byte>;            // byte and short are packed 8- and 16-bit fields
+```
+
+A `Square` fits where a `Shape` is expected; going the other way needs a cast. The
+instructions are calls with the type (and field) in brackets: `struct.new[Node](v, next)`,
+`struct.get[Square, side](s)`, `struct.set[Square, side](s, 2.0)` (only on `mut` fields),
+`array.new[Bytes](0, n)`, `array.get_u[Bytes](b, i)`, `array.len(b)`, `ref.test[ref Square](a)`
+(a `bool`), `ref.cast[ref null Square](a)`, `ref.eq(a, b)`, `ref.i31(v)`, `i31.get_s(r)`,
+`call_ref[BinOp](x, y, f)`, `any.convert_extern(e)`.
+
+Branches on references: `br_on_null 'L r` jumps when `r` is null and otherwise gives it, never
+null; `br_on_non_null 'L r;` jumps carrying `r` when it is not null; `br_on_cast[anyref, ref Square]
+'L r` jumps carrying `r` when it is a `Square` and otherwise gives it; `br_on_cast_fail[...]` is
+the opposite.
+
 **Custom sections** are kept: `module "name";` is the module's name, `custom "producers" = "...";`
 holds a custom section's bytes, and `custom "name";` marks where the name section goes when
 other custom sections come first.
@@ -139,11 +163,11 @@ names what is missing, never a guess.
 
 ## Not supported yet
 
-- Tables and `call_indirect`, data and element segments, start function
-- Imports of memories and globals; more than one memory
-- SIMD, reference types, GC, exceptions, threads, multi-value
-- Code that is not tree-shaped (a value left on the stack across a statement),
-  blocks with parameters
+- Exceptions (tags, `try_table`), multi-value (functions and blocks with several results,
+  blocks with parameters), stack switching, custom descriptors and exact types
+- `br_on_null` to a label that takes values, and `br_table` targets that take different types
+- Code after an unconditional jump is dropped when decompiling, so such modules come back smaller
+- Numbers padded to a fixed width (as LLVM writes them for linking) come back unpadded
 - Working out `uint` from how a value is used, when decompiling
 
 ## License

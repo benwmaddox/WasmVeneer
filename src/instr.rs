@@ -13,9 +13,10 @@
 //! An immediate that picks a module item (a function, type, table, memory,
 //! global, data or element segment) is written with the item's name.
 
-use crate::ast::{Heap, Imm, RefTy, Ty, Val};
+use crate::ast::{Heap, Imm, RefTy, Val};
 pub use crate::op_table::Row;
 use crate::op_table::{OPS, SPECIAL};
+pub use crate::types::ModTypes;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use wasm_encoder::reencode::{Reencode, RoundtripReencoder};
@@ -66,8 +67,8 @@ fn field_space(field: &str) -> Option<(Space, Option<&'static str>)> {
         "table" | "table_index" => (Space::Table, Some("table")),
         "dst_table" => (Space::Table, Some("dst_table")),
         "src_table" => (Space::Table, Some("src_table")),
-        "data_index" => (Space::Data, None),
-        "elem_index" => (Space::Elem, None),
+        "data_index" | "array_data_index" => (Space::Data, None),
+        "elem_index" | "array_elem_index" => (Space::Elem, None),
         "function_index" => (Space::Func, None),
         "global_index" => (Space::Global, None),
         "tag_index" => (Space::Tag, None),
@@ -131,6 +132,37 @@ const CALLABLE_SPECIALS: &[(&str, &str)] = &[
     ("ref.func", "RefFunc"),
     ("ref.as_non_null", "RefAsNonNull"),
     ("select", "TypedSelect"),
+    ("call_ref", "CallRef"),
+    ("return_call_ref", "ReturnCallRef"),
+    ("ref.eq", "RefEq"),
+    ("struct.new", "StructNew"),
+    ("struct.new_default", "StructNewDefault"),
+    ("struct.get", "StructGet"),
+    ("struct.get_s", "StructGetS"),
+    ("struct.get_u", "StructGetU"),
+    ("struct.set", "StructSet"),
+    ("array.new", "ArrayNew"),
+    ("array.new_default", "ArrayNewDefault"),
+    ("array.new_fixed", "ArrayNewFixed"),
+    ("array.new_data", "ArrayNewData"),
+    ("array.new_elem", "ArrayNewElem"),
+    ("array.get", "ArrayGet"),
+    ("array.get_s", "ArrayGetS"),
+    ("array.get_u", "ArrayGetU"),
+    ("array.set", "ArraySet"),
+    ("array.len", "ArrayLen"),
+    ("array.fill", "ArrayFill"),
+    ("array.copy", "ArrayCopy"),
+    ("array.init_data", "ArrayInitData"),
+    ("array.init_elem", "ArrayInitElem"),
+    // The variant follows the immediate: `ref.test[ref null T]` or `ref.test[ref T]`.
+    ("ref.test", "RefTestNullable"),
+    ("ref.cast", "RefCastNullable"),
+    ("any.convert_extern", "AnyConvertExtern"),
+    ("extern.convert_any", "ExternConvertAny"),
+    ("ref.i31", "RefI31"),
+    ("i31.get_s", "I31GetS"),
+    ("i31.get_u", "I31GetU"),
 ];
 
 /// True for comparisons and lane tests, whose 0-or-1 i32 result WasmVeneer types as `bool`.
@@ -138,7 +170,7 @@ pub fn returns_bool(name: &str) -> bool {
     let Some((prefix, op)) = name.split_once('.') else {
         return false;
     };
-    if name == "ref.is_null" {
+    if matches!(name, "ref.is_null" | "ref.eq" | "ref.test") {
         return true;
     }
     if op == "any_true" || op == "all_true" {
@@ -163,19 +195,6 @@ pub fn returns_bool(name: &str) -> bool {
                 | "ge_s"
                 | "ge_u"
         )
-}
-
-/// What the module says about its items, for instructions whose types depend on it.
-#[derive(Default, Clone)]
-pub struct ModTypes {
-    pub types: Vec<(Vec<Val>, Vec<Val>)>,
-    /// Each function's type index, imports first.
-    pub funcs: Vec<u32>,
-    /// Each table's element type, imports first.
-    pub tables: Vec<RefTy>,
-    /// Which memories and tables use 64-bit addresses, imports first.
-    pub mem64: Vec<bool>,
-    pub table64: Vec<bool>,
 }
 
 /// An instruction's argument and result types, and whether code after it can run.
@@ -254,16 +273,28 @@ fn base_sig(op: &Operator, m: &ModTypes) -> Option<Sig> {
     if let Some(row) = row_of(op) {
         return Some(plain(row.params, row.results));
     }
-    let ty = |t: u32| m.types.get(t as usize);
+    let ty = |t: u32| m.func(t);
+    // A reference to declared type t.
+    let tref = |nullable: bool, t: u32| -> Option<Val> {
+        Some(Val::Ref(RefTy {
+            nullable,
+            heap: Heap::Type(m.names.get(t as usize)?),
+        }))
+    };
+    let elem = |t: u32| m.array_elem(t).map(|f| f.st.unpacked());
+    let eqref = Val::Ref(RefTy {
+        nullable: true,
+        heap: Heap::Eq,
+    });
     Some(match op {
         Operator::CallIndirect { type_index, .. } => {
             let (p, r) = ty(*type_index)?;
-            plain(&[p.as_slice(), &[Val::I32]].concat(), r)
+            plain(&[p, &[Val::I32]].concat(), r)
         }
         Operator::ReturnCallIndirect { type_index, .. } => {
             let (p, _) = ty(*type_index)?;
             Sig {
-                params: [p.as_slice(), &[Val::I32]].concat(),
+                params: [p, &[Val::I32]].concat(),
                 results: vec![],
                 ends: true,
             }
@@ -271,7 +302,7 @@ fn base_sig(op: &Operator, m: &ModTypes) -> Option<Sig> {
         Operator::ReturnCall { function_index } => {
             let (p, _) = ty(*m.funcs.get(*function_index as usize)?)?;
             Sig {
-                params: p.clone(),
+                params: p.to_vec(),
                 results: vec![],
                 ends: true,
             }
@@ -300,17 +331,33 @@ fn base_sig(op: &Operator, m: &ModTypes) -> Option<Sig> {
             &[],
             &[Val::Ref(RefTy {
                 nullable: true,
-                heap: heap_of(*hty)?,
+                heap: m.heap(*hty)?,
             })],
         ),
-        Operator::RefFunc { .. } => plain(
+        // Typed precisely: a reference to the function's own type.
+        Operator::RefFunc { function_index } => plain(
             &[],
             &[Val::Ref(RefTy {
                 nullable: false,
-                heap: Heap::Func,
+                heap: m
+                    .funcs
+                    .get(*function_index as usize)
+                    .and_then(|t| m.names.get(*t as usize))
+                    .map_or(Heap::Func, |n| Heap::Type(n)),
             })],
         ),
         // Takes any reference; the compiler and decompiler check the argument themselves.
+        // Like ref.is_null, the compiler checks the argument itself.
+        Operator::RefAsNonNull => plain(
+            &[Val::Ref(RefTy {
+                nullable: true,
+                heap: Heap::Any,
+            })],
+            &[Val::Ref(RefTy {
+                nullable: false,
+                heap: Heap::Any,
+            })],
+        ),
         Operator::RefIsNull => plain(
             &[Val::Ref(RefTy {
                 nullable: true,
@@ -319,9 +366,175 @@ fn base_sig(op: &Operator, m: &ModTypes) -> Option<Sig> {
             &[Val::I32],
         ),
         Operator::TypedSelect { ty } => {
-            let v = val_of(*ty)?;
+            let v = m.val_of(*ty)?;
             plain(&[v, v, Val::I32], &[v])
         }
+        Operator::CallRef { type_index } => {
+            let (p, r) = ty(*type_index)?;
+            plain(&[p, &[tref(true, *type_index)?]].concat(), r)
+        }
+        Operator::ReturnCallRef { type_index } => {
+            let (p, _) = ty(*type_index)?;
+            Sig {
+                params: [p, &[tref(true, *type_index)?]].concat(),
+                results: vec![],
+                ends: true,
+            }
+        }
+        Operator::RefEq => plain(&[eqref, eqref], &[Val::I32]),
+        Operator::StructNew {
+            struct_type_index: t,
+        } => plain(
+            &m.struct_fields(*t)?
+                .iter()
+                .map(|f| f.st.unpacked())
+                .collect::<Vec<_>>(),
+            &[tref(false, *t)?],
+        ),
+        Operator::StructNewDefault {
+            struct_type_index: t,
+        } => {
+            m.struct_fields(*t)?;
+            plain(&[], &[tref(false, *t)?])
+        }
+        Operator::StructGet {
+            struct_type_index: t,
+            field_index: f,
+        }
+        | Operator::StructGetS {
+            struct_type_index: t,
+            field_index: f,
+        }
+        | Operator::StructGetU {
+            struct_type_index: t,
+            field_index: f,
+        } => {
+            let fv = *m.struct_fields(*t)?.get(*f as usize)?;
+            plain(&[tref(true, *t)?], &[fv.st.unpacked()])
+        }
+        Operator::StructSet {
+            struct_type_index: t,
+            field_index: f,
+        } => {
+            let fv = *m.struct_fields(*t)?.get(*f as usize)?;
+            plain(&[tref(true, *t)?, fv.st.unpacked()], &[])
+        }
+        Operator::ArrayNew {
+            array_type_index: t,
+        } => plain(&[elem(*t)?, Val::I32], &[tref(false, *t)?]),
+        Operator::ArrayNewDefault {
+            array_type_index: t,
+        } => {
+            elem(*t)?;
+            plain(&[Val::I32], &[tref(false, *t)?])
+        }
+        Operator::ArrayNewFixed {
+            array_type_index: t,
+            array_size: n,
+        } => plain(&vec![elem(*t)?; *n as usize], &[tref(false, *t)?]),
+        Operator::ArrayNewData {
+            array_type_index: t,
+            ..
+        }
+        | Operator::ArrayNewElem {
+            array_type_index: t,
+            ..
+        } => {
+            elem(*t)?;
+            plain(&[Val::I32, Val::I32], &[tref(false, *t)?])
+        }
+        Operator::ArrayGet {
+            array_type_index: t,
+        }
+        | Operator::ArrayGetS {
+            array_type_index: t,
+        }
+        | Operator::ArrayGetU {
+            array_type_index: t,
+        } => plain(&[tref(true, *t)?, Val::I32], &[elem(*t)?]),
+        Operator::ArraySet {
+            array_type_index: t,
+        } => plain(&[tref(true, *t)?, Val::I32, elem(*t)?], &[]),
+        Operator::ArrayLen => plain(
+            &[Val::Ref(RefTy {
+                nullable: true,
+                heap: Heap::Array,
+            })],
+            &[Val::I32],
+        ),
+        Operator::ArrayFill {
+            array_type_index: t,
+        } => plain(&[tref(true, *t)?, Val::I32, elem(*t)?, Val::I32], &[]),
+        Operator::ArrayCopy {
+            array_type_index_dst: d,
+            array_type_index_src: s,
+        } => {
+            elem(*d)?;
+            elem(*s)?;
+            plain(
+                &[
+                    tref(true, *d)?,
+                    Val::I32,
+                    tref(true, *s)?,
+                    Val::I32,
+                    Val::I32,
+                ],
+                &[],
+            )
+        }
+        Operator::ArrayInitData {
+            array_type_index: t,
+            ..
+        }
+        | Operator::ArrayInitElem {
+            array_type_index: t,
+            ..
+        } => {
+            elem(*t)?;
+            plain(&[tref(true, *t)?, Val::I32, Val::I32, Val::I32], &[])
+        }
+        // A test or cast takes any reference in the same hierarchy as its type.
+        Operator::RefTestNonNull { hty } | Operator::RefTestNullable { hty } => {
+            let h = m.heap(*hty)?;
+            plain(&[Val::Ref(m.top(h))], &[Val::I32])
+        }
+        Operator::RefCastNonNull { hty } | Operator::RefCastNullable { hty } => {
+            let h = m.heap(*hty)?;
+            let nullable = matches!(op, Operator::RefCastNullable { .. });
+            plain(
+                &[Val::Ref(m.top(h))],
+                &[Val::Ref(RefTy { nullable, heap: h })],
+            )
+        }
+        // The result is null only when the argument can be; the compiler types that exactly.
+        Operator::AnyConvertExtern => plain(
+            &[Val::Ref(RefTy::EXTERNREF)],
+            &[Val::Ref(RefTy {
+                nullable: true,
+                heap: Heap::Any,
+            })],
+        ),
+        Operator::ExternConvertAny => plain(
+            &[Val::Ref(RefTy {
+                nullable: true,
+                heap: Heap::Any,
+            })],
+            &[Val::Ref(RefTy::EXTERNREF)],
+        ),
+        Operator::RefI31 => plain(
+            &[Val::I32],
+            &[Val::Ref(RefTy {
+                nullable: false,
+                heap: Heap::I31,
+            })],
+        ),
+        Operator::I31GetS | Operator::I31GetU => plain(
+            &[Val::Ref(RefTy {
+                nullable: true,
+                heap: Heap::I31,
+            })],
+            &[Val::I32],
+        ),
         _ => return None,
     })
 }
@@ -335,6 +548,9 @@ struct Cursor<'a> {
     used: Vec<&'a str>,
     natural: u32,
     resolve: Resolve<'a>,
+    m: &'a ModTypes,
+    /// The last type an immediate named, for the field after it: `struct.get[Point, x]`.
+    last_type: Option<u32>,
 }
 
 impl<'a> Cursor<'a> {
@@ -416,6 +632,8 @@ struct Out<'a> {
     keys: Vec<(String, Imm)>,
     natural: u32,
     name_of: NameOf<'a>,
+    m: &'a ModTypes,
+    last_type: Option<u32>,
 }
 
 impl Out<'_> {
@@ -448,32 +666,72 @@ trait ToImm {
 
 impl FromImm for u32 {
     fn from_imm(field: &'static str, c: &mut Cursor) -> R<Self> {
-        match field_space(field) {
-            Some((space, Some(key))) => match c.key(key) {
-                None => Ok(0),
-                Some(imm) => c.index(space, key, imm),
-            },
-            Some((space, None)) => {
-                let imm = c
-                    .pos
-                    .get(c.next)
-                    .ok_or_else(|| format!("{}: missing immediate {field} in [...]", c.name))?;
-                c.next += 1;
-                c.index(space, field, imm)
-            }
-            None => {
-                let n = c.num(field)?;
-                fit(c.name, field, n)
-            }
+        if field == "field_index" {
+            let imm = c
+                .pos
+                .get(c.next)
+                .ok_or_else(|| format!("{}: missing field in [...]", c.name))?;
+            c.next += 1;
+            return match imm {
+                Imm::Num(n) => fit(c.name, field, *n),
+                Imm::Word(w) => c
+                    .last_type
+                    .and_then(|t| c.m.fields.get(t as usize))
+                    .and_then(|fs| fs.iter().position(|f| f == w))
+                    .map(|k| k as u32)
+                    .ok_or_else(|| format!("{}: unknown field '{w}'", c.name)),
+            };
+        }
+        let i = index_imm(field, c)?;
+        if field_space(field).is_some_and(|x| x.0 == Space::Type) {
+            c.last_type = Some(i);
+        }
+        Ok(i)
+    }
+}
+
+/// An immediate that names an item, or a plain number.
+fn index_imm(field: &'static str, c: &mut Cursor) -> R<u32> {
+    match field_space(field) {
+        Some((space, Some(key))) => match c.key(key) {
+            None => Ok(0),
+            Some(imm) => c.index(space, key, imm),
+        },
+        Some((space, None)) => {
+            let imm = c
+                .pos
+                .get(c.next)
+                .ok_or_else(|| format!("{}: missing immediate {field} in [...]", c.name))?;
+            c.next += 1;
+            c.index(space, field, imm)
+        }
+        None => {
+            let n = c.num(field)?;
+            fit(c.name, field, n)
         }
     }
 }
+
 impl ToImm for u32 {
     fn index_of(&self) -> Option<u32> {
         Some(*self)
     }
 
     fn to_imm(&self, field: &'static str, out: &mut Out) -> bool {
+        if field == "field_index" {
+            let name = out
+                .last_type
+                .and_then(|t| out.m.fields.get(t as usize))
+                .and_then(|fs| fs.get(*self as usize));
+            out.pos.push(match name {
+                Some(n) => Imm::Word(n.to_string()),
+                None => Imm::Num(*self as i128),
+            });
+            return true;
+        }
+        if field_space(field).is_some_and(|x| x.0 == Space::Type) {
+            out.last_type = Some(*self);
+        }
         match field_space(field) {
             Some((space, Some(key))) => {
                 if *self != 0 {
@@ -751,61 +1009,101 @@ pub fn wasm_heap(h: Heap) -> wasmparser::HeapType {
         Heap::NoFunc => A::NoFunc,
         Heap::NoExtern => A::NoExtern,
         Heap::NoExn => A::NoExn,
+        Heap::Type(_) => unreachable!("declared types go through ModTypes::wasm_heap"),
     };
     wasmparser::HeapType::Abstract { shared: false, ty }
 }
 
-pub fn ref_of(r: wasmparser::RefType) -> Option<RefTy> {
-    Some(RefTy {
-        nullable: r.is_nullable(),
-        heap: heap_of(r.heap_type())?,
+/// A reference type written as words, such as `funcref` or `ref null Point`,
+/// for the encoder: declared types become indexes.
+fn ref_imm(field: &'static str, c: &mut Cursor) -> R<wasmparser::RefType> {
+    let w = c.word(field)?;
+    ref_from_word(w, c)
+}
+
+fn ref_from_word(w: &str, c: &Cursor) -> R<wasmparser::RefType> {
+    let r = RefTy::from_words(&w.split(' ').collect::<Vec<_>>())
+        .ok_or_else(|| format!("{}: '{w}' is not a reference type", c.name))?;
+    let heap = heap_imm(c, r.heap)?;
+    wasmparser::RefType::new(r.nullable, heap)
+        .ok_or_else(|| format!("{}: type index too large", c.name))
+}
+
+fn heap_imm(c: &Cursor, h: Heap) -> R<wasmparser::HeapType> {
+    Ok(match h {
+        Heap::Type(n) => wasmparser::HeapType::Concrete(wasmparser::UnpackedIndex::Module(
+            (c.resolve)(Space::Type, n).ok_or_else(|| format!("{}: unknown type '{n}'", c.name))?,
+        )),
+        _ => wasm_heap(h),
     })
 }
 
-pub fn val_of(v: wasmparser::ValType) -> Option<Val> {
-    use wasmparser::ValType as V;
-    Some(match v {
-        V::I32 => Val::I32,
-        V::I64 => Val::I64,
-        V::F32 => Val::F32,
-        V::F64 => Val::F64,
-        V::V128 => Val::V128,
-        V::Ref(r) => Val::Ref(ref_of(r)?),
-    })
-}
-
-fn wasm_val(v: Val) -> wasmparser::ValType {
-    use wasmparser::ValType as V;
-    match v {
-        Val::I32 => V::I32,
-        Val::I64 => V::I64,
-        Val::F32 => V::F32,
-        Val::F64 => V::F64,
-        Val::V128 => V::V128,
-        Val::Ref(r) => {
-            V::Ref(wasmparser::RefType::new(r.nullable, wasm_heap(r.heap)).expect("abstract heap"))
+/// The word for a heap type in an immediate: `func`, or a declared type's name.
+fn heap_word(h: wasmparser::HeapType, out: &Out) -> Option<String> {
+    match h {
+        wasmparser::HeapType::Concrete(wasmparser::UnpackedIndex::Module(i)) => {
+            match out.index(Space::Type, i) {
+                Imm::Word(w) => Some(w),
+                Imm::Num(_) => None,
+            }
         }
+        _ => heap_of(h).map(|h| h.word().to_string()),
     }
 }
 
-/// `ref.null[func]`: a heap type is a word.
+fn ref_words(r: wasmparser::RefType, out: &Out) -> Option<String> {
+    let h = heap_word(r.heap_type(), out)?;
+    let abs = heap_of(r.heap_type());
+    Some(match abs {
+        Some(a) => RefTy {
+            nullable: r.is_nullable(),
+            heap: a,
+        }
+        .name()
+        .to_string(),
+        None if r.is_nullable() => format!("ref null {h}"),
+        None => format!("ref {h}"),
+    })
+}
+
+/// `ref.null[func]`, `ref.null[Point]`: a heap type is a word.
 impl FromImm for wasmparser::HeapType {
     fn from_imm(field: &'static str, c: &mut Cursor) -> R<Self> {
         let w = c.word(field)?;
-        let h = Heap::from_word(w).ok_or_else(|| {
-            format!(
-                "{}: '{w}' is not a heap type (func, extern, any, ...)",
-                c.name
-            )
-        })?;
-        Ok(wasm_heap(h))
+        let h = Heap::from_word(w)
+            .or_else(|| (c.resolve)(Space::Type, w).map(|_| Heap::Type(crate::ast::intern(w))))
+            .ok_or_else(|| {
+                format!(
+                    "{}: '{w}' is not a heap type (func, extern, any, ... or a declared type)",
+                    c.name
+                )
+            })?;
+        heap_imm(c, h)
     }
 }
 impl ToImm for wasmparser::HeapType {
     fn to_imm(&self, _: &'static str, out: &mut Out) -> bool {
-        match heap_of(*self) {
-            Some(h) => {
-                out.pos.push(Imm::Word(h.word().into()));
+        match heap_word(*self, out) {
+            Some(w) => {
+                out.pos.push(Imm::Word(w));
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// `ref.cast[ref null Point]`: a reference type, as its source words.
+impl FromImm for wasmparser::RefType {
+    fn from_imm(field: &'static str, c: &mut Cursor) -> R<Self> {
+        ref_imm(field, c)
+    }
+}
+impl ToImm for wasmparser::RefType {
+    fn to_imm(&self, _: &'static str, out: &mut Out) -> bool {
+        match ref_words(*self, out) {
+            Some(w) => {
+                out.pos.push(Imm::Word(w));
                 true
             }
             None => false,
@@ -816,25 +1114,34 @@ impl ToImm for wasmparser::HeapType {
 /// `select[funcref]`: a value type, written as its source type.
 impl FromImm for wasmparser::ValType {
     fn from_imm(field: &'static str, c: &mut Cursor) -> R<Self> {
+        use wasmparser::ValType as V;
         let w = c.word(field)?;
-        let t = Ty::from_name(w)
-            .or_else(|| {
-                let (a, b) = w.split_once(' ')?;
-                RefTy::from_words(a, Some(b)).map(Ty::Ref)
-            })
-            .ok_or_else(|| format!("{}: '{w}' is not a type", c.name))?;
-        Ok(wasm_val(t.val()))
+        Ok(match w {
+            "int" => V::I32,
+            "long" => V::I64,
+            "float" => V::F32,
+            "double" => V::F64,
+            "v128" => V::V128,
+            _ => V::Ref(ref_from_word(w, c)?),
+        })
     }
 }
 impl ToImm for wasmparser::ValType {
     fn to_imm(&self, _: &'static str, out: &mut Out) -> bool {
-        match val_of(*self) {
-            Some(v) => {
-                out.pos.push(Imm::Word(Ty::from_val(v).name().into()));
-                true
-            }
-            None => false,
-        }
+        use wasmparser::ValType as V;
+        let w = match self {
+            V::I32 => "int".to_string(),
+            V::I64 => "long".to_string(),
+            V::F32 => "float".to_string(),
+            V::F64 => "double".to_string(),
+            V::V128 => "v128".to_string(),
+            V::Ref(r) => match ref_words(*r, out) {
+                Some(w) => w,
+                None => return false,
+            },
+        };
+        out.pos.push(Imm::Word(w));
+        true
     }
 }
 
@@ -843,7 +1150,6 @@ not_yet!(
     wasmparser::Ieee64,
     wasmparser::BlockType,
     Vec<wasmparser::ValType>,
-    wasmparser::RefType,
     wasmparser::ResumeTable,
     wasmparser::TryTable
 );
@@ -915,6 +1221,7 @@ wasmparser::for_each_operator!(build_and_describe);
 pub fn describe(
     op: &Operator,
     name_of: NameOf,
+    m: &ModTypes,
 ) -> Option<(&'static str, Vec<Imm>, Vec<(String, Imm)>)> {
     let variant = variant_of(op);
     let name = variant_name(variant)?;
@@ -924,9 +1231,39 @@ pub fn describe(
         keys: vec![],
         natural,
         name_of,
+        m,
+        last_type: None,
     };
     describe_with(op, &mut out)?;
+    // `ref.test[ref null T]`: the immediate says which of the two variants it is.
+    if let Some(nullable) = test_or_cast_nullable(variant)
+        && let Some(Imm::Word(h)) = out.pos.first()
+    {
+        let words = if nullable {
+            match Heap::from_word(h) {
+                Some(a) => RefTy {
+                    nullable: true,
+                    heap: a,
+                }
+                .name()
+                .to_string(),
+                None => format!("ref null {h}"),
+            }
+        } else {
+            format!("ref {h}")
+        };
+        out.pos[0] = Imm::Word(words);
+    }
     Some((name, out.pos, out.keys))
+}
+
+/// For ref.test and ref.cast: whether the variant allows null.
+fn test_or_cast_nullable(variant: &str) -> Option<bool> {
+    match variant {
+        "RefTestNullable" | "RefCastNullable" => Some(true),
+        "RefTestNonNull" | "RefCastNonNull" => Some(false),
+        _ => None,
+    }
 }
 
 /// Builds the instruction `name[imms; keys]` for the encoder, with its types.
@@ -949,6 +1286,29 @@ pub fn build(
             None => return Err(format!("unknown instruction '{name}'")),
         },
     };
+    // ref.test and ref.cast: the reference type picks the variant; the
+    // instruction itself names only the heap type.
+    let heap_imm;
+    let (variant, imms) = match (variant, imms) {
+        ("RefTestNullable" | "RefCastNullable", [Imm::Word(w)]) => {
+            let r = RefTy::from_words(&w.split(' ').collect::<Vec<_>>()).ok_or_else(|| {
+                format!("{name}: '{w}' is not a reference type; write {name}[ref {w}] or {name}[ref null {w}]")
+            })?;
+            heap_imm = [Imm::Word(r.heap.word().to_string())];
+            let v = match (variant, r.nullable) {
+                ("RefTestNullable", false) => "RefTestNonNull",
+                ("RefCastNullable", false) => "RefCastNonNull",
+                (v, _) => v,
+            };
+            (v, &heap_imm[..])
+        }
+        ("RefTestNullable" | "RefCastNullable", _) => {
+            return Err(format!(
+                "{name} takes a reference type: {name}[ref null T] or {name}[ref T]"
+            ));
+        }
+        _ => (variant, imms),
+    };
     let mut c = Cursor {
         name,
         pos: imms,
@@ -957,14 +1317,65 @@ pub fn build(
         used: vec![],
         natural,
         resolve,
+        m,
+        last_type: None,
     };
     let op = build_operator(variant, &mut c)?;
     c.finish()?;
     let s = sig(&op, m).ok_or_else(|| format!("{name}: its immediates do not fit this module"))?;
+    check_mutable(name, &op, m)?;
     let i = RoundtripReencoder
         .instruction(op)
         .map_err(|e| format!("{name}: {e}"))?;
     Ok((i, s))
+}
+
+/// Writing to a struct field or array needs it declared `mut`.
+fn check_mutable(name: &str, op: &Operator, m: &ModTypes) -> R<()> {
+    let array = |t: u32| -> R<()> {
+        match m.array_elem(t) {
+            Some(f) if !f.mutable => Err(format!(
+                "{name}: the elements of {} are not mut",
+                m.names[t as usize]
+            )),
+            _ => Ok(()),
+        }
+    };
+    match *op {
+        Operator::StructSet {
+            struct_type_index: t,
+            field_index: f,
+        } => match m.struct_fields(t).and_then(|fs| fs.get(f as usize)) {
+            Some(fv) if !fv.mutable => Err(format!(
+                "{name}: field {} of {} is not mut",
+                m.fields
+                    .get(t as usize)
+                    .and_then(|fs| fs.get(f as usize))
+                    .map_or(f.to_string(), |n| n.to_string()),
+                m.names[t as usize]
+            )),
+            _ => Ok(()),
+        },
+        Operator::ArraySet {
+            array_type_index: t,
+        }
+        | Operator::ArrayFill {
+            array_type_index: t,
+        }
+        | Operator::ArrayCopy {
+            array_type_index_dst: t,
+            ..
+        }
+        | Operator::ArrayInitData {
+            array_type_index: t,
+            ..
+        }
+        | Operator::ArrayInitElem {
+            array_type_index: t,
+            ..
+        } => array(t),
+        _ => Ok(()),
+    }
 }
 
 /// Builds an instruction that takes no immediates, such as `i32.add`.

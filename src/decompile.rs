@@ -10,6 +10,7 @@
 use crate::ast::*;
 use crate::instr::{self, Space};
 use crate::parser::{default_name, is_keyword};
+use crate::types::{CompVal, FieldVal, ModTypes, StorageVal, TypeInfo};
 use std::collections::{HashMap, HashSet};
 use wasmparser::{
     BlockType as WBlockType, ExternalKind, FunctionBody, KnownCustom, Name, Operator, Parser,
@@ -23,7 +24,8 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
         .validate_all(bytes)
         .map_err(|e| format!("invalid wasm: {e}"))?;
 
-    let mut types: Vec<(Vec<Val>, Vec<Val>)> = Vec::new();
+    let mut rec_groups: Vec<wasmparser::RecGroup> = Vec::new();
+    let mut field_names: HashMap<u32, HashMap<u32, String>> = HashMap::new();
     let mut imports: Vec<(String, String, TypeRef)> = Vec::new();
     let mut func_types: Vec<u32> = Vec::new();
     let mut tables: Vec<wasmparser::TableType> = Vec::new();
@@ -47,15 +49,8 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
         match payload.map_err(e)? {
             Payload::Version { .. } | Payload::End(_) | Payload::CodeSectionStart { .. } => {}
             Payload::TypeSection(r) => {
-                for ft in r.into_iter_err_on_gc_types() {
-                    let ft = ft.map_err(e)?;
-                    let p = ft.params().iter().map(|v| val(*v)).collect::<R<Vec<_>>>()?;
-                    let rs = ft
-                        .results()
-                        .iter()
-                        .map(|v| val(*v))
-                        .collect::<R<Vec<_>>>()?;
-                    types.push((p, rs));
+                for g in r {
+                    rec_groups.push(g.map_err(e)?);
                 }
             }
             Payload::ImportSection(r) => {
@@ -133,6 +128,15 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
                         Name::Tag(m) => (Space::Tag, m),
                         Name::Module { name, .. } => {
                             module_name = Some(name.to_string());
+                            continue;
+                        }
+                        Name::Field(imap) => {
+                            for f in imap.into_iter().flatten() {
+                                let m = field_names.entry(f.index).or_default();
+                                for x in f.names.flatten() {
+                                    m.insert(x.index, x.name.to_string());
+                                }
+                            }
                             continue;
                         }
                         Name::Local(imap) => {
@@ -233,13 +237,20 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
 
     // Names: from the name section, else the export or import name, else a default.
     let mut namers: HashMap<Space, Namer> = HashMap::new();
+    // A type name must not read as a heap type: `ref func`, `ref null T`.
+    let tnamer = namers.entry(Space::Type).or_default();
+    tnamer
+        .used
+        .extend(HEAPS.iter().map(|h| h.word().to_string()));
+    tnamer.used.insert("null".to_string());
+    let n_types: usize = rec_groups.iter().map(|g| g.types().len()).sum();
     let mut name_item =
         |names: &mut HashMap<(Space, u32), String>, s: Space, i: u32, fallback: String| {
             let wanted = names.get(&(s, i)).cloned().unwrap_or(fallback);
             let n = namers.entry(s).or_default().fresh(&wanted);
             names.insert((s, i), n);
         };
-    for (k, _) in types.iter().enumerate() {
+    for k in 0..n_types {
         name_item(&mut names, Space::Type, k as u32, format!("T{k}"));
     }
     for (i, _) in all_func_types.iter().enumerate() {
@@ -272,15 +283,56 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
     }
     let name = |s: Space, i: u32| names[&(s, i)].clone();
 
+    // The type section, now that types have names.
+    let type_names: Vec<&'static str> = (0..n_types as u32)
+        .map(|k| intern(&name(Space::Type, k)))
+        .collect();
+    let mut mt = ModTypes::default();
+    mt.set_types(vec![], type_names.clone());
+    let mut defs = Vec::new();
+    for g in &rec_groups {
+        let group = (defs.len() as u32, g.types().len() as u32);
+        for st in g.types() {
+            let what = format!("type {}", type_names[defs.len()]);
+            let info = type_info(&mt, st, g.is_explicit_rec_group().then_some(group))
+                .map_err(|e| format!("{what}: {e}"))?;
+            defs.push(info);
+        }
+    }
+    // Field names: from the name section, else f0, f1, ...
+    mt.fields = defs
+        .iter()
+        .enumerate()
+        .map(|(t, d)| match &d.comp {
+            CompVal::Struct(fs) => {
+                let given = field_names.get(&(t as u32));
+                let mut namer = Namer::default();
+                (0..fs.len() as u32)
+                    .map(|k| {
+                        let wanted = given
+                            .and_then(|m| m.get(&k))
+                            .cloned()
+                            .unwrap_or_else(|| format!("f{k}"));
+                        intern(&namer.fresh(&wanted))
+                    })
+                    .collect()
+            }
+            _ => vec![],
+        })
+        .collect();
+    mt.set_types(defs, type_names);
+
     let mut funcs: Vec<FnSig> = Vec::new();
     for (i, t) in all_func_types.iter().enumerate() {
-        let (p, r) = &types[*t as usize];
+        let (p, r) = mt
+            .func(*t)
+            .ok_or("a function's type is not a function type")?;
         if r.len() > 1 {
             return Err("functions with more than one result are not supported yet".into());
         }
         funcs.push(FnSig {
             name: name(Space::Func, i as u32),
-            params: p.clone(),
+            params: p.to_vec(),
             result: r.first().copied(),
         });
     }
@@ -291,25 +343,31 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
         }
         gvals.push((
             name(Space::Global, i as u32),
-            Ty::from_val(val(g.content_type)?),
+            Ty::from_val(val(&mt, g.content_type)?),
         ));
     }
     let ctx = Ctx {
         funcs,
         globals: gvals,
-        mt: instr::ModTypes {
-            types: types.clone(),
+        mt: ModTypes {
             funcs: all_func_types.clone(),
             tables: all_tables
                 .iter()
-                .map(|t| instr::ref_of(t.element_type).unwrap_or(RefTy::FUNCREF))
+                .map(|t| mt.ref_of(t.element_type).unwrap_or(RefTy::FUNCREF))
                 .collect(),
             mem64: all_mems.iter().map(|x| x.memory64).collect(),
             table64: all_tables.iter().map(|t| t.table64).collect(),
+            ..mt.clone()
         },
         names: names.clone(),
         used_types: std::cell::Cell::new(false),
     };
+    // Declared types used outside the type section mean the types must be written.
+    if ctx.globals.iter().any(|g| concrete(g.1.val()))
+        || ctx.mt.tables.iter().any(|t| concrete(Val::Ref(*t)))
+    {
+        ctx.used_types.set(true);
+    }
     // Local names avoid every global name.
     let mut gnamer = Namer::default();
     for (n, _) in &ctx.globals {
@@ -317,7 +375,14 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
     }
 
     let ref_kind = |r: wasmparser::RefType| -> R<RefTy> {
-        instr::ref_of(r).ok_or_else(|| format!("reference type {r:?} is not supported yet"))
+        let t = ctx
+            .mt
+            .ref_of(r)
+            .ok_or_else(|| format!("reference type {r:?} is not supported yet"))?;
+        if concrete(Val::Ref(t)) {
+            ctx.used_types.set(true);
+        }
+        Ok(t)
     };
     let table_item = |i: u32, t: &wasmparser::TableType, import: ImportFrom| -> R<Table> {
         if t.shared {
@@ -533,31 +598,51 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
 
     // Type declarations, when instructions name types or the type section is
     // not the one the compiler would write from the functions alone.
-    let mut default_types: Vec<&(Vec<Val>, Vec<Val>)> = Vec::new();
+    let defs = &ctx.mt.defs;
+    let mut default_types: Vec<(&[Val], &[Val])> = Vec::new();
     for t in &all_func_types {
-        let sig = &types[*t as usize];
+        let sig = ctx.mt.func(*t).unwrap();
         if !default_types.contains(&sig) {
             default_types.push(sig);
         }
     }
     let declare = ctx.used_types.get()
-        || default_types.len() != types.len()
-        || default_types.iter().zip(&types).any(|(a, b)| *a != b);
+        || default_types.len() != defs.len()
+        || defs
+            .iter()
+            .zip(&default_types)
+            .any(|(d, t)| d.plain_func() != Some(*t))
+        || defs.iter().any(|d| match &d.comp {
+            CompVal::Func(p, r) => p.iter().chain(r).any(|v| concrete(*v)),
+            _ => true,
+        });
+    let declare = declare || rec_groups.iter().any(|g| g.types().len() == 0);
     if declare {
-        for (k, (p, r)) in types.iter().enumerate() {
-            type_items.push(Item::Type(TypeDef {
-                name: name(Space::Type, k as u32),
-                params: p.iter().map(|v| Ty::from_val(*v)).collect(),
-                results: r.iter().map(|v| Ty::from_val(*v)).collect(),
-            }));
+        let mut k = 0usize;
+        for g in &rec_groups {
+            let len = g.types().len();
+            let tds: Vec<TypeDef> = (k..k + len).map(|t| type_def(&ctx, t as u32)).collect();
+            if g.is_explicit_rec_group() {
+                type_items.push(Item::Rec(tds));
+            } else {
+                type_items.extend(tds.into_iter().map(Item::Type));
+            }
+            k += len;
         }
-        // A function names its type only when it is not the first equal one.
-        let first = |t: u32| types.iter().position(|x| *x == types[t as usize]).unwrap() as u32;
+        // A function names its type unless it is the first plain function type
+        // with its signature, the one the compiler would pick.
+        let named = |t: u32| {
+            let d = &defs[t as usize];
+            let first = d
+                .plain_func()
+                .and_then(|sig| defs.iter().position(|x| x.plain_func() == Some(sig)));
+            first != Some(t as usize)
+        };
         let mut fk = 0usize;
         for it in items.iter_mut() {
             if let Item::Import(i) = it {
                 let t = all_func_types[fk];
-                if first(t) != t {
+                if named(t) {
                     i.ty = Some(name(Space::Type, t));
                 }
                 fk += 1;
@@ -565,7 +650,7 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
         }
         for (k, f) in func_items.iter_mut().enumerate() {
             let t = all_func_types[n_imp + k];
-            if first(t) != t {
+            if named(t) {
                 f.ty = Some(name(Space::Type, t));
             }
         }
@@ -623,18 +708,100 @@ fn const_expr(ctx: &Ctx, e: &wasmparser::ConstExpr, ty: Ty, what: &str) -> R<Exp
     }
 }
 
-fn val(v: ValType) -> R<Val> {
-    Ok(match v {
-        ValType::Ref(r) => match instr::ref_of(r) {
-            Some(r) => Val::Ref(r),
-            None => return Err(format!("value type {v:?} is not supported yet")),
-        },
-        ValType::I32 => Val::I32,
-        ValType::I64 => Val::I64,
-        ValType::F32 => Val::F32,
-        ValType::F64 => Val::F64,
-        ValType::V128 => Val::V128,
+fn val(mt: &ModTypes, v: ValType) -> R<Val> {
+    mt.val_of(v)
+        .ok_or_else(|| format!("value type {v:?} is not supported yet"))
+}
+
+/// True for a reference to a declared type.
+fn concrete(v: Val) -> bool {
+    matches!(
+        v,
+        Val::Ref(RefTy {
+            heap: Heap::Type(_),
+            ..
+        })
+    )
+}
+
+/// One entry of the type section, by wasm type.
+fn type_info(mt: &ModTypes, st: &wasmparser::SubType, rec: Option<(u32, u32)>) -> R<TypeInfo> {
+    use wasmparser::{CompositeInnerType as C, StorageType as S};
+    let c = &st.composite_type;
+    if c.shared {
+        return Err("shared types are not supported yet".into());
+    }
+    if c.descriptor_idx.is_some() || c.describes_idx.is_some() {
+        return Err("custom descriptors are not supported yet".into());
+    }
+    let field = |f: &wasmparser::FieldType| -> R<FieldVal> {
+        Ok(FieldVal {
+            mutable: f.mutable,
+            st: match f.element_type {
+                S::I8 => StorageVal::I8,
+                S::I16 => StorageVal::I16,
+                S::Val(v) => StorageVal::Val(val(mt, v)?),
+            },
+        })
+    };
+    let comp = match &c.inner {
+        C::Func(f) => CompVal::Func(
+            f.params().iter().map(|v| val(mt, *v)).collect::<R<_>>()?,
+            f.results().iter().map(|v| val(mt, *v)).collect::<R<_>>()?,
+        ),
+        C::Struct(s) => CompVal::Struct(s.fields.iter().map(field).collect::<R<_>>()?),
+        C::Array(a) => CompVal::Array(field(&a.0)?),
+        C::Cont(_) => return Err("continuation types are not supported yet".into()),
+    };
+    let sup = match st.supertype_idxs.as_slice() {
+        [] => None,
+        [i] => Some(
+            i.as_module_index()
+                .ok_or("a supertype must be a module type")?,
+        ),
+        _ => return Err("more than one supertype is not supported".into()),
+    };
+    Ok(TypeInfo {
+        comp,
+        sup,
+        fin: st.is_final,
+        rec,
     })
+}
+
+/// A type section entry as source, with its fields named.
+fn type_def(ctx: &Ctx, t: u32) -> TypeDef {
+    let d = &ctx.mt.defs[t as usize];
+    let fty = |f: &FieldVal| FieldTy {
+        mutable: f.mutable,
+        ty: match f.st {
+            StorageVal::I8 => Storage::Byte,
+            StorageVal::I16 => Storage::Short,
+            StorageVal::Val(v) => Storage::Val(Ty::from_val(v)),
+        },
+    };
+    let comp = match &d.comp {
+        CompVal::Func(p, r) => Comp::Func {
+            params: p.iter().map(|v| Ty::from_val(*v)).collect(),
+            results: r.iter().map(|v| Ty::from_val(*v)).collect(),
+        },
+        CompVal::Struct(fs) => Comp::Struct(
+            fs.iter()
+                .zip(&ctx.mt.fields[t as usize])
+                .map(|(f, n)| Field {
+                    name: n.to_string(),
+                    ty: fty(f),
+                })
+                .collect(),
+        ),
+        CompVal::Array(f) => Comp::Array(fty(f)),
+    };
+    TypeDef {
+        name: ctx.mt.names[t as usize].to_string(),
+        open: !d.fin,
+        sup: d.sup.map(|s| ctx.mt.names[s as usize].to_string()),
+        comp,
+    }
 }
 
 fn const_lit(op: &Operator) -> Option<Expr> {
@@ -815,7 +982,10 @@ fn decompile_func(
     let mut local_tys = Vec::new();
     for l in body.get_locals_reader().map_err(wrap)? {
         let (n, t) = l.map_err(wrap)?;
-        let v = val(t).map_err(|e| format!("in fn {fname}: {e}"))?;
+        let v = val(&ctx.mt, t).map_err(|e| format!("in fn {fname}: {e}"))?;
+        if concrete(v) {
+            ctx.used_types.set(true);
+        }
         local_tys.extend(std::iter::repeat_n(Ty::from_val(v), n as usize));
     }
     let np = sig.params.len();
@@ -1011,7 +1181,13 @@ impl<'a> FnDec<'a> {
     fn block_ty(&self, bt: WBlockType) -> R<Option<Ty>> {
         match bt {
             WBlockType::Empty => Ok(None),
-            WBlockType::Type(v) => Ok(Some(Ty::from_val(val(v).or_else(|e| self.err(e))?))),
+            WBlockType::Type(v) => {
+                let v = val(&self.ctx.mt, v).or_else(|e| self.err(e))?;
+                if concrete(v) {
+                    self.ctx.used_types.set(true);
+                }
+                Ok(Some(Ty::from_val(v)))
+            }
             WBlockType::FuncType(_) => self.err("blocks with parameters are not supported yet"),
         }
     }
@@ -1020,6 +1196,43 @@ impl<'a> FnDec<'a> {
         let l = format!("L{}", self.labels);
         self.labels += 1;
         l
+    }
+
+    fn ref_ty(&self, r: wasmparser::RefType) -> R<RefTy> {
+        let t = self
+            .ctx
+            .mt
+            .ref_of(r)
+            .ok_or_else(|| format!("reference type {r:?} is not supported yet"))?;
+        if concrete(Val::Ref(t)) {
+            self.ctx.used_types.set(true);
+        }
+        Ok(t)
+    }
+
+    /// br_on_null and friends. The label may take at most the one value the branch carries.
+    fn br_on(&mut self, on: BrOn, depth: u32) -> R<()> {
+        let (label, lty) = self.target(depth)?;
+        let (e, t) = self.pop()?;
+        let Ty::Ref(v) = t else {
+            return self.err(format!("{} on a value that is not a reference", on.word()));
+        };
+        if on.carries(v).is_none() && lty.is_some() {
+            return self.err(format!(
+                "{} to a label that takes a value is not supported yet",
+                on.word()
+            ));
+        }
+        let e = Expr::BrOn {
+            on,
+            label,
+            value: Box::new(e),
+        };
+        match on.falls(v) {
+            Some(r) => self.push(e, Ty::Ref(r)),
+            None => self.stmt(Stmt::Expr(e))?,
+        }
+        Ok(())
     }
 
     fn target(&mut self, depth: u32) -> R<(String, Option<Ty>)> {
@@ -1201,6 +1414,26 @@ impl<'a> FnDec<'a> {
                     None => self.stmt(Stmt::BrIf(l, cond(c, t)))?,
                 }
             }
+            Operator::BrOnNull { relative_depth } => self.br_on(BrOn::Null, relative_depth)?,
+            Operator::BrOnNonNull { relative_depth } => {
+                self.br_on(BrOn::NonNull, relative_depth)?
+            }
+            Operator::BrOnCast {
+                relative_depth,
+                from_ref_type,
+                to_ref_type,
+            } => {
+                let on = BrOn::Cast(self.ref_ty(from_ref_type)?, self.ref_ty(to_ref_type)?);
+                self.br_on(on, relative_depth)?
+            }
+            Operator::BrOnCastFail {
+                relative_depth,
+                from_ref_type,
+                to_ref_type,
+            } => {
+                let on = BrOn::CastFail(self.ref_ty(from_ref_type)?, self.ref_ty(to_ref_type)?);
+                self.br_on(on, relative_depth)?
+            }
             Operator::BrTable { targets } => {
                 let mut ls = Vec::new();
                 for t in targets.targets() {
@@ -1269,7 +1502,7 @@ impl<'a> FnDec<'a> {
                 );
             }
             Operator::TypedSelect { ty } => {
-                let t = Ty::from_val(val(ty).or_else(|e| self.err(e))?);
+                let t = Ty::from_val(val(&self.ctx.mt, ty).or_else(|e| self.err(e))?);
                 let mut v = self.pop_n(3)?;
                 let (c, ct) = v.pop().unwrap();
                 let (b, _) = v.pop().unwrap();
@@ -1349,7 +1582,8 @@ impl<'a> FnDec<'a> {
                     self.push(lit, t);
                 } else if let Some(sig) = instr::sig(other, &self.ctx.mt) {
                     let name_of = |s: instr::Space, i: u32| self.ctx.name_of(s, i);
-                    let Some((name, imms, keys)) = instr::describe(other, &name_of) else {
+                    let Some((name, imms, keys)) = instr::describe(other, &name_of, &self.ctx.mt)
+                    else {
                         return self.err(format!("instruction {other:?} is not supported yet"));
                     };
                     let args = self.pop_n(sig.params.len())?;
@@ -1576,7 +1810,20 @@ fn try_while(l1: &str, body: &Block) -> Option<Stmt> {
     let mentions = |s: &Stmt| match s {
         Stmt::Br(t, _) | Stmt::BrIf(t, _) => t == l1 || t == l2,
         Stmt::BrTable(ts, d, ..) => d == l1 || d == l2 || ts.iter().any(|t| t == l1 || t == l2),
-        _ => false,
+        // Branches written as expressions, such as `br_on_null 'L x`.
+        other => {
+            let mut found = false;
+            let mut probe = Block {
+                stmts: vec![other.clone()],
+                tail: None,
+            };
+            visit_exprs(&mut probe, &mut |e| {
+                if let Expr::BrIf { label, .. } | Expr::BrOn { label, .. } = e {
+                    found |= label == l1 || label == l2;
+                }
+            });
+            found
+        }
     };
     let mut cond_block = Block {
         stmts: vec![Stmt::Expr((**cond).clone())],
@@ -1631,6 +1878,69 @@ fn visit(b: &mut Block, f: &mut dyn FnMut(&mut Stmt) -> bool) -> bool {
     }
 }
 
+/// Calls `f` on every expression in `b`, nested ones included.
+fn visit_exprs(b: &mut Block, f: &mut dyn FnMut(&Expr)) {
+    fn block(b: &mut Block, f: &mut dyn FnMut(&Expr)) {
+        for s in &mut b.stmts {
+            if let Stmt::While { body, .. } = s {
+                block(body, f);
+            }
+            stmt_exprs(s, &mut |x| expr(x, f));
+        }
+        if let Some(t) = &mut b.tail {
+            expr(t, f);
+        }
+    }
+    fn expr(e: &mut Expr, f: &mut dyn FnMut(&Expr)) {
+        f(e);
+        match e {
+            Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Tee(_, x) => expr(x, f),
+            Expr::Binary(_, a, b) => {
+                expr(a, f);
+                expr(b, f);
+            }
+            Expr::Call(_, args) | Expr::Op { args, .. } => args.iter_mut().for_each(|a| expr(a, f)),
+            Expr::BrIf { value, cond, .. } => {
+                expr(value, f);
+                expr(cond, f);
+            }
+            Expr::BrOn { value, .. } => expr(value, f),
+            Expr::If {
+                cond, then, els, ..
+            } => {
+                expr(cond, f);
+                block(then, f);
+                if let Some(b) = els {
+                    block(b, f);
+                }
+            }
+            Expr::Block { body, .. } | Expr::Loop { body, .. } => block(body, f),
+            Expr::Lit(..) | Expr::Var(_) => {}
+        }
+    }
+    block(b, f)
+}
+
+/// Calls `f` on each expression a statement holds directly.
+fn stmt_exprs(s: &mut Stmt, f: &mut dyn FnMut(&mut Expr)) {
+    match s {
+        Stmt::Expr(e)
+        | Stmt::Assign(_, e)
+        | Stmt::Let(_, e)
+        | Stmt::BrIf(_, e)
+        | Stmt::Return(Some(e))
+        | Stmt::Br(_, Some(e)) => f(e),
+        Stmt::BrTable(_, _, v, i) => {
+            if let Some(v) = v {
+                f(v);
+            }
+            f(i);
+        }
+        Stmt::While { cond, .. } => f(cond),
+        _ => {}
+    }
+}
+
 fn visit_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Stmt) -> bool) -> bool {
     match e {
         Expr::Lit(..) | Expr::Var(_) => true,
@@ -1638,6 +1948,7 @@ fn visit_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Stmt) -> bool) -> bool {
         Expr::Binary(_, a, b) => visit_expr(a, f) && visit_expr(b, f),
         Expr::Call(_, args) | Expr::Op { args, .. } => args.iter_mut().all(|a| visit_expr(a, f)),
         Expr::BrIf { value, cond, .. } => visit_expr(value, f) && visit_expr(cond, f),
+        Expr::BrOn { value, .. } => visit_expr(value, f),
         Expr::If {
             cond, then, els, ..
         } => visit_expr(cond, f) && visit(then, f) && els.as_mut().is_none_or(|b| visit(b, f)),

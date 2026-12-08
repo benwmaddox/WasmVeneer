@@ -1,0 +1,56 @@
+// Garbage-collected structs and arrays (the wasm GC proposal).
+rec {
+  type Node = struct {
+    int value;
+    ref null Node next;
+  };
+}
+open type Shape = struct {
+  int sides;
+};
+type Square : Shape = struct {
+  int sides;
+  mut double side;
+};
+type Bytes = array<mut byte>;
+
+// Adds up a linked list.
+export fn sum(ref null Node n) : int {
+  int total = 0;
+  while !ref.is_null(n) {
+    total = total + struct.get[Node, value](n);
+    n = struct.get[Node, next](n);
+  }
+  total
+}
+
+export fn push(ref null Node list, int v) : ref Node {
+  struct.new[Node](v, list)
+}
+
+fn square_area(ref Square s) : double {
+  struct.get[Square, side](s) * struct.get[Square, side](s)
+}
+
+// Only a Square has an area here.
+export fn area(anyref a) : double {
+  if ref.test[ref Square](a) {
+    square_area(ref.cast[ref Square](a))
+  } else {
+    0.0
+  }
+}
+
+export fn grow(ref Square s) {
+  struct.set[Square, side](s, struct.get[Square, side](s) * 2.0);
+}
+
+// Bytes are stored in 8 bits and read back with or without a sign.
+export fn bytes(int n) : int {
+  ref Bytes b = array.new[Bytes](255, n);
+  array.get_u[Bytes](b, 0) + array.get_s[Bytes](b, 0) + array.len(b)
+}
+
+export fn small(int v) : int {
+  i31.get_u(ref.i31(v))
+}

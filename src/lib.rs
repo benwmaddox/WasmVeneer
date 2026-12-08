@@ -12,6 +12,7 @@ pub mod op_table;
 pub mod opt;
 pub mod parser;
 pub mod print;
+pub mod types;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {

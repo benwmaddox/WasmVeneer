@@ -222,7 +222,7 @@ fn spec_suite_round_trips() {
     );
     // Raise this as phases land, so a change that loses ground fails.
     if filter.is_none() {
-        assert!(same >= 2178, "spec round trips fell to {same} (was 2178)");
+        assert!(same >= 2331, "spec round trips fell to {same} (was 2331)");
     }
     std::fs::write(
         "target/spec-report.txt",

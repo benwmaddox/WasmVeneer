@@ -123,6 +123,25 @@ keeping dead code when an exact round trip is wanted.
 - `memory m 1 page 1;`: custom page sizes, in bytes.
 - Spec suite: 2178 of 2570 (84.7%), 189 files fully.
 
+## GC (2026-12-08)
+
+- Types: `rec { ... }` groups (empty and one-type groups kept as written), `open type A = ...`
+  (non-final), `type B : A = ...` (supertype), `struct { mut double x; }`, `array<mut byte>`,
+  packed `byte`/`short` fields, field names in the name section (subsection 10).
+- `ref T` and `ref null T` for declared types. `ModTypes` gives each type a canonical id
+  (equal definitions in equal rec groups are the same type), and subtyping follows declared
+  supertypes, then struct/array/func, eq and any.
+- Instructions: struct.\*, array.\*, ref.test/ref.cast (the `[ref T]` or `[ref null T]` immediate
+  picks the variant), ref.eq, ref.i31, i31.get_s/u, any.convert_extern, extern.convert_any,
+  call_ref, return_call_ref; `ref.func[f]` has f's own type. Field immediates are names.
+- Branches: `br_on_null 'L r`, `br_on_non_null 'L r`, `br_on_cast[from, to] 'L r`,
+  `br_on_cast_fail[from, to] 'L r`.
+- Spec suite: 2331 of 2570 (90.7%), 205 files fully. What is left: multi-value (blocks with
+  parameters, several results), exceptions, custom descriptors and exact types, dead code
+  after `unreachable`, padded numbers.
+- Not yet: the sugar planned above (`Point { x: 1 }`, `p.x`, `a[i]`). The calls come first so the
+  round trip stays one-to-one.
+
 ## parse_http_date leaderboard entries (2026-12-08)
 
 All seven ranked entries decompile and compile back:

@@ -82,6 +82,7 @@ fn walk_expr<'a>(e: &'a Expr, f: &mut dyn FnMut(Node<'a>)) {
             walk_expr(value, f);
             walk_expr(cond, f);
         }
+        Expr::BrOn { value, .. } => walk_expr(value, f),
         Expr::If {
             cond, then, els, ..
         } => {
@@ -320,6 +321,7 @@ fn fold_expr(e: &mut Expr) {
             fold_expr(value);
             fold_expr(cond);
         }
+        Expr::BrOn { value, .. } => fold_expr(value),
         Expr::If {
             cond, then, els, ..
         } => {
@@ -588,6 +590,7 @@ impl Inliner<'_> {
                 self.expr(value, in_loop);
                 self.expr(cond, in_loop);
             }
+            Expr::BrOn { value, .. } => self.expr(value, in_loop),
             Expr::If {
                 cond, then, els, ..
             } => {
@@ -679,7 +682,18 @@ impl Inliner<'_> {
                     rename_expr(&mut init, &vars, &HashMap::new(), "");
                     prologue.push(Stmt::Assign(n, init));
                 }
-                None if in_loop => prologue.push(Stmt::Assign(n, zero(l.ty))),
+                // A non-null reference has no zero; wasm makes the callee set it before use.
+                None if in_loop
+                    && !matches!(
+                        l.ty,
+                        Ty::Ref(RefTy {
+                            nullable: false,
+                            ..
+                        })
+                    ) =>
+                {
+                    prologue.push(Stmt::Assign(n, zero(l.ty)))
+                }
                 None => {}
             }
         }
@@ -701,7 +715,9 @@ impl Inliner<'_> {
                 Node::Stmt(Stmt::BrTable(ls, d, ..)) if to_fn(d) || ls.iter().any(to_fn) => {
                     has_return = true
                 }
-                Node::Expr(Expr::BrIf { label, .. }) if to_fn(label) => has_return = true,
+                Node::Expr(Expr::BrIf { label, .. } | Expr::BrOn { label, .. }) if to_fn(label) => {
+                    has_return = true
+                }
                 _ => {}
             }
         });
@@ -843,6 +859,10 @@ fn rename_expr(
             label_name(labels, label);
             rename_expr(value, vars, labels, ret);
             rename_expr(cond, vars, labels, ret);
+        }
+        Expr::BrOn { label, value, .. } => {
+            label_name(labels, label);
+            rename_expr(value, vars, labels, ret);
         }
         Expr::If {
             label,

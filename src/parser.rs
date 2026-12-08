@@ -169,11 +169,16 @@ impl Parser {
         }
     }
 
-    /// The type starting here, and how many tokens it takes (`ref func` is two).
+    /// The type starting here, and how many tokens it takes (`ref func` is two,
+    /// `ref null Point` three).
     fn peek_ty_len(&self) -> Option<(Ty, usize)> {
         match (self.peek(), self.peek_at(1)) {
+            (Tok::Ident(r), Tok::Ident(n)) if r == "ref" && n == "null" => match self.peek_at(2) {
+                Tok::Ident(h) => RefTy::from_words(&["ref", "null", h]).map(|t| (Ty::Ref(t), 3)),
+                _ => None,
+            },
             (Tok::Ident(r), Tok::Ident(h)) if r == "ref" => {
-                RefTy::from_words(r, Some(h)).map(|t| (Ty::Ref(t), 2))
+                RefTy::from_words(&["ref", h]).map(|t| (Ty::Ref(t), 2))
             }
             (Tok::Ident(s), _) => Ty::from_name(s).map(|t| (t, 1)),
             _ => None,
@@ -438,43 +443,18 @@ impl Parser {
                 describe(self.peek())
             ));
         }
-        if self.eat_kw("type") {
-            let name = self.ident()?;
-            self.expect_punct("=")?;
-            self.expect_kw("fn")?;
-            self.expect_punct("(")?;
-            let mut params = Vec::new();
-            if !self.eat_punct(")") {
-                loop {
-                    params.push(self.ty()?);
-                    if self.eat_punct(")") {
-                        break;
-                    }
-                    self.expect_punct(",")?;
-                }
+        if self.eat_kw("rec") {
+            self.expect_punct("{")?;
+            let mut tys = Vec::new();
+            while !self.eat_punct("}") {
+                tys.push(self.type_def()?);
             }
-            let mut results = Vec::new();
-            if self.eat_punct(":") {
-                if self.eat_punct("(") {
-                    if !self.eat_punct(")") {
-                        loop {
-                            results.push(self.ty()?);
-                            if self.eat_punct(")") {
-                                break;
-                            }
-                            self.expect_punct(",")?;
-                        }
-                    }
-                } else {
-                    results.push(self.ty()?);
-                }
-            }
-            self.expect_punct(";")?;
-            return Ok(Item::Type(TypeDef {
-                name,
-                params,
-                results,
-            }));
+            return Ok(Item::Rec(tys));
+        }
+        if self.is_kw("type")
+            || (self.is_kw("open") && matches!(self.peek_at(1), Tok::Ident(t) if t == "type"))
+        {
+            return Ok(Item::Type(self.type_def()?));
         }
         if self.eat_kw("module") {
             let n = self.string()?;
@@ -615,6 +595,85 @@ impl Parser {
             }
             ElemItems::Exprs(kind, es)
         })
+    }
+
+    /// `[open] type Name [: Super] = fn(...) : ... | struct { ... } | array<...>;`
+    fn type_def(&mut self) -> R<TypeDef> {
+        let open = self.eat_kw("open");
+        self.expect_kw("type")?;
+        let name = self.ident()?;
+        let sup = if self.eat_punct(":") {
+            Some(self.ident()?)
+        } else {
+            None
+        };
+        self.expect_punct("=")?;
+        let comp = if self.eat_kw("struct") {
+            self.expect_punct("{")?;
+            let mut fields = Vec::new();
+            while !self.eat_punct("}") {
+                let ty = self.field_ty()?;
+                let name = self.ident()?;
+                self.expect_punct(";")?;
+                fields.push(Field { name, ty });
+            }
+            Comp::Struct(fields)
+        } else if self.eat_kw("array") {
+            self.expect_punct("<")?;
+            let f = self.field_ty()?;
+            self.expect_punct(">")?;
+            Comp::Array(f)
+        } else {
+            self.expect_kw("fn")?;
+            self.expect_punct("(")?;
+            let mut params = Vec::new();
+            if !self.eat_punct(")") {
+                loop {
+                    params.push(self.ty()?);
+                    if self.eat_punct(")") {
+                        break;
+                    }
+                    self.expect_punct(",")?;
+                }
+            }
+            let mut results = Vec::new();
+            if self.eat_punct(":") {
+                if self.eat_punct("(") {
+                    if !self.eat_punct(")") {
+                        loop {
+                            results.push(self.ty()?);
+                            if self.eat_punct(")") {
+                                break;
+                            }
+                            self.expect_punct(",")?;
+                        }
+                    }
+                } else {
+                    results.push(self.ty()?);
+                }
+            }
+            Comp::Func { params, results }
+        };
+        self.expect_punct(";")?;
+        Ok(TypeDef {
+            name,
+            open,
+            sup,
+            comp,
+        })
+    }
+
+    /// `mut byte`, `double`, `ref null Node`: a struct field or array element.
+    fn field_ty(&mut self) -> R<FieldTy> {
+        let mutable = self.eat_kw("mut");
+        let ty = if self.eat_kw("byte") {
+            Storage::Byte
+        } else if self.eat_kw("short") {
+            Storage::Short
+        } else {
+            Storage::Val(self.ty()?)
+        };
+        Ok(FieldTy { mutable, ty })
     }
 
     fn ref_kind(&mut self) -> R<RefTy> {
@@ -954,6 +1013,39 @@ impl Parser {
         if self.eat_kw("if") {
             return self.if_rest();
         }
+        for (w, kind) in [
+            ("br_on_null", 0),
+            ("br_on_non_null", 1),
+            ("br_on_cast", 2),
+            ("br_on_cast_fail", 3),
+        ] {
+            if !self.eat_kw(w) {
+                continue;
+            }
+            let on = if kind >= 2 {
+                self.expect_punct("[")?;
+                let from = self.ref_kind()?;
+                self.expect_punct(",")?;
+                let to = self.ref_kind()?;
+                self.expect_punct("]")?;
+                if kind == 2 {
+                    BrOn::Cast(from, to)
+                } else {
+                    BrOn::CastFail(from, to)
+                }
+            } else if kind == 0 {
+                BrOn::Null
+            } else {
+                BrOn::NonNull
+            };
+            let label = self.label()?;
+            let value = self.expr()?;
+            return Ok(Expr::BrOn {
+                on,
+                label,
+                value: Box::new(value),
+            });
+        }
         if self.eat_kw("br_if") {
             let label = self.label()?;
             let value = self.expr()?;
@@ -1086,15 +1178,20 @@ impl Parser {
                     }
                     keys.push((key, v));
                 }
-                // `select[ref func]`: a two-word type is one immediate.
+                // `select[ref func]`, `ref.cast[ref null Point]`: a type of
+                // several words is one immediate.
                 Tok::Ident(w)
-                    if !neg && w == "ref" && self.peek_ty_len().is_some_and(|x| x.1 == 2) =>
+                    if !neg && w == "ref" && self.peek_ty_len().is_some_and(|x| x.1 > 1) =>
                 {
-                    self.next();
-                    let Tok::Ident(h) = self.next() else {
-                        unreachable!()
-                    };
-                    imms.push(Imm::Word(format!("ref {h}")));
+                    let n = self.peek_ty_len().unwrap().1;
+                    let mut words = vec![];
+                    for _ in 0..n {
+                        let Tok::Ident(h) = self.next() else {
+                            unreachable!()
+                        };
+                        words.push(h);
+                    }
+                    imms.push(Imm::Word(words.join(" ")));
                 }
                 Tok::Ident(w) if !neg => {
                     self.next();
@@ -1170,6 +1267,10 @@ pub fn is_keyword(s: &str) -> bool {
                 | "loop"
                 | "as"
                 | "select"
+                | "br_on_null"
+                | "br_on_non_null"
+                | "br_on_cast"
+                | "br_on_cast_fail"
                 | "true"
                 | "false"
         )

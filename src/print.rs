@@ -94,7 +94,43 @@ fn result(r: Option<Ty>) -> String {
     r.map_or(String::new(), |t| format!(" : {}", t.name()))
 }
 
+fn field_ty(f: &FieldTy) -> String {
+    format!("{}{}", if f.mutable { "mut " } else { "" }, f.ty.name())
+}
+
 impl Printer {
+    fn type_def(&mut self, ty: &TypeDef) {
+        let head = format!(
+            "{}type {}{} = ",
+            if ty.open { "open " } else { "" },
+            ty.name,
+            ty.sup.as_ref().map_or(String::new(), |s| format!(" : {s}"))
+        );
+        match &ty.comp {
+            Comp::Func { params, results } => {
+                let ps: Vec<&str> = params.iter().map(|t| t.name()).collect();
+                let rs: Vec<&str> = results.iter().map(|t| t.name()).collect();
+                let r = match rs.len() {
+                    0 => String::new(),
+                    1 => format!(" : {}", rs[0]),
+                    _ => format!(" : ({})", rs.join(", ")),
+                };
+                self.line(&format!("{head}fn({}){r};", ps.join(", ")));
+            }
+            Comp::Array(f) => self.line(&format!("{head}array<{}>;", field_ty(f))),
+            Comp::Struct(fs) if fs.is_empty() => self.line(&format!("{head}struct {{}};")),
+            Comp::Struct(fs) => {
+                self.line(&format!("{head}struct {{"));
+                self.indent += 1;
+                for f in fs {
+                    self.line(&format!("{} {};", field_ty(&f.ty), f.name));
+                }
+                self.indent -= 1;
+                self.line("};");
+            }
+        }
+    }
+
     fn line(&mut self, s: &str) {
         for _ in 0..self.indent {
             self.out.push_str("  ");
@@ -105,15 +141,16 @@ impl Printer {
 
     fn item(&mut self, item: &Item) {
         match item {
-            Item::Type(ty) => {
-                let ps: Vec<&str> = ty.params.iter().map(|t| t.name()).collect();
-                let rs: Vec<&str> = ty.results.iter().map(|t| t.name()).collect();
-                let r = match rs.len() {
-                    0 => String::new(),
-                    1 => format!(" : {}", rs[0]),
-                    _ => format!(" : ({})", rs.join(", ")),
-                };
-                self.line(&format!("type {} = fn({}){r};", ty.name, ps.join(", ")));
+            Item::Type(ty) => self.type_def(ty),
+            Item::Rec(tys) if tys.is_empty() => self.line("rec {}"),
+            Item::Rec(tys) => {
+                self.line("rec {");
+                self.indent += 1;
+                for t in tys {
+                    self.type_def(t);
+                }
+                self.indent -= 1;
+                self.line("}");
             }
             Item::Memory(m) => {
                 let l = if m.long { "L" } else { "" };
@@ -419,6 +456,18 @@ impl Printer {
                 ),
                 0,
             ),
+            Expr::BrOn { on, label, value } => {
+                let types = match on {
+                    BrOn::Cast(f, t) | BrOn::CastFail(f, t) => {
+                        format!("[{}, {}]", f.name(), t.name())
+                    }
+                    _ => String::new(),
+                };
+                (
+                    format!("{}{types} '{label} {}", on.word(), self.expr(value, 1)),
+                    0,
+                )
+            }
             Expr::If {
                 label,
                 cond,
@@ -533,6 +582,9 @@ fn nested_jump(b: &Block, label: &str) -> bool {
             Expr::BrIf { value, cond, .. } => {
                 in_expr(value, label, deep) || in_expr(cond, label, deep)
             }
+            Expr::BrOn {
+                label: l, value, ..
+            } => l == label || in_expr(value, label, deep),
             Expr::If {
                 cond, then, els, ..
             } => {
