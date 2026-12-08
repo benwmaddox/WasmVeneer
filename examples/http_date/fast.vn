@@ -13,14 +13,13 @@
 //   0    month table: 16 slots of [three-letter name, month 1 to 12], by a multiplicative hash of the name
 //   128  weekday table: 8 slots of [three-letter name, weekday 0 (Monday) to 6 | full name length << 8,
 //        the rest of the full name and its comma]
-//   256  (unused)
-//   272  IMF-fixdate checks: lowest and highest allowed byte for bytes 0 to 15, then for bytes 13 to 28
-//   336  where the digits come from: picks from bytes 0 to 15, then from bytes 13 to 28 (128 picks nothing)
-//   368  sixteen "0" bytes; 384 eight 16-bit 10s; 400 eight 16-bit 255s
-//   416  twelve "0" bytes and a line feed (digits to text); 432 the numbers 0 to 15
-//   448  days in each month from January (byte 448 is for month 0, which no date has), then the same for leap
-//        years at 464
-//   480  days in the year before each month (16-bit), then the same for leap years at 512
+//   256  IMF-fixdate checks: lowest and highest allowed byte for bytes 0 to 15, then for bytes 13 to 28
+//   320  where the digits come from: picks from bytes 0 to 15, then from bytes 13 to 28 (128 picks nothing)
+//   352  sixteen "0" bytes; 368 eight 16-bit 10s; 384 eight 16-bit 255s
+//   400  twelve "0" bytes and a line feed (digits to text); 416 the numbers 0 to 15
+//   432  days in each month from January (byte 432 is for month 0, which no date has), then the same for leap
+//        years at 448
+//   464  days in the year before each month (16-bit), then the same for leap years at 496
 //   655360  each year's entry (see year_entry), four bytes each, filled in as years come up
 //   1024 the input; 66560 the output; 591360 each line's time (or -2^63 for invalid), eight bytes each, for up to
 //        8000 lines at a time
@@ -44,28 +43,26 @@ data mem[0] =
   "\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff" +
   "Wed\00\02\09\00\00nesday,\00" +
   "Tue\00\01\07\00\00sday,\00\00\00" +
-  // at 256: (unused)
-  "\00\1f\1c\1f\1e\1f\1e\1f\1f\1e\1f\1e\1f\00\00\00" +
-  // at 272: IMF-fixdate bytes 0 to 15, lowest allowed then highest allowed
+  // at 256: IMF-fixdate bytes 0 to 15, lowest allowed then highest allowed
   "AAA, 00 AAA 0000" +
   "zzz, 39 zzz 9999" +
-  // at 304: IMF-fixdate bytes 13 to 28, lowest allowed then highest allowed
+  // at 288: IMF-fixdate bytes 13 to 28, lowest allowed then highest allowed
   "000 00:00:00 GMT" +
   "999 29:59:59 GMT" +
-  // at 336: where the digits come from in bytes 0 to 15, then in bytes 13 to 28 (80 picks nothing)
+  // at 320: where the digits come from in bytes 0 to 15, then in bytes 13 to 28 (80 picks nothing)
   "\05\06\0c\0d\0e\0f\80\80\80\80\80\80\80\80\80\80" +
   "\80\80\80\80\80\80\04\05\07\08\0a\0b\80\80\80\80" +
-  // at 368: sixteen "0" bytes, eight 16-bit 10s, eight 16-bit 255s
+  // at 352: sixteen "0" bytes, eight 16-bit 10s, eight 16-bit 255s
   "0000000000000000" +
   "\0a\00\0a\00\0a\00\0a\00\0a\00\0a\00\0a\00\0a\00" +
   "\ff\00\ff\00\ff\00\ff\00\ff\00\ff\00\ff\00\ff\00" +
-  // at 416: twelve "0" bytes and a line feed (digits to text), then the numbers 0 to 15
+  // at 400: twelve "0" bytes and a line feed (digits to text), then the numbers 0 to 15
   "000000000000\0a\00\00\00" +
   "\00\01\02\03\04\05\06\07\08\09\0a\0b\0c\0d\0e\0f" +
-  // at 448: days in each month from January (month 0 first), then for leap years
+  // at 432: days in each month from January (month 0 first), then for leap years
   "\00\1f\1c\1f\1e\1f\1e\1f\1f\1e\1f\1e\1f\00\00\00" +
   "\00\1f\1d\1f\1e\1f\1e\1f\1f\1e\1f\1e\1f\00\00\00" +
-  // at 480: days in the year before each month (16-bit), then for leap years
+  // at 464: days in the year before each month (16-bit), then for leap years
   "\00\00\00\00\1f\00;\00Z\00x\00\97\00\b5\00\d4\00\f3\00\11\010\01N\01\00\00\00\00\00\00" +
   "\00\00\00\00\1f\00<\00[\00y\00\98\00\b6\00\d5\00\f4\00\12\011\01O\01\00\00\00\00\00\00";
 
@@ -115,8 +112,8 @@ fn days_of(int year, int month, int day) : int {
   }
   // this month's row, in the leap year tables when the year is one
   int row = month + (entry & 1) * 16;
-  int days = (entry >> 1) - 1000000 + i32.load16_u[offset=480](row * 2) + day - 1;
-  if (month == 0) | (day < 1) | (day > i32.load8_u[offset=448](row)) { days = -1000000; }
+  int days = (entry >> 1) - 1000000 + i32.load16_u[offset=464](row * 2) + day - 1;
+  if (month == 0) | (day < 1) | (day > i32.load8_u[offset=432](row)) { days = -1000000; }
   days
 }
 
@@ -142,13 +139,13 @@ export fn render(int len) : long {
         v128 front = v128.load(line);
         v128 back = v128.load[offset=13](line);
         v128 outside = v128.or(
-          v128.or(i8x16.sub_sat_u(v128.load(272), front), i8x16.sub_sat_u(front, v128.load(288))),
-          v128.or(i8x16.sub_sat_u(v128.load(304), back), i8x16.sub_sat_u(back, v128.load(320))));
+          v128.or(i8x16.sub_sat_u(v128.load(256), front), i8x16.sub_sat_u(front, v128.load(272))),
+          v128.or(i8x16.sub_sat_u(v128.load(288), back), i8x16.sub_sat_u(back, v128.load(304))));
         // the twelve digits as six pairs (day, century, year in century, hour, minute, second), each pair one
         // 16-bit lane with the tens digit in its low byte: tens * 10 + ones
-        v128 pairs = i8x16.sub(v128.or(i8x16.relaxed_swizzle(front, v128.load(336)), i8x16.relaxed_swizzle(back, v128.load(352))),
-        v128.load(368));
-        v128 numbers = i16x8.add(v128.and(i16x8.mul(pairs, v128.load(384)), v128.load(400)), i16x8.shr_u(pairs, 8));
+        v128 pairs = i8x16.sub(v128.or(i8x16.relaxed_swizzle(front, v128.load(320)), i8x16.relaxed_swizzle(back, v128.load(336))),
+        v128.load(352));
+        v128 numbers = i16x8.add(v128.and(i16x8.mul(pairs, v128.load(368)), v128.load(384)), i16x8.shr_u(pairs, 8));
         int hour = i16x8.extract_lane_u[3](numbers);
         int imf_time = hour * 3600 + i16x8.extract_lane_u[4](numbers) * 60 + i16x8.extract_lane_u[5](numbers);
         int imf_year = i16x8.extract_lane_u[1](numbers) * 100 + i16x8.extract_lane_u[2](numbers);
@@ -269,8 +266,8 @@ export fn render(int len) : long {
         v128 digits = v128.or(tens, i16x8.shl(i16x8.sub(digit_pairs, i16x8.mul(tens, i16x8.splat(10))), 8));
         // skip the leading zeros (keeping the last digit), then write the digits and a line feed at once
         int zeros = i32.ctz(i8x16.bitmask(i8x16.eq(digits, i8x16.splat(0))) ^ 4095 | 2048);
-        v128 text = i8x16.add(digits, v128.load(416));
-        v128.store(out, i8x16.relaxed_swizzle(text, i8x16.add(v128.load(432), i8x16.splat(zeros))));
+        v128 text = i8x16.add(digits, v128.load(400));
+        v128.store(out, i8x16.relaxed_swizzle(text, i8x16.add(v128.load(416), i8x16.splat(zeros))));
         out = out + 13 - zeros;
       } else {
         i64.store(out, 748839352262880873L);
