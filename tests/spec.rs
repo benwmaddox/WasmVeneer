@@ -204,7 +204,7 @@ fn spec_suite_round_trips() {
     rs.sort_by(|a, b| b.1.0.cmp(&a.1.0));
     eprintln!("\nWhy the rest fail (count, first file, reason):");
     let verbose = std::env::var("SPEC_VERBOSE").is_ok();
-    for (r, (n, file, full)) in rs.iter().take(40) {
+    for (r, (n, file, full)) in rs.iter().take(if verbose { 400 } else { 40 }) {
         eprintln!("{n:6}  {file:32}  {r}");
         if verbose && !full.is_empty() {
             eprintln!("          e.g. {full}");
