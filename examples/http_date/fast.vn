@@ -2,78 +2,220 @@
 // Each input line is an HTTP-date (RFC 9110 5.6.7); each output line is its Unix time in seconds, or `invalid`.
 // Build: wasmveneer build fast.vn --strip-names (that leaves out these names, so they cost nothing).
 //
-// Two passes over each 8000 lines: the first works out each line's time, the second writes them all as text. Each loop is then
-// short enough for the processor to work on several lines at once.
+// Two passes over each 8000 lines: the first works out each line's time, the second writes them all as text. Each
+// loop is then short enough for the processor to work on several lines at once.
 //
 // IMF-fixdate (most lines) is checked 16 bytes at a time: every byte against its lowest and highest allowed
 // value, then the digits picked out and paired. asctime and RFC 850 are checked eight bytes at a time: xor with
 // the text they should hold turns each digit into 0 to 9 and each fixed byte into 0.
 //
-// Memory:
-//   0    month table: 16 slots of [three-letter name, month 1 to 12], by a multiplicative hash of the name
-//   128  weekday table: 8 slots of [three-letter name, weekday 0 (Monday) to 6 | full name length << 8,
-//        the rest of the full name and its comma]
-//   256  IMF-fixdate checks: lowest and highest allowed byte for bytes 0 to 15, then for bytes 13 to 28
-//   320  where the digits come from: picks from bytes 0 to 15, then from bytes 13 to 28 (128 picks nothing)
-//   352  sixteen "0" bytes; 368 eight 16-bit 10s; 384 eight 16-bit 255s
-//   400  twelve "0" bytes and a line feed (digits to text); 416 the numbers 0 to 15
-//   432  days in each month from January (byte 432 is for month 0, which no date has), then the same for leap
-//        years at 448
-//   464  days in the year before each month (16-bit), then the same for leap years at 496
-//   655360  each year's entry (see year_entry), four bytes each, filled in as years come up
-//   1024 the input; 66560 the output; 591360 each line's time (or -2^63 for invalid), eight bytes each, for up to
-//        8000 lines at a time
+// The tables are worked out while compiling (by the `build` blocks below) and end up as data in the module.
 export memory 11, 11;
-data mem[0] =
-  // at 0: month table, 16 slots of [name, month]; FF marks an empty slot
-  "Jul\00\07\00\00\00Nov\00\0b\00\00\00" +
-  "\ff\ff\ff\ff\ff\ff\ff\ffOct\00\0a\00\00\00" +
-  "May\00\05\00\00\00Dec\00\0c\00\00\00" +
-  "Mar\00\03\00\00\00Apr\00\04\00\00\00" +
-  "\ff\ff\ff\ff\ff\ff\ff\ffSep\00\09\00\00\00" +
-  "\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff" +
-  "Jan\00\01\00\00\00Jun\00\06\00\00\00" +
-  "Feb\00\02\00\00\00Aug\00\08\00\00\00" +
-  // at 128: weekday table, 8 slots of [name, weekday | full length << 8, rest of the full name]
-  "Fri\00\04\06\00\00day,\00\00\00\00" +
-  "Mon\00\00\06\00\00day,\00\00\00\00" +
-  "Sun\00\06\06\00\00day,\00\00\00\00" +
-  "Sat\00\05\08\00\00urday,\00\00" +
-  "Thu\00\03\08\00\00rsday,\00\00" +
-  "\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff" +
-  "Wed\00\02\09\00\00nesday,\00" +
-  "Tue\00\01\07\00\00sday,\00\00\00" +
-  // at 256: IMF-fixdate bytes 0 to 15, lowest allowed then highest allowed
+
+// ---------------------------------------------------------------------------
+// Where things are in memory
+
+// Month and weekday tables, found by hashing a three-letter name: one multiply and one compare instead of a
+// search through twelve names.
+const int MONTHS = 0;          // 16 slots of 8 bytes
+const int WEEKDAYS = 128;      // 8 slots of 16 bytes
+// The IMF-fixdate range check: the lowest and highest byte allowed at each place, for bytes 0 to 15 and 13 to 28.
+const int IMF_LOWEST = 256;
+const int IMF_HIGHEST = 272;
+const int IMF_LOWEST_BACK = 288;
+const int IMF_HIGHEST_BACK = 304;
+// Which byte of bytes 0 to 15 (then 13 to 28) each digit comes from, for a swizzle that lines the digits up in pairs.
+const int DIGIT_PICKS = 320;
+const int DIGIT_PICKS_BACK = 336;
+// Vectors the loops need. V8 builds a v128 constant again on every pass of a loop (three instructions);
+// loading it from memory is one, so they live here.
+const int ZEROS = 352;         // sixteen "0" bytes
+const int TENS = 368;          // eight 16-bit 10s
+const int LOW_BYTES = 384;     // eight 16-bit 255s
+const int TEXT_ZEROS = 400;    // twelve "0" bytes and a line feed: adding the digits makes their text
+const int LANE_NUMBERS = 416;  // 0 to 15: plus a count, a swizzle that moves bytes down by that many
+// Days in each month and days in the year before each month, by month (1 to 12); rows 16 on are for leap
+// years. Two loads replace the month arithmetic, and month 0 (no month) has 0 days, so it fails the day check.
+const int DAYS_IN_MONTH = 432;
+const int DAYS_BEFORE_MONTH = 464;   // 16-bit
+// The input, the output, and the times of up to 8000 lines between the two passes.
+const int INPUT = 1024;
+const int OUTPUT = 66560;
+const int TIMES = 591360;
+// Each year's entry (see year_entry), four bytes each, worked out the first time the year comes up.
+const int YEARS = 655360;
+const int TIMES_END = YEARS;
+
+// ---------------------------------------------------------------------------
+// Values
+
+// Day counts carry this so they stay positive; a date that does not exist gets NO_DATE.
+const int DAY_BIAS = 1000000;
+const int NO_DATE = -1000000;
+// The time an invalid line gets: no date is this far back, so it can share the times table with real times.
+const long INVALID = -9223372036854775807L - 1L;
+// The three bytes of a name, when four are loaded.
+const int THREE_BYTES = 0xFFFFFF;
+// A slot no name matches: a loaded name has 0 in its fourth byte.
+const int EMPTY = 255;
+
+// A pattern is text where `d` is a digit, `.` is any byte, and any other byte must be itself. These give the
+// numbers that check eight bytes of text against a pattern at once:
+//   x = text ^ text_of(pattern)         a digit becomes 0 to 9, a fixed byte that is right becomes 0
+//   (x & shape_of(pattern)) | ((x + digits_of(pattern) * 6) & digits_of(pattern) * 16)
+//                                       is 0 only when it all fits: a byte 0 to 9 has no high bits, and adding
+//                                       6 sets bit 4 only from 10 on
+fn pattern_bytes(long pattern, int digit, int other) : long {
+  long out = 0L;
+  long k = 0L;
+  while k < 64L {
+    int b = ((pattern >> k) & 255L) as int;
+    int v = other;
+    if b == "d" { v = digit; }
+    if b == "." || b == 0 { v = 0; }
+    if other < 0 && v < 0 { v = b; }
+    out = out | ((v as long) << k);
+    k = k + 8L;
+  }
+  out
+}
+fn text_of(long pattern) : long { pattern_bytes(pattern, "0", -1) }
+fn shape_of(long pattern) : long { pattern_bytes(pattern, 0xF0, 0xFF) }
+fn digits_of(long pattern) : long { pattern_bytes(pattern, 1, 0) }
+
+// "08:49:37"
+const long TIME_TEXT = text_of("dd:dd:dd");
+const long TIME_SHAPE = shape_of("dd:dd:dd");
+const long TIME_DIGITS = digits_of("dd:dd:dd");
+// asctime's first eight bytes, "Sun Nov ": a space after each name
+const long ASCTIME_NAMES_TEXT = text_of("... ... ");
+const long ASCTIME_NAMES_SHAPE = shape_of("... ... ");
+// asctime's year, from three bytes before it: " 1994"
+const long ASCTIME_YEAR_TEXT = text_of(" dddd");
+const long ASCTIME_YEAR_SHAPE = shape_of(" dddd");
+const long ASCTIME_YEAR_DIGITS = digits_of(" dddd");
+// RFC 850's day, from its comma: ", 06-"
+const long RFC850_DAY_TEXT = text_of(", dd-");
+const long RFC850_DAY_SHAPE = shape_of(", dd-");
+const long RFC850_DAY_DIGITS = digits_of(", dd-");
+// RFC 850's year: "-94 "
+const long RFC850_YEAR_TEXT = text_of("-dd " as long);
+const long RFC850_YEAR_SHAPE = shape_of("-dd " as long);
+const long RFC850_YEAR_DIGITS = digits_of("-dd " as long);
+
+// ---------------------------------------------------------------------------
+// The tables
+
+// Where a month name goes in the month table. The multiplier is one that gives the twelve names twelve
+// different slots (the build below checks).
+fn month_slot(int name) : int { MONTHS + i32.shr_u(name * 26596, 28) * 8 }
+
+// Where a weekday name goes in the weekday table; the same idea, with 8 slots.
+fn weekday_slot(int name) : int { WEEKDAYS + i32.shr_u(name * 2522, 29) * 16 }
+
+// A month's slot: [name, month number].
+fn put_month(int name, int month) {
+  int slot = month_slot(name);
+  if i32.load8_u(slot) != EMPTY { unreachable; }   // two names in one slot: the multiplier needs changing
+  i32.store(slot, name);
+  i32.store[offset=4](slot, month);
+}
+
+// A weekday's slot: [name, weekday (0 is Monday) | full name length << 8, the rest of the full name and its
+// comma]. RFC 850 spells the weekday out, and this lets one eight-byte compare check the rest of it.
+fn put_weekday(int name, int weekday, long rest) {
+  int slot = weekday_slot(name);
+  if i32.load8_u(slot) != EMPTY { unreachable; }
+  int rest_len = 8 - (i64.clz(rest) >> 3L) as int;
+  i32.store(slot, name);
+  // the full name's length leaves out the comma
+  i32.store[offset=4](slot, weekday | (3 + rest_len - 1) << 8);
+  i64.store[offset=8](slot, rest);
+}
+
+build {
+  memory.fill(MONTHS, EMPTY, 128);
+  put_month("Jan", 1);
+  put_month("Feb", 2);
+  put_month("Mar", 3);
+  put_month("Apr", 4);
+  put_month("May", 5);
+  put_month("Jun", 6);
+  put_month("Jul", 7);
+  put_month("Aug", 8);
+  put_month("Sep", 9);
+  put_month("Oct", 10);
+  put_month("Nov", 11);
+  put_month("Dec", 12);
+  memory.fill(WEEKDAYS, EMPTY, 128);
+  put_weekday("Mon", 0, "day," as long);
+  put_weekday("Tue", 1, "sday," as long);
+  put_weekday("Wed", 2, "nesday,");
+  put_weekday("Thu", 3, "rsday,");
+  put_weekday("Fri", 4, "day," as long);
+  put_weekday("Sat", 5, "urday,");
+  put_weekday("Sun", 6, "day," as long);
+}
+
+data mem[IMF_LOWEST] =
+  // A byte outside its range makes the line invalid. The names are only checked to be letters here; their
+  // tables check them properly.
+  //        "Sun, 06 Nov 1994"   (bytes 0 to 15)
   "AAA, 00 AAA 0000" +
   "zzz, 39 zzz 9999" +
-  // at 288: IMF-fixdate bytes 13 to 28, lowest allowed then highest allowed
+  //        "994 08:49:37 GMT"   (bytes 13 to 28)
   "000 00:00:00 GMT" +
   "999 29:59:59 GMT" +
-  // at 320: where the digits come from in bytes 0 to 15, then in bytes 13 to 28 (80 picks nothing)
+  // DIGIT_PICKS: the day (bytes 5, 6) and the year (12 to 15), then, in bytes 13 to 28, the hour (4, 5), minute
+  // (7, 8) and second (10, 11). 80 picks nothing (0), so the two swizzles can be or-ed together.
   "\05\06\0c\0d\0e\0f\80\80\80\80\80\80\80\80\80\80" +
-  "\80\80\80\80\80\80\04\05\07\08\0a\0b\80\80\80\80" +
-  // at 352: sixteen "0" bytes, eight 16-bit 10s, eight 16-bit 255s
-  "0000000000000000" +
-  "\0a\00\0a\00\0a\00\0a\00\0a\00\0a\00\0a\00\0a\00" +
-  "\ff\00\ff\00\ff\00\ff\00\ff\00\ff\00\ff\00\ff\00" +
-  // at 400: twelve "0" bytes and a line feed (digits to text), then the numbers 0 to 15
-  "000000000000\0a\00\00\00" +
-  "\00\01\02\03\04\05\06\07\08\09\0a\0b\0c\0d\0e\0f" +
-  // at 432: days in each month from January (month 0 first), then for leap years
-  "\00\1f\1c\1f\1e\1f\1e\1f\1f\1e\1f\1e\1f\00\00\00" +
-  "\00\1f\1d\1f\1e\1f\1e\1f\1f\1e\1f\1e\1f\00\00\00" +
-  // at 464: days in the year before each month (16-bit), then for leap years
-  "\00\00\00\00\1f\00;\00Z\00x\00\97\00\b5\00\d4\00\f3\00\11\010\01N\01\00\00\00\00\00\00" +
-  "\00\00\00\00\1f\00<\00[\00y\00\98\00\b6\00\d5\00\f4\00\12\011\01O\01\00\00\00\00\00\00";
+  "\80\80\80\80\80\80\04\05\07\08\0a\0b\80\80\80\80";
 
-export fn input_ptr() : int { 1024 }
+build {
+  v128.store(ZEROS, i8x16.splat("0"));
+  v128.store(TENS, i16x8.splat(10));
+  v128.store(LOW_BYTES, i16x8.splat(255));
+  int lane = 0;
+  while lane < 16 {
+    i32.store8[offset=LANE_NUMBERS](lane, lane);
+    lane = lane + 1;
+  }
+}
+
+data mem[TEXT_ZEROS] = "000000000000\n";
+
+// Days in a month (1 to 12): 31 and 30 alternate from January, and again from August.
+fn month_days(int month, int leap) : int {
+  if month == 2 { 28 + leap } else { 30 + ((month ^ month >> 3) & 1) }
+}
+
+build {
+  int leap = 0;
+  while leap < 2 {
+    int before = 0;
+    int month = 1;
+    while month <= 12 {
+      int row = leap * 16 + month;
+      i32.store8[offset=DAYS_IN_MONTH](row, month_days(month, leap));
+      i32.store16[offset=DAYS_BEFORE_MONTH](row * 2, before);
+      before = before + month_days(month, leap);
+      month = month + 1;
+    }
+    leap = leap + 1;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Parsing
+
+export fn input_ptr() : int { INPUT }
 export fn input_bytes_cap() : int { 65536 }
 export fn output_bytes_cap() : int { 524288 }
 
 // The time "HH:MM:SS" at `at`, as seconds into the day; -1 when it is not a valid time.
 fn seconds_of_day(int at) : int {
-  long digits = i64.load(at) ^ 0x30303A30303A3030L;
-  long wrong = (digits & 0xF0F0FFF0F0FFF0F0L) | ((digits + 0x0606000606000606L) & 0x1010001010001010L);
+  long digits = i64.load(at) ^ TIME_TEXT;
+  long wrong = (digits & TIME_SHAPE) | ((digits + TIME_DIGITS * 6L) & TIME_DIGITS * 16L);
   int hour = ((digits & 15L) * 10L + (digits >> 8L & 15L)) as int;
   int minute = ((digits >> 24L & 15L) * 10L + (digits >> 32L & 15L)) as int;
   int second = ((digits >> 48L & 15L) * 10L + (digits >> 56L & 15L)) as int;
@@ -82,81 +224,83 @@ fn seconds_of_day(int at) : int {
 
 // The month (1 to 12) a three-letter name gives, or 0.
 fn month_of(int name) : int {
-  int slot = i32.shr_u(name * 26596, 28) * 8;
+  int slot = month_slot(name);
   int month = i32.load[offset=4](slot);
   if i32.load(slot) != name { month = 0; }
   month
 }
 
-// A year's entry in the year table: (days from 1970-01-01 to 1 January, plus 1000000 so it is positive) * 2,
-// plus 1 in a leap year. Never 0, which marks a year not yet worked out.
+// A year's entry in the year table: (days from 1970-01-01 to 1 January, plus DAY_BIAS) * 2, plus 1 in a leap
+// year. Never 0, which marks a year not yet worked out.
 fn year_entry(int year) : int {
-  // whole years before this one, moved on by 400 so every count is positive (400 years are 146097 days)
+  // whole years before this one, moved on by 400 so every count is positive (400 years are 146097 days;
+  // 719162 days run from 1 January of year 1 to 1970)
   int before = year + 399;
   int days = before * 365 + (before >> 2) - i32.div_u(before, 100) + i32.div_u(before, 400) - 146097 - 719162;
   // a leap year divides by 4, or by 16 when it divides by 100 (that is, by 400)
   int leap_mask = 3 | (i32.rem_u(year, 100) == 0) as int * 12;
-  ((days + 1000000) << 1) | (year & leap_mask == 0) as int
+  ((days + DAY_BIAS) << 1) | (year & leap_mask == 0) as int
 }
 
-// Days since 1970-01-01 of a date, or -1000000 when there is no such date (month 0, or a day outside the
-// month). The year comes from the year table at 655360, worked out the first time the year comes up.
+// Days since 1970-01-01 of a date, or NO_DATE when there is no such date (month 0, or a day outside the month).
 fn days_of(int year, int month, int day) : int {
   // a year past 9999 comes only from a line that is invalid anyway: use year 0's entry, so the table stays right
   if i32.lt_u(9999, year) { year = 0; }
-  int slot = 655360 + year * 4;
+  int slot = YEARS + year * 4;
   int entry = i32.load(slot);
   if entry == 0 {
     entry = year_entry(year);
     i32.store(slot, entry);
   }
-  // this month's row, in the leap year tables when the year is one
+  // this month's row, in the leap year rows when the year is one
   int row = month + (entry & 1) * 16;
-  int days = (entry >> 1) - 1000000 + i32.load16_u[offset=464](row * 2) + day - 1;
-  if (month == 0) | (day < 1) | (day > i32.load8_u[offset=432](row)) { days = -1000000; }
+  int days = (entry >> 1) - DAY_BIAS + i32.load16_u[offset=DAYS_BEFORE_MONTH](row * 2) + day - 1;
+  if (month == 0) | (day < 1) | (day > i32.load8_u[offset=DAYS_IN_MONTH](row)) { days = NO_DATE; }
   days
 }
 
-// True when `days` (since 1970-01-01, a Thursday) is a date and falls on `weekday` (0 is Monday).
+// True when `days` (since 1970-01-01, a Thursday) is a date and falls on `weekday` (0 is Monday). 865567 is
+// a multiple of 7 plus 3 (Thursday), large enough that the sum is never negative.
 fn on_weekday(int days, int weekday) : bool {
-  (days != -1000000) & (i32.rem_u(days + 865567, 7) == weekday)
+  (days != NO_DATE) & (i32.rem_u(days + 865567, 7) == weekday)
 }
 
 export fn render(int len) : long {
-  int input_end = 1024 + len;
-  int line = 1024;
-  int out = 66560;
+  int input_end = INPUT + len;
+  int line = INPUT;
+  int out = OUTPUT;
   while line < input_end {
-    int times = 591360;
-    while line < input_end && times < 655360 {
+    int times = TIMES;
+    while line < input_end && times < TIMES_END {
       // Most lines are IMF-fixdate. When byte 29 is a line feed (or the input ends there), try that layout first:
       // its range check allows no line feed in bytes 0 to 28, so a line that passes is exactly 29 bytes and the
       // next line starts at once.
       bool fast = false;
-      if ((i32.load8_u[offset=29](line) == 10) & (line + 30 <= input_end)) | (line + 29 == input_end) {
+      if ((i32.load8_u[offset=29](line) == "\n") & (line + 30 <= input_end)) | (line + 29 == input_end) {
         // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT", as bytes 0 to 15 and 13 to 28: every byte must lie
         // between its lowest and highest allowed value (the names are checked by their tables)
         v128 front = v128.load(line);
         v128 back = v128.load[offset=13](line);
         v128 outside = v128.or(
-          v128.or(i8x16.sub_sat_u(v128.load(256), front), i8x16.sub_sat_u(front, v128.load(272))),
-          v128.or(i8x16.sub_sat_u(v128.load(288), back), i8x16.sub_sat_u(back, v128.load(304))));
+          v128.or(i8x16.sub_sat_u(v128.load(IMF_LOWEST), front), i8x16.sub_sat_u(front, v128.load(IMF_HIGHEST))),
+          v128.or(i8x16.sub_sat_u(v128.load(IMF_LOWEST_BACK), back), i8x16.sub_sat_u(back, v128.load(IMF_HIGHEST_BACK))));
         // the twelve digits as six pairs (day, century, year in century, hour, minute, second), each pair one
         // 16-bit lane with the tens digit in its low byte: tens * 10 + ones
-        v128 pairs = i8x16.sub(v128.or(i8x16.relaxed_swizzle(front, v128.load(320)), i8x16.relaxed_swizzle(back, v128.load(336))),
-        v128.load(352));
-        v128 numbers = i16x8.add(v128.and(i16x8.mul(pairs, v128.load(368)), v128.load(384)), i16x8.shr_u(pairs, 8));
+        v128 pairs = i8x16.sub(
+          v128.or(i8x16.relaxed_swizzle(front, v128.load(DIGIT_PICKS)), i8x16.relaxed_swizzle(back, v128.load(DIGIT_PICKS_BACK))),
+          v128.load(ZEROS));
+        v128 numbers = i16x8.add(v128.and(i16x8.mul(pairs, v128.load(TENS)), v128.load(LOW_BYTES)), i16x8.shr_u(pairs, 8));
         int hour = i16x8.extract_lane_u[3](numbers);
         int imf_time = hour * 3600 + i16x8.extract_lane_u[4](numbers) * 60 + i16x8.extract_lane_u[5](numbers);
         int imf_year = i16x8.extract_lane_u[1](numbers) * 100 + i16x8.extract_lane_u[2](numbers);
-        int imf_days = days_of(imf_year, month_of(i32.load[offset=8](line) & 16777215), i16x8.extract_lane_u[0](numbers));
-        int imf_weekday_name = i32.load(line) & 16777215;
-        int imf_weekday_slot = 128 + i32.shr_u(imf_weekday_name * 2522, 29) * 16;
+        int imf_days = days_of(imf_year, month_of(i32.load[offset=8](line) & THREE_BYTES), i16x8.extract_lane_u[0](numbers));
+        int imf_weekday_name = i32.load(line) & THREE_BYTES;
+        int imf_weekday_slot = weekday_slot(imf_weekday_name);
         int imf_weekday = i32.load8_u[offset=4](imf_weekday_slot);
         if i32.load(imf_weekday_slot) != imf_weekday_name { imf_weekday = 99; }
         if !v128.any_true(outside) {
           long imf_value = (imf_days as long) * 86400L + (imf_time as long);
-          if !((hour < 24) & on_weekday(imf_days, imf_weekday)) { imf_value = -9223372036854775807L - 1L; }
+          if !((hour < 24) & on_weekday(imf_days, imf_weekday)) { imf_value = INVALID; }
           i64.store(times, imf_value);
           times = times + 8;
           line = line + 30;
@@ -165,13 +309,13 @@ export fn render(int len) : long {
       }
       if !fast {
         // otherwise find the line feed: the first in the next 32 bytes, else the first after them
-        v128 feeds = i8x16.splat(10);
+        v128 feeds = i8x16.splat("\n");
         int feed_bits = i8x16.bitmask(i8x16.eq(v128.load(line), feeds))
           | i8x16.bitmask(i8x16.eq(v128.load[offset=16](line), feeds)) << 16;
         int line_end = line + i32.ctz(feed_bits);
         if feed_bits == 0 {
           line_end = line + 32;
-          while line_end < input_end && i32.load8_u(line_end) != 10 { line_end = line_end + 1; }
+          while line_end < input_end && i32.load8_u(line_end) != "\n" { line_end = line_end + 1; }
         }
         if line_end > input_end { line_end = input_end; }
         int line_len = line_end - line;
@@ -190,15 +334,15 @@ export fn render(int len) : long {
           if line_len == 24 {
             // asctime: "Sun Nov  6 08:49:37 1994" (the day's first digit may be a space)
             long first8 = i64.load(line);
-            long year_part = (i64.load[offset=16](line) >> 24L) ^ 0x3030303020L;
-            weekday_name = (first8 as int) & 16777215;
-            month_name = ((first8 >> 32L) as int) & 16777215;
-            int day_tens = i32.load8_u[offset=8](line) - 48;
-            int day_ones = i32.load8_u[offset=9](line) - 48;
-            if day_tens == -16 { day_tens = 0; }
-            wrong = ((first8 & 0xFF000000FF000000L) ^ 0x2000000020000000L)
-              | (year_part & 0xF0F0F0F0FFL) | ((year_part + 0x0606060600L) & 0x1010101000L)
-              | ((i32.lt_u(9, day_tens) | i32.lt_u(9, day_ones) | (i32.load8_u[offset=10](line) != 32)) as long);
+            long year_part = (i64.load[offset=16](line) >> 24L) ^ ASCTIME_YEAR_TEXT;
+            weekday_name = (first8 as int) & THREE_BYTES;
+            month_name = ((first8 >> 32L) as int) & THREE_BYTES;
+            int day_tens = i32.load8_u[offset=8](line) - "0";
+            int day_ones = i32.load8_u[offset=9](line) - "0";
+            if day_tens == " " - "0" { day_tens = 0; }
+            wrong = ((first8 & ASCTIME_NAMES_SHAPE) ^ ASCTIME_NAMES_TEXT)
+              | (year_part & ASCTIME_YEAR_SHAPE) | ((year_part + ASCTIME_YEAR_DIGITS * 6L) & ASCTIME_YEAR_DIGITS * 16L)
+              | ((i32.lt_u(9, day_tens) | i32.lt_u(9, day_ones) | (i32.load8_u[offset=10](line) != " ")) as long);
             day = day_tens * 10 + day_ones;
             year = ((year_part >> 8L & 15L) * 1000L + (year_part >> 16L & 15L) * 100L + (year_part >> 24L & 15L) * 10L
               + (year_part >> 32L & 15L)) as int;
@@ -206,16 +350,16 @@ export fn render(int len) : long {
           } else if i32.lt_u(line_len - 30, 4) {
             // RFC 850: "Sunday, 06-Nov-94 08:49:37 GMT". The weekday's length varies, so this reads from the comma.
             int comma = line_end - 24;
-            weekday_name = i32.load(line) & 16777215;
+            weekday_name = i32.load(line) & THREE_BYTES;
             weekday_len = line_len - 24;
             long after_comma = i64.load(comma);
-            long day_part = after_comma ^ 0x2D3030202CL;
-            long rfc_year_part = (i64.load[offset=8](comma) & 0xFFFFFFFFL) ^ 0x2030302DL;
-            wrong = (day_part & 0xFFF0F0FFFFL) | ((day_part + 0x0006060000L) & 0x0010100000L)
-              | (rfc_year_part & 0xFFF0F0FFL) | ((rfc_year_part + 0x00060600L) & 0x00101000L)
-              | ((i32.load[offset=20](comma) ^ 0x544D4720) as long);
+            long day_part = after_comma ^ RFC850_DAY_TEXT;
+            long rfc_year_part = (i64.load[offset=8](comma) & 0xFFFFFFFFL) ^ RFC850_YEAR_TEXT;
+            wrong = (day_part & RFC850_DAY_SHAPE) | ((day_part + RFC850_DAY_DIGITS * 6L) & RFC850_DAY_DIGITS * 16L)
+              | (rfc_year_part & RFC850_YEAR_SHAPE) | ((rfc_year_part + RFC850_YEAR_DIGITS * 6L) & RFC850_YEAR_DIGITS * 16L)
+              | ((i32.load[offset=20](comma) ^ " GMT") as long);
             day = ((day_part >> 16L & 15L) * 10L + (day_part >> 24L & 15L)) as int;
-            month_name = ((after_comma >> 40L) as int) & 16777215;
+            month_name = ((after_comma >> 40L) as int) & THREE_BYTES;
             year = ((rfc_year_part >> 8L & 15L) * 10L + (rfc_year_part >> 16L & 15L)) as int + 1900;
             if year < 1970 { year = year + 100; }
             time_at = comma + 12;
@@ -223,14 +367,15 @@ export fn render(int len) : long {
           int time = seconds_of_day(time_at);
           // an RFC 850 line needs a full weekday name, longer than three letters
           if line_len != 24 && weekday_len == 3 { time = -1; }
-          int weekday_slot = 128 + i32.shr_u(weekday_name * 2522, 29) * 16;
-          int weekday_info = i32.load[offset=4](weekday_slot);
+          int name_slot = weekday_slot(weekday_name);
+          int weekday_info = i32.load[offset=4](name_slot);
           int weekday = weekday_info & 255;
-          if i32.load(weekday_slot) != weekday_name { weekday = 99; }
+          if i32.load(name_slot) != weekday_name { weekday = 99; }
           if weekday_len > 3 {
+            // the rest of the full name, after its first three letters: its length, then its bytes
             long rest_mask = (1L << ((weekday_len - 2) * 8) as long) - 1L;
             if weekday_info >> 8 != weekday_len
-              || ((i64.load[offset=3](line) ^ i64.load[offset=8](weekday_slot)) & rest_mask) != 0L {
+              || ((i64.load[offset=3](line) ^ i64.load[offset=8](name_slot)) & rest_mask) != 0L {
               weekday = 99;
             }
           }
@@ -238,20 +383,20 @@ export fn render(int len) : long {
           valid = wrong == 0L && time >= 0 && on_weekday(days, weekday);
           unix_time = (days as long) * 86400L + (time as long);
         }
-        // invalid lines get a time no date has
-        if !valid { unix_time = -9223372036854775807L - 1L; }
+        if !valid { unix_time = INVALID; }
         i64.store(times, unix_time);
         times = times + 8;
         line = line_end + 1;
       }
     }
     // then each time as text
-    int next = 591360;
+    int next = TIMES;
     while next < times {
       long time_value = i64.load(next);
       next = next + 8;
-      if time_value != -9223372036854775807L - 1L {
-        i32.store8(out, 45);
+      if time_value != INVALID {
+        // a minus sign, kept only when the time is negative
+        i32.store8(out, "-");
         out = out + (time_value < 0L) as int;
         if time_value < 0L { time_value = 0L - time_value; }
         // the twelve digits as three groups of four: above 10^8, above 10^4, and the rest
@@ -259,21 +404,23 @@ export fn render(int len) : long {
         int low = (time_value - top * 100000000L) as int;
         int middle = i32.div_u(low, 10000);
         v128 groups = i32x4.replace_lane[2](i32x4.replace_lane[1](i32x4.replace_lane[0](v128.const[i32x4, 0, 0, 0, 0](), top as int), middle), low - middle * 10000);
-        // each group into two numbers below 100 (16-bit lanes), then each of those into two digits (bytes)
+        // each group into two numbers below 100 (16-bit lanes), then each of those into two digits (bytes);
+        // x * 5243 >> 19 is x / 100 for x below 10000, and x * 103 >> 10 is x / 10 for x below 100
         v128 hundreds = i32x4.shr_u(i32x4.mul(groups, i32x4.splat(5243)), 19);
         v128 digit_pairs = v128.or(hundreds, i32x4.shl(i32x4.sub(groups, i32x4.mul(hundreds, i32x4.splat(100))), 16));
         v128 tens = i16x8.shr_u(i16x8.mul(digit_pairs, i16x8.splat(103)), 10);
         v128 digits = v128.or(tens, i16x8.shl(i16x8.sub(digit_pairs, i16x8.mul(tens, i16x8.splat(10))), 8));
-        // skip the leading zeros (keeping the last digit), then write the digits and a line feed at once
+        // skip the leading zeros (keeping the last digit: 2048 is lane 11), then write the digits and a line feed
+        // at once
         int zeros = i32.ctz(i8x16.bitmask(i8x16.eq(digits, i8x16.splat(0))) ^ 4095 | 2048);
-        v128 text = i8x16.add(digits, v128.load(400));
-        v128.store(out, i8x16.relaxed_swizzle(text, i8x16.add(v128.load(416), i8x16.splat(zeros))));
+        v128 text = i8x16.add(digits, v128.load(TEXT_ZEROS));
+        v128.store(out, i8x16.relaxed_swizzle(text, i8x16.add(v128.load(LANE_NUMBERS), i8x16.splat(zeros))));
         out = out + 13 - zeros;
       } else {
-        i64.store(out, 748839352262880873L);
+        i64.store(out, "invalid\n");
         out = out + 8;
       }
     }
   }
-  (66560L << 32L) | ((out - 66560) as long)
+  ((OUTPUT as long) << 32L) | ((out - OUTPUT) as long)
 }

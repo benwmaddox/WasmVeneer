@@ -398,6 +398,12 @@ impl Compiler {
                     }
                 }
                 Item::DataCount => data_count = true,
+                Item::Const(_) | Item::Build(_) => {
+                    return Err(
+                        "const and build items are worked out before compiling (comptime::resolve)"
+                            .into(),
+                    );
+                }
                 Item::ModuleName(_) => {
                     module_names += 1;
                     if module_names > 1 {

@@ -334,6 +334,19 @@ pub enum Item {
     /// `custom "name";`: where the name section goes among the custom sections,
     /// when it is not first.
     NamesHere,
+    /// `const long MASK = 0xF0L;`: a named value worked out while compiling. Gone before
+    /// code is made: every use becomes the value (see `comptime`).
+    Const(Const),
+    /// `build { ... }`: code run while compiling; the memory it writes becomes data segments.
+    Build(Block),
+}
+
+/// `const int MONTHS = 0;`, or a value computed by calling functions: `const long M = mask("dd:dd");`
+#[derive(Clone, Debug, PartialEq)]
+pub struct Const {
+    pub name: String,
+    pub ty: Ty,
+    pub value: Expr,
 }
 
 /// Where an imported item comes from: `import "env" "memory" memory 1;`

@@ -5,6 +5,7 @@
 
 pub mod ast;
 pub mod compile;
+pub mod comptime;
 pub mod decompile;
 pub mod instr;
 pub mod lexer;
@@ -26,7 +27,9 @@ pub enum Mode {
 
 /// Source text to a wasm binary.
 pub fn compile_source(src: &str, mode: Mode) -> Result<Vec<u8>, String> {
-    let m = parser::parse(src)?;
+    let mut m = parser::parse(src)?;
+    // Consts and build blocks are worked out first, so the rest sees plain literals and data.
+    comptime::resolve(&mut m)?;
     // The exact compile type-checks everything, including code the optimizer
     // would remove, so errors never depend on the mode.
     let exact = compile::compile(&m)?;

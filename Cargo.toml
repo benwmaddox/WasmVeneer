@@ -10,7 +10,8 @@ wasm-encoder = { version = "0.264.0", features = ["wasmparser"] }
 wasmparser = "0.264.0"
 wasmprinter = "0.264.0"
 wat = "1.264.0"
+# Runs `const` values and `build` blocks while compiling.
+wasmi = { version = "2.0.5", features = ["simd"] }
 
 [dev-dependencies]
 wast = "264.0.0"
-wasmi = { version = "2.0.5", features = ["simd"] }

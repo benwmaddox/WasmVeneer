@@ -308,6 +308,26 @@ impl Parser {
         let named = |e: Option<Option<String>>, name: &str| {
             e.map(|e| e.unwrap_or_else(|| name.to_string()))
         };
+        if self.is_kw("const") || self.is_kw("build") {
+            if export.is_some() || import.is_some() {
+                return self.err(
+                    "a const or build block is never exported or imported: it is worked out while compiling",
+                );
+            }
+        }
+        if self.eat_kw("const") {
+            // `const long MASK = 0xF0F0L;`: a value worked out while compiling.
+            let ty = self.ty()?;
+            let name = self.ident()?;
+            self.expect_punct("=")?;
+            let value = self.expr()?;
+            self.expect_punct(";")?;
+            return Ok(Item::Const(Const { name, ty, value }));
+        }
+        if self.eat_kw("build") {
+            // `build { ... }`: code run while compiling; what it writes to memory becomes data.
+            return Ok(Item::Build(self.block()?));
+        }
         if self.eat_kw("memory") {
             let name = match self.peek() {
                 Tok::Ident(_) => self.ident()?,
@@ -1081,6 +1101,17 @@ impl Parser {
             self.next();
             return Ok(lit);
         }
+        if let Tok::Str(s) = self.peek().clone() {
+            // `"Jan"`: up to eight bytes as a number, in their order in memory (the first is lowest).
+            self.next();
+            return match string_number(&s) {
+                Some(e) => Ok(e),
+                None => self.err(format!(
+                    "a string used as a number holds 1 to 8 bytes (an int up to 4, a long up to 8); this one has {}",
+                    s.len()
+                )),
+            };
+        }
         if self.eat_punct("(") {
             let e = self.expr()?;
             if self.eat_punct(",") {
@@ -1393,6 +1424,20 @@ pub fn parse_int_text(text: &str) -> Result<i128, String> {
         .ok_or_else(|| format!("bad or too large number '{text}'"))
 }
 
+/// A string of 1 to 4 bytes as an `int`, or 5 to 8 bytes as a `long`, little-endian: the
+/// number a load of those bytes from memory gives.
+pub fn string_number(s: &[u8]) -> Option<Expr> {
+    let mut v: u64 = 0;
+    for (k, b) in s.iter().enumerate() {
+        v |= (*b as u64) << (8 * k);
+    }
+    match s.len() {
+        1..=4 => Some(Expr::Lit(LitVal::Int(v as u32 as i32 as i128), None)),
+        5..=8 => Some(Expr::Lit(LitVal::Int(v as i64 as i128), Some(Ty::Long))),
+        _ => None,
+    }
+}
+
 pub fn is_keyword(s: &str) -> bool {
     Ty::from_name(s).is_some()
         || s == "ref"
@@ -1411,6 +1456,8 @@ pub fn is_keyword(s: &str) -> bool {
                 | "start"
                 | "declare"
                 | "global"
+                | "const"
+                | "build"
                 | "mut"
                 | "if"
                 | "else"

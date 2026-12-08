@@ -149,6 +149,8 @@ impl Printer {
 
     fn item(&mut self, item: &Item) {
         match item {
+            // Never printed: decompiled modules have none, and source keeps its own text.
+            Item::Const(_) | Item::Build(_) => {}
             Item::Type(ty) => self.type_def(ty),
             Item::Rec(tys) if tys.is_empty() => self.line("rec {}"),
             Item::Rec(tys) => {

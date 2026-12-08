@@ -2,33 +2,62 @@
 // Each input line is an HTTP-date (RFC 9110 5.6.7); each output line is its Unix time in seconds, or `invalid`.
 // Build: wasmveneer build small.vn --strip-names (that leaves out these names, so they cost nothing).
 //
-// The three layouts are patterns in memory, and one loop walks the line and its pattern together.
-// In a pattern:
+// The three date layouts are patterns in memory, and one loop walks the line and its pattern together.
+// One loop plus three short patterns is much smaller than three parsers. In a pattern:
 //   0 to 4  a digit of a field: 0 day, 1 year, 2 hour, 3 minute, 4 second
 //   w       a three-letter weekday     W  a full weekday name and its comma
 //   m       a three-letter month       _  a digit, or a space (the day in asctime)
 //   other   that byte itself
-//
-// Memory:
-//   0    the patterns: RFC 850 (30 to 33 bytes long) at 0 to 22, IMF-fixdate (29) at 23 to 47,
-//        asctime (24) at 48 to 67
-//   68   18 three-letter names, three bytes each: weekdays (numbers 0 to 6), then months (7 to 18)
-//   125  the full weekday names, ten bytes each, each padded after its comma
-//   200  the five fields, four bytes each, built up digit by digit
-//   256  the input; 65792 the output
 export memory 10, 10;
-data mem[0] =
+
+// Where each pattern starts. A line's length picks its pattern: IMF-fixdate is always 29 bytes and
+// asctime 24; anything else tries RFC 850.
+const int RFC850 = 0;
+const int IMF = 23;
+const int ASCTIME = 48;
+const int PATTERNS_END = 68;
+
+// Weekday and month names, three bytes each and back to back, so one search finds either kind: the
+// name's place in the list is its number (weekdays 0 to 6, months 7 to 18).
+const int NAMES = 68;
+const int WEEKDAYS = 7;
+const int NAME_COUNT = 19;
+
+// RFC 850 spells the weekday out. After matching its first three letters through NAMES, the rest is
+// checked against the full name here; ten bytes each, so the address is a multiply.
+const int FULL_NAMES = 125;
+const int FULL_NAME_BYTES = 10;
+
+// The five fields, an int each, built up digit by digit. A pattern's digit names its field, so storing
+// a digit needs no branch on which field it belongs to.
+const int FIELDS = 200;
+const int DAY = FIELDS;
+const int YEAR = FIELDS + 4;
+const int HOUR = FIELDS + 8;
+const int MINUTE = FIELDS + 12;
+const int SECOND = FIELDS + 16;
+
+const int INPUT = 256;
+const int OUTPUT = INPUT + 65536;
+
+// Where `at` goes on a mismatch: far past any line's end. The line is invalid exactly when `at` does
+// not end on the line feed, so one compare at the end stands in for a flag checked at every step.
+const int NO_MATCH = 200000;
+
+// Day 865566 is 1970-01-01 when days count from 1 March of the year -400 (see below).
+const int UNIX_EPOCH_DAY = 865566;
+
+data mem[RFC850] =
   // RFC 850 (30 to 33 bytes): "Sunday, 06-Nov-94 08:49:37 GMT"
   "W, 00-m-11 22:33:44 GMT" +
   // IMF-fixdate (29 bytes): "Sun, 06 Nov 1994 08:49:37 GMT"
   "w, 00 m 1111 22:33:44 GMT" +
   // asctime (24 bytes): "Sun Nov  6 08:49:37 1994"
   "w m _0 22:33:44 1111" +
-  // at 68: weekday names, numbers 0 to 6
+  // NAMES: weekdays, then months
   "MonTueWedThuFriSatSun" +
-  // at 89: month names, numbers 7 to 18
   "JanFebMarAprMayJunJulAugSepOctNovDec" +
-  // at 125: full weekday names, ten bytes each
+  // FULL_NAMES: each padded after its comma to FULL_NAME_BYTES
   "Monday,   " +
   "Tuesday,  " +
   "Wednesday," +
@@ -37,73 +66,72 @@ data mem[0] =
   "Saturday, " +
   "Sunday,   ";
 
-export fn input_ptr() : int { 256 }
+export fn input_ptr() : int { INPUT }
 export fn input_bytes_cap() : int { 65536 }
 export fn output_bytes_cap() : int { 524288 }
 
 export fn render(int len) : long {
-  int input_end = 256 + len;
-  int line = 256;
-  int out = 65792;
+  int input_end = INPUT + len;
+  int line = INPUT;
+  int out = OUTPUT;
   while line < input_end {
     // the line runs from `line` to its line feed (or the end of the input)
     int line_end = line;
-    while line_end < input_end && i32.load8_u(line_end) != 10 { line_end = line_end + 1; }
+    while line_end < input_end && i32.load8_u(line_end) != "\n" { line_end = line_end + 1; }
     int line_len = line_end - line;
 
-    // the line's length picks its pattern
-    int pattern = 0;
-    int pattern_end = 23;
-    if line_len == 29 { pattern = 23; pattern_end = 48; }
-    if line_len == 24 { pattern = 48; pattern_end = 68; }
+    int pattern = RFC850;
+    int pattern_end = IMF;
+    if line_len == 29 { pattern = IMF; pattern_end = ASCTIME; }
+    if line_len == 24 { pattern = ASCTIME; pattern_end = PATTERNS_END; }
 
-    memory.fill(200, 0, 20);
+    memory.fill(FIELDS, 0, 20);
+    // 99 is no name, so a line without one fails the checks at the end
     int weekday = 99;
     int month = 99;
-    // `at` walks the line; a mismatch moves it far past the line's end, so the line counts as invalid
     int at = line;
     while pattern < pattern_end {
       int want = i32.load8_u(pattern);
-      int digit = i32.load8_u(at) - 48;
-      if want - 48 < 10 && want >= 48 || want == 95 {
-        // a digit of a field; where `_` allows it, a space counts as 0
-        if i32.lt_u(9, digit) && (want != 95 || digit != -16) { at = 200000; break; }
-        // `_` (95) is a digit of the day: (95 - 48) % 47 is 0
-        int field = 200 + (want - 48) % 47 * 4;
+      int digit = i32.load8_u(at) - "0";
+      if want - "0" < 10 && want >= "0" || want == "_" {
+        // a digit of a field; where `_` allows it, a space counts as 0 (a space minus "0" is -16)
+        if i32.lt_u(9, digit) && (want != "_" || digit != -16) { at = NO_MATCH; break; }
+        // `_` is a digit of the day: ("_" - "0") % 47 is 0
+        int field = FIELDS + (want - "0") % 47 * 4;
         i32.store(field, i32.load(field) * 10 + (digit & 15));
         at = at + 1;
-      } else if want == 119 || want == 87 || want == 109 {
-        // a three-letter name (w, W or m): its number in the name table, or 99. A month where a weekday
-        // belongs gets 7 or more, which no weekday matches.
+      } else if want == "w" || want == "W" || want == "m" {
+        // A three-letter name: its number, or 99. The low three bytes of a load are the name; a month
+        // where a weekday belongs gets WEEKDAYS or more, which no weekday matches.
         int name_number = 99;
         int name = 0;
-        while name < 19 {
-          if (i32.load(at) ^ i32.load(68 + name * 3)) & 16777215 == 0 { name_number = name; }
+        while name < NAME_COUNT {
+          if (i32.load(at) ^ i32.load(NAMES + name * 3)) & 0xFFFFFF == 0 { name_number = name; }
           name = name + 1;
         }
         at = at + 3;
-        if want == 109 { month = name_number; } else { weekday = name_number; }
-        if want == 87 && name_number < 7 {
+        if want == "m" { month = name_number; } else { weekday = name_number; }
+        if want == "W" && name_number < WEEKDAYS {
           // the rest of the full weekday name, up to and including its comma
-          int full_name = 128 + name_number * 10;
-          while i32.load8_u(full_name) != 44 {
-            if i32.load8_u(at) != i32.load8_u(full_name) { at = 200000; break; }
+          int full_name = FULL_NAMES + 3 + name_number * FULL_NAME_BYTES;
+          while i32.load8_u(full_name) != "," {
+            if i32.load8_u(at) != i32.load8_u(full_name) { at = NO_MATCH; break; }
             at = at + 1;
             full_name = full_name + 1;
           }
         }
       } else {
-        if i32.load8_u(at) != want { at = 200000; break; }
+        if i32.load8_u(at) != want { at = NO_MATCH; break; }
         at = at + 1;
       }
       pattern = pattern + 1;
     }
 
-    int day = i32.load(200);
-    int year = i32.load(204);
-    int hour = i32.load(208);
-    int minute = i32.load(212);
-    int second = i32.load(216);
+    int day = i32.load(DAY);
+    int year = i32.load(YEAR);
+    int hour = i32.load(HOUR);
+    int minute = i32.load(MINUTE);
+    int second = i32.load(SECOND);
     // RFC 850's two-digit years mean 1970 to 2069
     if line_len > 29 {
       year = year + 1900;
@@ -122,18 +150,18 @@ export fn render(int len) : long {
     }
 
     // Count days from 1 March of year 0 - 400 (so every count is positive), with years starting in
-    // March so the leap day comes last. Day 865566 is 1970-01-01, and day 0 was a Tuesday.
+    // March so the leap day comes last. Day 0 was a Tuesday.
     int march_year = year + 400;
     int months_since_march = month - 9;
     if month < 9 { march_year = march_year - 1; months_since_march = month + 3; }
     int day_number = march_year * 365 + march_year / 4 - march_year / 100 + march_year / 400
       + (153 * months_since_march + 2) / 5 + day;
 
-    if at == line_end && month > 6 && month < 19 && day >= 1 && day <= days_in_month
+    if at == line_end && month > WEEKDAYS - 1 && month < NAME_COUNT && day >= 1 && day <= days_in_month
         && hour < 24 && minute < 60 && second < 60 && (day_number + 1) % 7 == weekday {
-      long unix_time = ((day_number - 865566) as long) * 86400L + ((hour * 3600 + minute * 60 + second) as long);
+      long unix_time = ((day_number - UNIX_EPOCH_DAY) as long) * 86400L + ((hour * 3600 + minute * 60 + second) as long);
       if unix_time < 0L {
-        i32.store8(out, 45);
+        i32.store8(out, "-");
         out = out + 1;
         unix_time = 0L - unix_time;
       }
@@ -143,18 +171,18 @@ export fn render(int len) : long {
       int digit_at = out;
       out = out + 2;
       loop 'digit {
-        i32.store8(digit_at, (unix_time % 10L) as int + 48);
+        i32.store8(digit_at, (unix_time % 10L) as int + "0");
         unix_time = unix_time / 10L;
         digit_at = digit_at - 1;
         br_if 'digit unix_time != 0L;
       }
-      i32.store8(out - 1, 10);
+      i32.store8(out - 1, "\n");
     } else {
-      // the eight bytes "invalid\n" as one number
-      i64.store(out, 748839352262880873L);
+      // all eight bytes in one store
+      i64.store(out, "invalid\n");
       out = out + 8;
     }
     line = line_end + 1;
   }
-  (65792L << 32L) | ((out - 65792) as long)
+  ((OUTPUT as long) << 32L) | ((out - OUTPUT) as long)
 }

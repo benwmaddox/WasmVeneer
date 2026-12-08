@@ -195,6 +195,39 @@ data mem[0] =
   "Mon\00" + "Tue\01";
 ```
 
+**Strings as numbers.** In code, a string of 1 to 4 bytes is an `int` and 5 to 8 bytes a `long`:
+the number a load of those bytes gives, first byte lowest. So `i32.load(p) == " GMT"` checks four
+bytes of text at once.
+
+**Consts** name a value worked out while compiling. Each use becomes the value itself, so a
+const costs nothing and fits anywhere a literal does, including `[offset=...]` and data addresses.
+A const can call functions; they run while compiling:
+
+```
+// 0xF0 where a digit goes and 0xFF elsewhere: masking with it leaves 0x30 ('0') in each digit
+fn digit_mask(long pattern) : long { ... }
+
+const int  MONTHS     = 0;                        // where the month table starts
+const long TIME_MASK  = digit_mask("dd:dd:dd");   // 0xF0F0FFF0F0FFF0F0L
+const int  TABLE_END  = MONTHS + 128;
+data mem[MONTHS] = ...;
+fn month(int p) : int { i32.load8_u[offset=MONTHS](p) }
+```
+
+**Build blocks** are code run while compiling, on the memory as the data above leaves it. What
+they change becomes data segments, so a table can be written as the loop that fills it:
+
+```
+build {
+  int month = 1;
+  while month <= 12 { i32.store8[offset=DAYS](month, days_in(month)); month = month + 1; }
+}
+```
+
+Consts and builds see only what is written above them (functions, data, earlier consts and
+builds), and may not use imports. A const is a number or a bool. A run that traps, or that
+goes on for more than two billion steps, is a compile error.
+
 **Exceptions**: a tag lists the values a throw carries. `throw[oops](x)` throws, and
 `throw_ref(e)` throws an `exnref` again. A `try_table` is a block with catch clauses, written
 before its body; each jumps to an outer label with what it carries:
@@ -220,7 +253,12 @@ instruction as written. The optimizer:
 - inlines small functions, and functions called from only one place, at their call sites;
 - folds constants: `2 * 3 + 1` becomes `7`, `if true { a } else { b }` becomes `a`
   (it never folds anything that traps at run time, such as `7 / 0`);
-- removes functions, imports, globals and memory that nothing exported can reach.
+- removes functions, imports, globals and memory that nothing exported can reach;
+- joins data segments that sit within 8 bytes of each other, when none overlap (each segment
+  costs a few bytes of its own).
+
+Small functions are inlined from the inside out: a function that calls another small one is
+judged by its size once that call is in place, so a tiny helper never makes its caller look small.
 
 `build --strip-names` leaves out the debug names section (the names of functions, locals and
 so on), so long, clear names cost nothing in the shipped module.

@@ -28,6 +28,90 @@ pub fn optimize(m: &mut Module) {
         }
     }
     shake(m);
+    join_data(m);
+}
+
+/// Joins active data segments that sit close together into one, since each segment costs a few bytes of its
+/// own. Only when every active segment has a fixed address in the same memory and none overlap: then the
+/// order they are written in does not matter, and the bytes between two of them are zero. Nothing is joined
+/// when code refers to segments (`memory.init`, `data.drop`), since that counts them.
+fn join_data(m: &mut Module) {
+    const GAP: usize = 8;
+    let mut refers = false;
+    for item in &m.items {
+        if let Item::Func(f) = item {
+            walk_func(f, &mut |n| {
+                if let Node::Expr(Expr::Op { name, .. }) = n {
+                    if name == "memory.init" || name == "data.drop" {
+                        refers = true;
+                    }
+                }
+            });
+        }
+    }
+    if refers {
+        return;
+    }
+    // (item index, memory, start, end, offset type)
+    let mut segs: Vec<(usize, String, usize, usize, Option<Ty>)> = vec![];
+    for (k, item) in m.items.iter().enumerate() {
+        let Item::Data(d) = item else { continue };
+        let Some((mem, Expr::Lit(LitVal::Int(at), s))) = &d.active else {
+            if d.active.is_some() {
+                return;
+            }
+            continue;
+        };
+        let Ok(at) = usize::try_from(*at) else { return };
+        segs.push((k, mem.clone(), at, at + d.bytes.len(), *s));
+    }
+    if segs.len() < 2 || segs.iter().any(|s| s.1 != segs[0].1) {
+        return;
+    }
+    let mut sorted = segs.clone();
+    sorted.sort_by_key(|s| s.2);
+    if sorted.windows(2).any(|w| w[1].2 < w[0].3) {
+        return;
+    }
+    // Groups of segments close enough to join, each written as one segment where its first one was.
+    let bytes_of = |k: usize, m: &Module| match &m.items[k] {
+        Item::Data(d) => d.bytes.clone(),
+        _ => unreachable!(),
+    };
+    let mut drop: HashSet<usize> = HashSet::new();
+    let mut i = 0;
+    while i < sorted.len() {
+        let mut j = i + 1;
+        while j < sorted.len() && sorted[j].2 - sorted[j - 1].3 <= GAP {
+            j += 1;
+        }
+        if j - i > 1 {
+            let start = sorted[i].2;
+            let mut bytes = vec![0u8; sorted[j - 1].3 - start];
+            for s in &sorted[i..j] {
+                bytes[s.2 - start..s.3 - start].copy_from_slice(&bytes_of(s.0, m));
+            }
+            let first = sorted[i..j].iter().map(|s| s.0).min().unwrap();
+            for s in &sorted[i..j] {
+                if s.0 != first {
+                    drop.insert(s.0);
+                }
+            }
+            if let Item::Data(d) = &mut m.items[first] {
+                d.active = Some((
+                    sorted[i].1.clone(),
+                    Expr::Lit(LitVal::Int(start as i128), sorted[i].4),
+                ));
+                d.bytes = bytes;
+            }
+        }
+        i = j;
+    }
+    let mut k = 0;
+    m.items.retain(|_| {
+        k += 1;
+        !drop.contains(&(k - 1))
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -310,6 +394,18 @@ fn try_fold(e: &Expr) -> Option<Expr> {
                 }
                 fold_int(*op, t, *x, *y)
             }
+            // Adding 0 changes nothing (in integers; in floats -0.0 + 0.0 is 0.0). This comes up when a
+            // table at address 0 is named: `TABLE + i * 8`.
+            (Expr::Lit(LitVal::Int(0), s), x)
+                if *op == BinOp::Add && LitVal::Int(0).ty(*s).is_integer() =>
+            {
+                Some(x.clone())
+            }
+            (x, Expr::Lit(LitVal::Int(0), s))
+                if matches!(op, BinOp::Add | BinOp::Sub) && LitVal::Int(0).ty(*s).is_integer() =>
+            {
+                Some(x.clone())
+            }
             _ => None,
         },
         Expr::Cast(x, to) => {
@@ -334,7 +430,7 @@ fn try_fold(e: &Expr) -> Option<Expr> {
     }
 }
 
-fn fold_expr(e: &mut Expr) {
+pub(crate) fn fold_expr(e: &mut Expr) {
     match e {
         Expr::Lit(..) | Expr::Var(_) => {}
         Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Tee(_, x) => fold_expr(x),
@@ -521,6 +617,14 @@ fn inline(m: &mut Module) {
                         || (count.get(n.as_str()) == Some(&1) && f.export.is_none()))
             })
             .map(|(n, f)| (n.clone(), (f.clone(), global_uses(f))))
+            .collect();
+        // Leaves first: a function that calls another candidate waits for a later round, so its size is
+        // judged with those calls already in place. Otherwise a small helper would make its caller look
+        // small too, and the caller would be copied into every call site.
+        let cands: HashMap<String, (Func, HashSet<String>)> = cands
+            .iter()
+            .filter(|(n, _)| graph[n].iter().all(|c| !cands.contains_key(c)))
+            .map(|(n, v)| (n.clone(), v.clone()))
             .collect();
         if cands.is_empty() {
             return;
