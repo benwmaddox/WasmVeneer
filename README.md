@@ -184,6 +184,17 @@ import "env" "log" fn log(int v);
 export "other_name" fn f() { }
 ```
 
+**Data** puts bytes in memory at a fixed address; `\xx` is a byte in hex. Strings joined with
+`+` make one, so a long table can be split into lines with comments between them:
+
+```
+data mem[0] =
+  // month table: [name, month number]
+  "Jan\01" + "Feb\02" +
+  // weekday table
+  "Mon\00" + "Tue\01";
+```
+
 **Exceptions**: a tag lists the values a throw carries. `throw[oops](x)` throws, and
 `throw_ref(e)` throws an `exnref` again. A `try_table` is a block with catch clauses, written
 before its body; each jumps to an outer label with what it carries:

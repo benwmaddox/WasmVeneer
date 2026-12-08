@@ -350,7 +350,7 @@ impl Printer {
         }
     }
 
-    /// `head "bytes";`, split into 48-byte strings on their own lines when long.
+    /// `head "bytes";`, split into 48-byte strings joined with `+`, each on its own line, when long.
     fn byte_lines(&mut self, head: &str, bytes: &[u8]) {
         let chunks: Vec<String> = if bytes.is_empty() {
             vec![quote_bytes(&[])]
@@ -364,7 +364,7 @@ impl Printer {
             self.indent += 1;
             let last = chunks.len() - 1;
             for (k, c) in chunks.iter().enumerate() {
-                self.line(&format!("{c}{}", if k == last { ";" } else { "" }));
+                self.line(&format!("{c}{}", if k == last { ";" } else { " +" }));
             }
             self.indent -= 1;
         }

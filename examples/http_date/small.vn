@@ -17,7 +17,25 @@
 //   200  the five fields, four bytes each, built up digit by digit
 //   256  the input; 65792 the output
 export memory 10, 10;
-data mem[0] = "W, 00-m-11 22:33:44 GMTw, 00 m 1111 22:33:44 GMTw m _0 22:33:44 1111MonTueWedThuFriSatSunJanFebMarAprMayJunJulAugSepOctNovDecMonday,   Tuesday,  Wednesday,Thursday, Friday,   Saturday, Sunday,   ";
+data mem[0] =
+  // RFC 850 (30 to 33 bytes): "Sunday, 06-Nov-94 08:49:37 GMT"
+  "W, 00-m-11 22:33:44 GMT" +
+  // IMF-fixdate (29 bytes): "Sun, 06 Nov 1994 08:49:37 GMT"
+  "w, 00 m 1111 22:33:44 GMT" +
+  // asctime (24 bytes): "Sun Nov  6 08:49:37 1994"
+  "w m _0 22:33:44 1111" +
+  // at 68: weekday names, numbers 0 to 6
+  "MonTueWedThuFriSatSun" +
+  // at 89: month names, numbers 7 to 18
+  "JanFebMarAprMayJunJulAugSepOctNovDec" +
+  // at 125: full weekday names, ten bytes each
+  "Monday,   " +
+  "Tuesday,  " +
+  "Wednesday," +
+  "Thursday, " +
+  "Friday,   " +
+  "Saturday, " +
+  "Sunday,   ";
 
 export fn input_ptr() : int { 256 }
 export fn input_bytes_cap() : int { 65536 }

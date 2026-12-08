@@ -248,11 +248,11 @@ fn spec_suite_round_trips() {
         full.len(),
         per_file.iter().filter(|p| p.2 > 0).count()
     );
+    std::fs::write("target/spec-failures.txt", failures.concat()).ok();
     // Raise this as phases land, so a change that loses ground fails.
     if filter.is_none() {
         assert!(same >= 2379, "spec round trips fell to {same} (was 2379)");
     }
-    std::fs::write("target/spec-failures.txt", failures.concat()).ok();
     std::fs::write(
         "target/spec-report.txt",
         per_file

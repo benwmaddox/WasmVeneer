@@ -151,10 +151,10 @@ impl Parser {
         String::from_utf8(b).or_else(|_| self.err("a name must be valid UTF-8"))
     }
 
-    /// One or more strings in a row, joined: `"abc" "def"`.
+    /// One or more strings joined with `+`: `"abc" + "def"`.
     fn byte_strings(&mut self) -> R<Vec<u8>> {
         let mut bytes = self.bytes()?;
-        while let Tok::Str(_) = self.peek() {
+        while self.eat_punct("+") {
             bytes.extend(self.bytes()?);
         }
         Ok(bytes)

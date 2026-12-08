@@ -25,7 +25,49 @@
 //   1024 the input; 66560 the output; 591360 each line's time (or -2^63 for invalid), eight bytes each, for up to
 //        8000 lines at a time
 export memory 11, 11;
-data mem[0] = "Jul\00\07\00\00\00Nov\00\0b\00\00\00\ff\ff\ff\ff\ff\ff\ff\ffOct\00\0a\00\00\00May\00\05\00\00\00Dec\00\0c\00\00\00Mar\00\03\00\00\00Apr\00\04\00\00\00\ff\ff\ff\ff\ff\ff\ff\ffSep\00\09\00\00\00\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ffJan\00\01\00\00\00Jun\00\06\00\00\00Feb\00\02\00\00\00Aug\00\08\00\00\00Fri\00\04\06\00\00day,\00\00\00\00Mon\00\00\06\00\00day,\00\00\00\00Sun\00\06\06\00\00day,\00\00\00\00Sat\00\05\08\00\00urday,\00\00Thu\00\03\08\00\00rsday,\00\00\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ffWed\00\02\09\00\00nesday,\00Tue\00\01\07\00\00sday,\00\00\00\00\1f\1c\1f\1e\1f\1e\1f\1f\1e\1f\1e\1f\00\00\00\41\41\41\2c\20\30\30\20\41\41\41\20\30\30\30\30\7a\7a\7a\2c\20\33\39\20\7a\7a\7a\20\39\39\39\39\30\30\30\20\30\30\3a\30\30\3a\30\30\20\47\4d\54\39\39\39\20\32\39\3a\35\39\3a\35\39\20\47\4d\54\05\06\0c\0d\0e\0f\80\80\80\80\80\80\80\80\80\80\80\80\80\80\80\80\04\05\07\08\0a\0b\80\80\80\80\30\30\30\30\30\30\30\30\30\30\30\30\30\30\30\30\0a\00\0a\00\0a\00\0a\00\0a\00\0a\00\0a\00\0a\00\ff\00\ff\00\ff\00\ff\00\ff\00\ff\00\ff\00\ff\00\30\30\30\30\30\30\30\30\30\30\30\30\0a\00\00\00\00\01\02\03\04\05\06\07\08\09\0a\0b\0c\0d\0e\0f\00\1f\1c\1f\1e\1f\1e\1f\1f\1e\1f\1e\1f\00\00\00\00\1f\1d\1f\1e\1f\1e\1f\1f\1e\1f\1e\1f\00\00\00\00\00\00\00\1f\00\3b\00\5a\00\78\00\97\00\b5\00\d4\00\f3\00\11\01\30\01\4e\01\00\00\00\00\00\00\00\00\00\00\1f\00\3c\00\5b\00\79\00\98\00\b6\00\d5\00\f4\00\12\01\31\01\4f\01\00\00\00\00\00\00";
+data mem[0] =
+  // at 0: month table, 16 slots of [name, month]; FF marks an empty slot
+  "Jul\00\07\00\00\00Nov\00\0b\00\00\00" +
+  "\ff\ff\ff\ff\ff\ff\ff\ffOct\00\0a\00\00\00" +
+  "May\00\05\00\00\00Dec\00\0c\00\00\00" +
+  "Mar\00\03\00\00\00Apr\00\04\00\00\00" +
+  "\ff\ff\ff\ff\ff\ff\ff\ffSep\00\09\00\00\00" +
+  "\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff" +
+  "Jan\00\01\00\00\00Jun\00\06\00\00\00" +
+  "Feb\00\02\00\00\00Aug\00\08\00\00\00" +
+  // at 128: weekday table, 8 slots of [name, weekday | full length << 8, rest of the full name]
+  "Fri\00\04\06\00\00day,\00\00\00\00" +
+  "Mon\00\00\06\00\00day,\00\00\00\00" +
+  "Sun\00\06\06\00\00day,\00\00\00\00" +
+  "Sat\00\05\08\00\00urday,\00\00" +
+  "Thu\00\03\08\00\00rsday,\00\00" +
+  "\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff" +
+  "Wed\00\02\09\00\00nesday,\00" +
+  "Tue\00\01\07\00\00sday,\00\00\00" +
+  // at 256: (unused)
+  "\00\1f\1c\1f\1e\1f\1e\1f\1f\1e\1f\1e\1f\00\00\00" +
+  // at 272: IMF-fixdate bytes 0 to 15, lowest allowed then highest allowed
+  "AAA, 00 AAA 0000" +
+  "zzz, 39 zzz 9999" +
+  // at 304: IMF-fixdate bytes 13 to 28, lowest allowed then highest allowed
+  "000 00:00:00 GMT" +
+  "999 29:59:59 GMT" +
+  // at 336: where the digits come from in bytes 0 to 15, then in bytes 13 to 28 (80 picks nothing)
+  "\05\06\0c\0d\0e\0f\80\80\80\80\80\80\80\80\80\80" +
+  "\80\80\80\80\80\80\04\05\07\08\0a\0b\80\80\80\80" +
+  // at 368: sixteen "0" bytes, eight 16-bit 10s, eight 16-bit 255s
+  "0000000000000000" +
+  "\0a\00\0a\00\0a\00\0a\00\0a\00\0a\00\0a\00\0a\00" +
+  "\ff\00\ff\00\ff\00\ff\00\ff\00\ff\00\ff\00\ff\00" +
+  // at 416: twelve "0" bytes and a line feed (digits to text), then the numbers 0 to 15
+  "000000000000\0a\00\00\00" +
+  "\00\01\02\03\04\05\06\07\08\09\0a\0b\0c\0d\0e\0f" +
+  // at 448: days in each month from January (month 0 first), then for leap years
+  "\00\1f\1c\1f\1e\1f\1e\1f\1f\1e\1f\1e\1f\00\00\00" +
+  "\00\1f\1d\1f\1e\1f\1e\1f\1f\1e\1f\1e\1f\00\00\00" +
+  // at 480: days in the year before each month (16-bit), then for leap years
+  "\00\00\00\00\1f\00;\00Z\00x\00\97\00\b5\00\d4\00\f3\00\11\010\01N\01\00\00\00\00\00\00" +
+  "\00\00\00\00\1f\00<\00[\00y\00\98\00\b6\00\d5\00\f4\00\12\011\01O\01\00\00\00\00\00\00";
 
 export fn input_ptr() : int { 1024 }
 export fn input_bytes_cap() : int { 65536 }
