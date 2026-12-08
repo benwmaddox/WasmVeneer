@@ -13,17 +13,21 @@
 //   0    month table: 16 slots of [three-letter name, month 1 to 12], by a multiplicative hash of the name
 //   128  weekday table: 8 slots of [three-letter name, weekday 0 (Monday) to 6 | full name length << 8,
 //        the rest of the full name and its comma]
-//   256  days in each month, from January (byte 256 is for month 0, which no date has)
+//   256  (unused)
 //   272  IMF-fixdate checks: lowest and highest allowed byte for bytes 0 to 15, then for bytes 13 to 28
 //   336  where the digits come from: picks from bytes 0 to 15, then from bytes 13 to 28 (128 picks nothing)
 //   368  sixteen "0" bytes; 384 eight 16-bit 10s; 400 eight 16-bit 255s
 //   416  twelve "0" bytes and a line feed (digits to text); 432 the numbers 0 to 15
-//   512  the input; 66048 the output; 591360 each line's time (or -2^63 for invalid), eight bytes each, for up to
+//   448  days in each month from January (byte 448 is for month 0, which no date has), then the same for leap
+//        years at 464
+//   480  days in the year before each month (16-bit), then the same for leap years at 512
+//   655360  each year's entry (see year_entry), four bytes each, filled in as years come up
+//   1024 the input; 66560 the output; 591360 each line's time (or -2^63 for invalid), eight bytes each, for up to
 //        8000 lines at a time
-export memory 10, 10;
-data mem[0] = "Jul\00\07\00\00\00Nov\00\0b\00\00\00\ff\ff\ff\ff\ff\ff\ff\ffOct\00\0a\00\00\00May\00\05\00\00\00Dec\00\0c\00\00\00Mar\00\03\00\00\00Apr\00\04\00\00\00\ff\ff\ff\ff\ff\ff\ff\ffSep\00\09\00\00\00\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ffJan\00\01\00\00\00Jun\00\06\00\00\00Feb\00\02\00\00\00Aug\00\08\00\00\00Fri\00\04\06\00\00day,\00\00\00\00Mon\00\00\06\00\00day,\00\00\00\00Sun\00\06\06\00\00day,\00\00\00\00Sat\00\05\08\00\00urday,\00\00Thu\00\03\08\00\00rsday,\00\00\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ffWed\00\02\09\00\00nesday,\00Tue\00\01\07\00\00sday,\00\00\00\00\1f\1c\1f\1e\1f\1e\1f\1f\1e\1f\1e\1f\00\00\00\41\41\41\2c\20\30\30\20\41\41\41\20\30\30\30\30\7a\7a\7a\2c\20\33\39\20\7a\7a\7a\20\39\39\39\39\30\30\30\20\30\30\3a\30\30\3a\30\30\20\47\4d\54\39\39\39\20\32\39\3a\35\39\3a\35\39\20\47\4d\54\05\06\0c\0d\0e\0f\80\80\80\80\80\80\80\80\80\80\80\80\80\80\80\80\04\05\07\08\0a\0b\80\80\80\80\30\30\30\30\30\30\30\30\30\30\30\30\30\30\30\30\0a\00\0a\00\0a\00\0a\00\0a\00\0a\00\0a\00\0a\00\ff\00\ff\00\ff\00\ff\00\ff\00\ff\00\ff\00\ff\00\30\30\30\30\30\30\30\30\30\30\30\30\0a\00\00\00\00\01\02\03\04\05\06\07\08\09\0a\0b\0c\0d\0e\0f";
+export memory 11, 11;
+data mem[0] = "Jul\00\07\00\00\00Nov\00\0b\00\00\00\ff\ff\ff\ff\ff\ff\ff\ffOct\00\0a\00\00\00May\00\05\00\00\00Dec\00\0c\00\00\00Mar\00\03\00\00\00Apr\00\04\00\00\00\ff\ff\ff\ff\ff\ff\ff\ffSep\00\09\00\00\00\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ffJan\00\01\00\00\00Jun\00\06\00\00\00Feb\00\02\00\00\00Aug\00\08\00\00\00Fri\00\04\06\00\00day,\00\00\00\00Mon\00\00\06\00\00day,\00\00\00\00Sun\00\06\06\00\00day,\00\00\00\00Sat\00\05\08\00\00urday,\00\00Thu\00\03\08\00\00rsday,\00\00\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ffWed\00\02\09\00\00nesday,\00Tue\00\01\07\00\00sday,\00\00\00\00\1f\1c\1f\1e\1f\1e\1f\1f\1e\1f\1e\1f\00\00\00\41\41\41\2c\20\30\30\20\41\41\41\20\30\30\30\30\7a\7a\7a\2c\20\33\39\20\7a\7a\7a\20\39\39\39\39\30\30\30\20\30\30\3a\30\30\3a\30\30\20\47\4d\54\39\39\39\20\32\39\3a\35\39\3a\35\39\20\47\4d\54\05\06\0c\0d\0e\0f\80\80\80\80\80\80\80\80\80\80\80\80\80\80\80\80\04\05\07\08\0a\0b\80\80\80\80\30\30\30\30\30\30\30\30\30\30\30\30\30\30\30\30\0a\00\0a\00\0a\00\0a\00\0a\00\0a\00\0a\00\0a\00\ff\00\ff\00\ff\00\ff\00\ff\00\ff\00\ff\00\ff\00\30\30\30\30\30\30\30\30\30\30\30\30\0a\00\00\00\00\01\02\03\04\05\06\07\08\09\0a\0b\0c\0d\0e\0f\00\1f\1c\1f\1e\1f\1e\1f\1f\1e\1f\1e\1f\00\00\00\00\1f\1d\1f\1e\1f\1e\1f\1f\1e\1f\1e\1f\00\00\00\00\00\00\00\1f\00\3b\00\5a\00\78\00\97\00\b5\00\d4\00\f3\00\11\01\30\01\4e\01\00\00\00\00\00\00\00\00\00\00\1f\00\3c\00\5b\00\79\00\98\00\b6\00\d5\00\f4\00\12\01\31\01\4f\01\00\00\00\00\00\00";
 
-export fn input_ptr() : int { 512 }
+export fn input_ptr() : int { 1024 }
 export fn input_bytes_cap() : int { 65536 }
 export fn output_bytes_cap() : int { 524288 }
 
@@ -45,18 +49,32 @@ fn month_of(int name) : int {
   month
 }
 
-// Days since 1970-01-01 of a date, or -1000000 when there is no such date (month 0, or a day outside the
-// month). Counted from 1 March of year 0 - 400, with years starting in March so the leap day comes last.
-fn days_of(int year, int month, int day) : int {
-  int days_in_month = i32.load8_u[offset=256](month);
+// A year's entry in the year table: (days from 1970-01-01 to 1 January, plus 1000000 so it is positive) * 2,
+// plus 1 in a leap year. Never 0, which marks a year not yet worked out.
+fn year_entry(int year) : int {
+  // whole years before this one, moved on by 400 so every count is positive (400 years are 146097 days)
+  int before = year + 399;
+  int days = before * 365 + (before >> 2) - i32.div_u(before, 100) + i32.div_u(before, 400) - 146097 - 719162;
+  // a leap year divides by 4, or by 16 when it divides by 100 (that is, by 400)
   int leap_mask = 3 | (i32.rem_u(year, 100) == 0) as int * 12;
-  days_in_month = days_in_month + ((month == 2) & (year & leap_mask == 0)) as int;
-  int before_march = (month < 3) as int;
-  int march_year = year + 400 - before_march;
-  int months_since_march = month - 3 + before_march * 12;
-  int days = march_year * 365 + (march_year >> 2) - i32.div_u(march_year, 100) + i32.div_u(march_year, 400)
-    + i32.div_u(153 * months_since_march + 2, 5) + day - 865566;
-  if (month == 0) | (day < 1) | (day > days_in_month) { days = -1000000; }
+  ((days + 1000000) << 1) | (year & leap_mask == 0) as int
+}
+
+// Days since 1970-01-01 of a date, or -1000000 when there is no such date (month 0, or a day outside the
+// month). The year comes from the year table at 655360, worked out the first time the year comes up.
+fn days_of(int year, int month, int day) : int {
+  // a year past 9999 comes only from a line that is invalid anyway: use year 0's entry, so the table stays right
+  if i32.lt_u(9999, year) { year = 0; }
+  int slot = 655360 + year * 4;
+  int entry = i32.load(slot);
+  if entry == 0 {
+    entry = year_entry(year);
+    i32.store(slot, entry);
+  }
+  // this month's row, in the leap year tables when the year is one
+  int row = month + (entry & 1) * 16;
+  int days = (entry >> 1) - 1000000 + i32.load16_u[offset=480](row * 2) + day - 1;
+  if (month == 0) | (day < 1) | (day > i32.load8_u[offset=448](row)) { days = -1000000; }
   days
 }
 
@@ -66,9 +84,9 @@ fn on_weekday(int days, int weekday) : bool {
 }
 
 export fn render(int len) : long {
-  int input_end = 512 + len;
-  int line = 512;
-  int out = 66048;
+  int input_end = 1024 + len;
+  int line = 1024;
+  int out = 66560;
   while line < input_end {
     int times = 591360;
     while line < input_end && times < 655360 {
@@ -218,5 +236,5 @@ export fn render(int len) : long {
       }
     }
   }
-  (66048L << 32L) | ((out - 66048) as long)
+  (66560L << 32L) | ((out - 66560) as long)
 }
