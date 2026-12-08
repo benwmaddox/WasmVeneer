@@ -116,12 +116,17 @@ fn close_data_joins() {
         wasmveneer::without_names(&a).unwrap(),
         wasmveneer::without_names(&b).unwrap()
     );
-    // overlapping segments keep their order, so they stay apart
-    let over = "export memory 1;\ndata mem[0] = \"xy\";\ndata mem[1] = \"z\";\n";
-    let o = compile_source(over, Mode::Optimize).unwrap();
-    let e = compile_source(over, Mode::Exact).unwrap();
-    assert_eq!(
-        wasmveneer::without_names(&o).unwrap(),
-        wasmveneer::without_names(&e).unwrap()
-    );
+    // Overlapping segments keep their order, and an imported memory may already hold bytes in the
+    // gaps, so both stay apart.
+    for kept in [
+        "export memory 1;\ndata mem[0] = \"xy\";\ndata mem[1] = \"z\";\n",
+        "import \"env\" \"m\" memory mem 1;\ndata mem[4] = \"ab\";\ndata mem[0] = \"xy\";\n",
+    ] {
+        let o = compile_source(kept, Mode::Optimize).unwrap();
+        let e = compile_source(kept, Mode::Exact).unwrap();
+        assert_eq!(
+            wasmveneer::without_names(&o).unwrap(),
+            wasmveneer::without_names(&e).unwrap()
+        );
+    }
 }

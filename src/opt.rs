@@ -68,6 +68,14 @@ fn join_data(m: &mut Module) {
     if segs.len() < 2 || segs.iter().any(|s| s.1 != segs[0].1) {
         return;
     }
+    // The gaps are known to be zero only in a memory the module makes itself: an imported or shared memory
+    // may already hold bytes there, and joining would write zeros over them.
+    let own = m.items.iter().any(|i| {
+        matches!(i, Item::Memory(x) if x.name == segs[0].1 && x.import.is_none() && !x.shared)
+    });
+    if !own {
+        return;
+    }
     let mut sorted = segs.clone();
     sorted.sort_by_key(|s| s.2);
     if sorted.windows(2).any(|w| w[1].2 < w[0].3) {
