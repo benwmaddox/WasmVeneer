@@ -217,6 +217,12 @@ struct Compiler {
     temps_as_locals: bool,
 }
 
+/// A block needs a function type for its params or several results; otherwise
+/// it is written with no type or one value type.
+fn needs_func_type(params: &[BlockParam], results: &[Ty]) -> bool {
+    !params.is_empty() || results.len() > 1
+}
+
 fn sig_of(params: &[Ty], results: &[Ty]) -> (Vec<Val>, Vec<Val>) {
     (
         params.iter().map(|t| t.val()).collect(),
@@ -288,12 +294,17 @@ impl Compiler {
             }
             return Ok(i);
         }
+        Ok(self.plain_type(p, r))
+    }
+
+    /// The first plain function type with this signature, added at the end when there is none.
+    fn plain_type(&mut self, p: Vec<Val>, r: Vec<Val>) -> u32 {
         if let Some(i) = self
             .types
             .iter()
             .position(|t| t.plain_func() == Some((&p, &r)))
         {
-            return Ok(i as u32);
+            return i as u32;
         }
         self.types.push(TypeInfo {
             comp: CompVal::Func(p, r),
@@ -301,7 +312,7 @@ impl Compiler {
             fin: true,
             rec: None,
         });
-        Ok((self.types.len() - 1) as u32)
+        (self.types.len() - 1) as u32
     }
 
     /// Compiles a constant expression: a global's value or a segment offset.
@@ -453,6 +464,33 @@ impl Compiler {
             let t = self.func_type(&f.name, &f.ty, &f.params, &f.results)?;
             func_sec.function(t);
             func_types.push(t);
+        }
+        // Blocks with params or several results use a function type too: after
+        // the functions' types, in the order the blocks are emitted.
+        let mut block_sigs = vec![];
+        for f in &funcs {
+            blocks_in_order(&f.body, &mut |e| {
+                if let Expr::Block {
+                    params,
+                    results,
+                    ty: None,
+                    ..
+                }
+                | Expr::Loop {
+                    params,
+                    results,
+                    ty: None,
+                    ..
+                } = e
+                    && needs_func_type(params, results)
+                {
+                    let ps: Vec<Ty> = params.iter().map(|p| p.ty).collect();
+                    block_sigs.push(sig_of(&ps, results));
+                }
+            });
+        }
+        for (p, r) in block_sigs {
+            self.plain_type(p, r);
         }
         self.mt = instr::ModTypes {
             funcs: func_types,
@@ -1089,6 +1127,22 @@ impl<'a> FnCompiler<'a> {
         })
     }
 
+    /// Registers a stack value: a `let` name or a block param.
+    fn add_temp(&mut self, n: &str, t: Ty) -> R<()> {
+        if self.vars.contains_key(n) || self.temps.contains_key(n) {
+            return self.err(format!("'{n}' is declared twice"));
+        }
+        let local = if self.m.temps_as_locals {
+            let i = (self.vars.len() + self.extra_locals.len()) as u32;
+            self.extra_locals.push(t);
+            Some(i)
+        } else {
+            None
+        };
+        self.temps.insert(n.to_string(), (t, local));
+        Ok(())
+    }
+
     /// Finds every `let` in source order and works out its type.
     fn collect_temps(&mut self, b: &Block) -> R<()> {
         for s in &b.stmts {
@@ -1109,17 +1163,7 @@ impl<'a> FnCompiler<'a> {
                         ));
                     }
                     for (n, t) in ns.iter().zip(ts) {
-                        if self.vars.contains_key(n) || self.temps.contains_key(n) {
-                            return self.err(format!("'{n}' is declared twice"));
-                        }
-                        let local = if self.m.temps_as_locals {
-                            let i = (self.vars.len() + self.extra_locals.len()) as u32;
-                            self.extra_locals.push(t);
-                            Some(i)
-                        } else {
-                            None
-                        };
-                        self.temps.insert(n.clone(), (t, local));
+                        self.add_temp(n, t)?;
                     }
                 }
                 Stmt::Expr(e) | Stmt::Assign(_, e) | Stmt::BrIf(_, e) => self.temps_in_expr(e)?,
@@ -1175,7 +1219,13 @@ impl<'a> FnCompiler<'a> {
                 }
                 Ok(())
             }
-            Expr::Block { body, .. } | Expr::Loop { body, .. } => self.collect_temps(body),
+            Expr::Block { params, body, .. } | Expr::Loop { params, body, .. } => {
+                for p in params {
+                    self.temps_in_expr(&p.init)?;
+                    self.add_temp(&p.name, p.ty)?;
+                }
+                self.collect_temps(body)
+            }
         }
     }
 
@@ -1358,7 +1408,9 @@ impl<'a> FnCompiler<'a> {
                 };
                 on.falls(v).map(Ty::Ref)
             }
-            Expr::Block { ty, .. } | Expr::Loop { ty, .. } => *ty,
+            Expr::Block { results, .. } | Expr::Loop { results, .. } => {
+                one("this block", results.clone()).or_else(|e| self.err(e))?
+            }
         })
     }
 
@@ -1682,26 +1734,89 @@ impl<'a> FnCompiler<'a> {
                 self.out.push(I::End);
                 Ok(ty)
             }
-            Expr::Block { label, ty, body } | Expr::Loop { label, ty, body } => {
-                let is_loop = matches!(e, Expr::Loop { .. });
-                self.out.push(if is_loop {
-                    I::Loop(self.block_type(*ty)?)
-                } else {
-                    I::Block(self.block_type(*ty)?)
-                });
-                let kind = if is_loop { Kind::Loop } else { Kind::Block };
-                let tys: Vec<Ty> = ty.iter().copied().collect();
-                self.frames.push(Frame {
-                    kind,
-                    label: Some(label.clone()),
-                    // A branch to a loop starts it again, carrying its params (none here).
-                    carries: if is_loop { vec![] } else { tys.clone() },
-                });
-                self.block(body, &tys)?;
-                self.frames.pop();
-                self.out.push(I::End);
-                Ok(*ty)
+            Expr::Block { .. } | Expr::Loop { .. } => {
+                let ts = self.emit_block(e)?;
+                one("this block", ts).or_else(|e| self.err(e))
             }
+        }
+    }
+
+    /// A block or loop: its params' values, then the block.
+    fn emit_block(&mut self, e: &Expr) -> R<Vec<Ty>> {
+        let (Expr::Block {
+            label,
+            params,
+            results,
+            ty,
+            body,
+        }
+        | Expr::Loop {
+            label,
+            params,
+            results,
+            ty,
+            body,
+        }) = e
+        else {
+            unreachable!("emit_block takes a block or loop")
+        };
+        let is_loop = matches!(e, Expr::Loop { .. });
+        for p in params {
+            self.emit_as(&p.init, p.ty)?;
+        }
+        let bt = self.block_type_of(label, params, results, ty)?;
+        self.out
+            .push(if is_loop { I::Loop(bt) } else { I::Block(bt) });
+        self.frames.push(Frame {
+            kind: if is_loop { Kind::Loop } else { Kind::Block },
+            label: Some(label.clone()),
+            // A branch to a loop starts it again, carrying its params.
+            carries: if is_loop {
+                params.iter().map(|p| p.ty).collect()
+            } else {
+                results.clone()
+            },
+        });
+        self.block_with(body, results, params)?;
+        self.frames.pop();
+        self.out.push(I::End);
+        Ok(results.clone())
+    }
+
+    /// The type a block is written with: none, one value type, or a function type.
+    fn block_type_of(
+        &self,
+        label: &str,
+        params: &[BlockParam],
+        results: &[Ty],
+        ty: &Option<String>,
+    ) -> R<BlockType> {
+        let ps: Vec<Ty> = params.iter().map(|p| p.ty).collect();
+        let (p, r) = sig_of(&ps, results);
+        if let Some(n) = ty {
+            let Some(&i) = self.m.spaces.get(&(Space::Type, n.clone())) else {
+                return self.err(format!("unknown type '{n}'"));
+            };
+            return match self.m.mt.func(i) {
+                Some((tp, tr)) if *tp == p && *tr == r => Ok(BlockType::FunctionType(i)),
+                Some(_) => self.err(format!(
+                    "block '{label}: its params and results do not match type {n}"
+                )),
+                None => self.err(format!("block '{label}: type {n} is not a function type")),
+            };
+        }
+        if !needs_func_type(params, results) {
+            return self.block_type(results.first().copied());
+        }
+        match self
+            .m
+            .mt
+            .defs
+            .iter()
+            .position(|t| t.plain_func() == Some((&p, &r)))
+        {
+            Some(i) => Ok(BlockType::FunctionType(i as u32)),
+            None => self.err(format!("internal error: no type for block '{label}")),
         }
     }
 
@@ -1752,6 +1867,7 @@ impl<'a> FnCompiler<'a> {
                 }
                 Ok(ts)
             }
+            Expr::Block { .. } | Expr::Loop { .. } => self.emit_block(e),
             _ => Ok(self.emit(e)?.into_iter().collect()),
         }
     }
@@ -1778,6 +1894,7 @@ impl<'a> FnCompiler<'a> {
                 Ok(op_results(name, &sig))
             }
             Expr::Tuple(es) => es.iter().map(|x| self.value_ty(x)).collect(),
+            Expr::Block { results, .. } | Expr::Loop { results, .. } => Ok(results.clone()),
             _ => Ok(self.infer(e)?.into_iter().collect()),
         }
     }
@@ -1788,7 +1905,7 @@ impl<'a> FnCompiler<'a> {
         match (v, want) {
             (None, []) => Ok(()),
             (Some(_), []) => self.err(format!("{what} takes no value")),
-            (None, ts) => self.err(format!("{what} needs a {} value", types_name(ts))),
+            (None, ts) => self.err(format!("{what} needs a value of type {}", types_name(ts))),
             (Some(e), [t]) => self.emit_as(e, *t),
             (Some(e), ts) => {
                 let got = self.infer_n(e)?;
@@ -1917,8 +2034,23 @@ impl<'a> FnCompiler<'a> {
 
     /// Emits a block's statements, then its tail as a value of type `want`.
     fn block(&mut self, b: &Block, want: &[Ty]) -> R<()> {
-        // `let` values never cross into a block or out of it.
+        self.block_with(b, want, &[])
+    }
+
+    /// The same, for a block whose params start on its stack.
+    fn block_with(&mut self, b: &Block, want: &[Ty], params: &[BlockParam]) -> R<()> {
+        // `let` values never cross into a block or out of it; params are the block's own.
         let outer = std::mem::take(&mut self.pending);
+        for p in params.iter().rev() {
+            if let Some(i) = self.temps[&p.name].1 {
+                self.out.push(I::LocalSet(i));
+            }
+        }
+        for p in params {
+            if self.temps[&p.name].1.is_none() {
+                self.pending.push(p.name.clone());
+            }
+        }
         for s in &b.stmts {
             self.checked(|c| c.stmt(s))?;
             if let Stmt::Let(ns, _) = s {
@@ -2188,7 +2320,7 @@ impl<'a> FnCompiler<'a> {
                 let def = depths.remove(0);
                 if v.is_none() && !carried.is_empty() {
                     return self.err(format!(
-                        "br_table needs a {} value: write `br_table [...] 'L value, index;`",
+                        "br_table needs a value of type {}: write `br_table [...] 'L value, index;`",
                         types_name(&carried)
                     ));
                 }

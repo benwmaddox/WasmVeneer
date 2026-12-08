@@ -1078,16 +1078,43 @@ impl Parser {
             let is_loop = self.is_kw("loop");
             self.next();
             let label = self.label()?;
-            let ty = if self.eat_punct(":") {
-                Some(self.ty()?)
+            let mut params = Vec::new();
+            if self.eat_punct("(") && !self.eat_punct(")") {
+                loop {
+                    let ty = self.ty()?;
+                    let name = self.ident()?;
+                    self.expect_punct("=")?;
+                    let init = self.expr()?;
+                    params.push(BlockParam { ty, name, init });
+                    if self.eat_punct(")") {
+                        break;
+                    }
+                    self.expect_punct(",")?;
+                }
+            }
+            let results = self.results()?;
+            let ty = if self.eat_kw("as") {
+                Some(self.ident()?)
             } else {
                 None
             };
             let body = self.block()?;
             return Ok(if is_loop {
-                Expr::Loop { label, ty, body }
+                Expr::Loop {
+                    label,
+                    params,
+                    results,
+                    ty,
+                    body,
+                }
             } else {
-                Expr::Block { label, ty, body }
+                Expr::Block {
+                    label,
+                    params,
+                    results,
+                    ty,
+                    body,
+                }
             });
         }
         match self.peek().clone() {

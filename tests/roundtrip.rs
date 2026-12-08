@@ -884,3 +884,84 @@ fn several_values_errors_are_clear() {
         assert!(e.contains(want), "{src}: got {e}");
     }
 }
+
+#[test]
+fn block_params_run_the_same_after_round_trip() {
+    let original = wat::parse_file("tests/wat/block_params.wat").unwrap();
+    let src = wasmveneer::decompile_bytes(&original).unwrap();
+    for needed in [
+        "block 'L0 (int s0 = a, int s1 = b) : (int, int) {",
+        "let s0, s1 = block 'L0 : (int, int) {",
+        "br 'L0 (x, 10);",
+        "loop 'L0 (int s0 = n) {",
+        "block 'L0 : int as one {",
+        "block 'L0 : (int, int) {",
+    ] {
+        assert!(
+            src.contains(needed),
+            "missing `{needed}` in
+{src}"
+        );
+    }
+    let again = compile(&src);
+    let opt = compile_opt(&src);
+    for wasm in [original, again, opt] {
+        let (mut s, i) = instance(&wasm);
+        assert_eq!(
+            call!(s, i, "sumdiff", (i32, i32) -> (i32, i32), (7, 2)),
+            (9, 5)
+        );
+        assert_eq!(call!(s, i, "two", (i32) -> i32, (0,)), 10);
+        assert_eq!(call!(s, i, "two", (i32) -> i32, (5,)), 3);
+        assert_eq!(call!(s, i, "sum_to", (i32) -> i32, (4,)), 10);
+        assert_eq!(call!(s, i, "named", () -> i32, ()), 7);
+        assert_eq!(call!(s, i, "pair", () -> (i32, i32), ()), (3, 4));
+    }
+}
+
+#[test]
+fn block_params_from_source() {
+    // A loop carries its counter as a param: `br 'L v` starts it again with v.
+    let src = r"
+        export fn count(int n) : int {
+          int total = 0;
+          int c = 0;
+          loop 'next (int i = n) {
+            c = i;
+            total = total + c;
+            br_if 'next c - 1 if c > 1;
+          }
+          total
+        }
+    ";
+    for wasm in [compile(src), compile_opt(src)] {
+        let (mut s, i) = instance(&wasm);
+        assert_eq!(call!(s, i, "count", (i32) -> i32, (3,)), 6);
+    }
+    let cases = [
+        (
+            "fn f() : int { block 'b (int a = 1) : int { 2 } }",
+            "'a' is never used",
+        ),
+        (
+            "fn f() : int { block 'b (int a = 1.5) : int { a } }",
+            "found double",
+        ),
+        (
+            "type t = fn(int) : int; fn f() : int { block 'b : int as t { 2 } }",
+            "do not match type t",
+        ),
+        (
+            "fn f() : int { int x = block 'b : (int, int) { (1, 2) }; x }",
+            "this block gives 2 values",
+        ),
+        (
+            "fn f() { loop 'l (int a = 1) { br 'l; } }",
+            "needs a value of type int",
+        ),
+    ];
+    for (src, want) in cases {
+        let e = compile_err(src);
+        assert!(e.contains(want), "{src}: got {e}");
+    }
+}

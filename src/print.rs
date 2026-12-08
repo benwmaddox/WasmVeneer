@@ -504,14 +504,43 @@ impl Printer {
                 }
                 (s, 0)
             }
-            Expr::Block { label, ty, body } | Expr::Loop { label, ty, body } => {
+            Expr::Block {
+                label,
+                params,
+                results: rs,
+                ty,
+                body,
+            }
+            | Expr::Loop {
+                label,
+                params,
+                results: rs,
+                ty,
+                body,
+            } => {
                 let kw = if matches!(e, Expr::Loop { .. }) {
                     "loop"
                 } else {
                     "block"
                 };
-                let t = ty.map_or(String::new(), |t| format!(" : {}", t.name()));
-                (format!("{kw} '{label}{t} {}", self.block_text(body)), 0)
+                let ps = if params.is_empty() {
+                    String::new()
+                } else {
+                    let ps: Vec<String> = params
+                        .iter()
+                        .map(|p| format!("{} {} = {}", p.ty.name(), p.name, self.expr(&p.init, 0)))
+                        .collect();
+                    format!(" ({})", ps.join(", "))
+                };
+                (
+                    format!(
+                        "{kw} '{label}{ps}{}{} {}",
+                        results(rs),
+                        type_suffix(ty),
+                        self.block_text(body)
+                    ),
+                    0,
+                )
             }
         };
         if prec < min {
@@ -610,7 +639,9 @@ fn nested_jump(b: &Block, label: &str) -> bool {
                     || in_block(then, label, deep)
                     || els.as_ref().is_some_and(|b| in_block(b, label, deep))
             }
-            Expr::Block { body, .. } | Expr::Loop { body, .. } => in_block(body, label, deep),
+            Expr::Block { params, body, .. } | Expr::Loop { params, body, .. } => {
+                params.iter().any(|p| in_expr(&p.init, label, deep)) || in_block(body, label, deep)
+            }
         }
     }
     in_block(b, label, false)

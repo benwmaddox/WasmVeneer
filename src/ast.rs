@@ -741,16 +741,33 @@ pub enum Expr {
         label: String,
         value: Box<Expr>,
     },
+    /// `block 'L (int a = x) : (int, int) as T { ... }`: params, results and
+    /// type name are all optional.
     Block {
         label: String,
-        ty: Option<Ty>,
+        params: Vec<BlockParam>,
+        results: Vec<Ty>,
+        /// The declared function type to use, when it is not the one the compiler would pick.
+        ty: Option<String>,
         body: Block,
     },
+    /// Like a block; a branch to a loop goes back to its start, carrying its params.
     Loop {
         label: String,
-        ty: Option<Ty>,
+        params: Vec<BlockParam>,
+        results: Vec<Ty>,
+        ty: Option<String>,
         body: Block,
     },
+}
+
+/// `int a = x` in a block's head: x is computed before the block, and inside it
+/// `a` is a value on the stack, used once like a `let`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockParam {
+    pub ty: Ty,
+    pub name: String,
+    pub init: Expr,
 }
 
 /// The four branches on a reference.
@@ -808,6 +825,66 @@ impl BrOn {
             BrOn::Cast(from, to) => Some(Self::minus(from, to)),
             BrOn::CastFail(_, to) => Some(to),
         }
+    }
+}
+
+/// Calls `f` on every block and loop in `b`, in the order the compiler emits
+/// their `block` and `loop` instructions: a block's params come before it.
+pub fn blocks_in_order<'a>(b: &'a Block, f: &mut dyn FnMut(&'a Expr)) {
+    fn stmt<'a>(s: &'a Stmt, f: &mut dyn FnMut(&'a Expr)) {
+        match s {
+            Stmt::Expr(e) | Stmt::Assign(_, e) | Stmt::Let(_, e) | Stmt::BrIf(_, e) => expr(e, f),
+            Stmt::Return(Some(e)) | Stmt::Br(_, Some(e)) => expr(e, f),
+            Stmt::BrTable(_, _, v, i) => {
+                if let Some(v) = v {
+                    expr(v, f);
+                }
+                expr(i, f);
+            }
+            Stmt::While { cond, body, .. } => {
+                expr(cond, f);
+                blocks_in_order(body, f);
+            }
+            _ => {}
+        }
+    }
+    fn expr<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
+        match e {
+            Expr::Lit(..) | Expr::Var(_) => {}
+            Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Tee(_, x) => expr(x, f),
+            Expr::Binary(_, a, b) => {
+                expr(a, f);
+                expr(b, f);
+            }
+            Expr::Call(_, xs) | Expr::Op { args: xs, .. } | Expr::Tuple(xs) => {
+                xs.iter().for_each(|x| expr(x, f))
+            }
+            Expr::BrIf { value, cond, .. } => {
+                expr(value, f);
+                expr(cond, f);
+            }
+            Expr::BrOn { value, .. } => expr(value, f),
+            Expr::If {
+                cond, then, els, ..
+            } => {
+                expr(cond, f);
+                blocks_in_order(then, f);
+                if let Some(b) = els {
+                    blocks_in_order(b, f);
+                }
+            }
+            Expr::Block { params, body, .. } | Expr::Loop { params, body, .. } => {
+                params.iter().for_each(|p| expr(&p.init, f));
+                f(e);
+                blocks_in_order(body, f);
+            }
+        }
+    }
+    for s in &b.stmts {
+        stmt(s, f);
+    }
+    if let Some(t) = &b.tail {
+        expr(t, f);
     }
 }
 

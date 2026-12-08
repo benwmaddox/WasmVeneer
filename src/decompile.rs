@@ -358,6 +358,7 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
         },
         names: names.clone(),
         used_types: std::cell::Cell::new(false),
+        block_types: Default::default(),
     };
     // Declared types used outside the type section mean the types must be written.
     if ctx.globals.iter().any(|g| concrete(g.1.val()))
@@ -596,14 +597,25 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
     // Type declarations, when instructions name types or the type section is
     // not the one the compiler would write from the functions alone.
     let defs = &ctx.mt.defs;
+    let block_types = ctx.block_types.borrow().clone();
+    // A block uses a function type by itself only for params or several results.
+    let block_needs = |t: u32| {
+        ctx.mt
+            .func(t)
+            .is_some_and(|(p, r)| !p.is_empty() || r.len() > 1)
+    };
     let mut default_types: Vec<(&[Val], &[Val])> = Vec::new();
-    for t in &all_func_types {
+    for t in all_func_types
+        .iter()
+        .chain(block_types.iter().filter(|t| block_needs(**t)))
+    {
         let sig = ctx.mt.func(*t).unwrap();
         if !default_types.contains(&sig) {
             default_types.push(sig);
         }
     }
     let declare = ctx.used_types.get()
+        || block_types.iter().any(|t| !block_needs(*t))
         || default_types.len() != defs.len()
         || defs
             .iter()
@@ -651,6 +663,27 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
                 f.ty = Some(name(Space::Type, t));
             }
         }
+    }
+    // Blocks name their type only when the compiler would not pick it.
+    let keep = |n: &str| {
+        declare
+            && ctx.mt.type_index(n).is_some_and(|t| {
+                !block_needs(t) || {
+                    let d = &defs[t as usize];
+                    d.plain_func()
+                        .and_then(|sig| defs.iter().position(|x| x.plain_func() == Some(sig)))
+                        != Some(t as usize)
+                }
+            })
+    };
+    for f in func_items.iter_mut() {
+        visit_exprs(&mut f.body, &mut |e| {
+            if let Expr::Block { ty, .. } | Expr::Loop { ty, .. } = e
+                && ty.as_deref().is_some_and(|n| !keep(n))
+            {
+                *ty = None;
+            }
+        });
     }
 
     let mut out = type_items;
@@ -894,6 +927,8 @@ struct Ctx {
     names: HashMap<(Space, u32), String>,
     /// Set when an instruction names a type, so the types must be declared.
     used_types: std::cell::Cell<bool>,
+    /// The function type of every block written with one, in instruction order.
+    block_types: std::cell::RefCell<Vec<u32>>,
 }
 
 impl Ctx {
@@ -919,6 +954,11 @@ struct DFrame {
     label: String,
     /// What the block gives, and what a branch to it (not a loop) carries.
     ty: Vec<Ty>,
+    /// What a block starts with on its stack, and a branch to a loop carries.
+    params: Vec<Ty>,
+    inits: Vec<BlockParam>,
+    /// The function type the block is written with, if any.
+    type_name: Option<String>,
     stmts: Vec<Stmt>,
     /// Expressions waiting to be used, each with its source type.
     stack: Vec<(Expr, Ty)>,
@@ -938,6 +978,9 @@ impl DFrame {
             kind,
             label,
             ty,
+            params: vec![],
+            inits: vec![],
+            type_name: None,
             stmts: vec![],
             stack: vec![],
             dead: false,
@@ -1234,6 +1277,30 @@ impl<'a> FnDec<'a> {
         })
     }
 
+    /// A block's params and results, and its function type when it has one.
+    fn block_sig(&self, bt: WBlockType) -> R<(Vec<Ty>, Vec<Ty>, Option<u32>)> {
+        let WBlockType::FuncType(t) = bt else {
+            return Ok((vec![], self.block_ty(bt)?, None));
+        };
+        let (p, r) = self.ctx.mt.func(t).ok_or_else(|| {
+            format!(
+                "in fn {}: a block's type is not a function type",
+                self.fname
+            )
+        })?;
+        let conv = |vs: &[Val]| -> R<Vec<Ty>> {
+            vs.iter()
+                .map(|v| {
+                    if concrete(*v) {
+                        self.ctx.used_types.set(true);
+                    }
+                    Ok(Ty::from_val(*v))
+                })
+                .collect()
+        };
+        Ok((conv(p)?, conv(r)?, Some(t)))
+    }
+
     fn block_ty(&self, bt: WBlockType) -> R<Vec<Ty>> {
         match bt {
             WBlockType::Empty => Ok(vec![]),
@@ -1305,7 +1372,7 @@ impl<'a> FnDec<'a> {
         let f = &self.frames[i];
         match f.kind {
             DK::Block | DK::If | DK::Else => Ok((f.label.clone(), f.ty.clone())),
-            DK::Loop => Ok((f.label.clone(), vec![])),
+            DK::Loop => Ok((f.label.clone(), f.params.clone())),
             DK::Func => Ok((FN_LABEL.to_string(), f.ty.clone())),
         }
     }
@@ -1377,16 +1444,41 @@ impl<'a> FnDec<'a> {
         }
         match op {
             Operator::Block { blockty } | Operator::Loop { blockty } => {
-                let ty = self.block_ty(blockty)?;
+                let (params, results, index) = self.block_sig(blockty)?;
                 let kind = if matches!(op, Operator::Loop { .. }) {
                     DK::Loop
                 } else {
                     DK::Block
                 };
                 let label = self.new_label();
-                self.frames.push(DFrame::new(kind, label, ty));
+                let vs = self.pop_n(params.len())?;
+                let mut f = DFrame::new(kind, label, results);
+                if let Some(t) = index {
+                    self.ctx.block_types.borrow_mut().push(t);
+                    f.type_name = self.ctx.names.get(&(Space::Type, t)).cloned();
+                }
+                let mut names = vec![];
+                let ptys = params.clone();
+                for ((e, t), p) in vs.into_iter().zip(&params) {
+                    let name = self.namer.fresh(&format!("s{}", self.temps.len()));
+                    self.temps.insert(name.clone());
+                    f.inits.push(BlockParam {
+                        ty: *p,
+                        name: name.clone(),
+                        init: fit(e, t, *p),
+                    });
+                    names.push(name);
+                }
+                f.params = params;
+                self.frames.push(f);
+                for (n, t) in names.into_iter().zip(ptys) {
+                    self.push(Expr::Var(n), t);
+                }
             }
             Operator::If { blockty } => {
+                if matches!(blockty, WBlockType::FuncType(_)) {
+                    return self.err("an if with params or several results is not supported yet");
+                }
                 let ty = self.block_ty(blockty)?;
                 let (c, t) = self.pop()?;
                 let mut f = DFrame::new(DK::If, String::new(), ty);
@@ -1411,19 +1503,24 @@ impl<'a> FnDec<'a> {
                     }
                     DK::Block => {
                         if f.ty.is_empty()
+                            && f.inits.is_empty()
                             && let Some(w) = try_while(&f.label, &body)
                         {
                             return self.stmt(w);
                         }
                         Expr::Block {
                             label: f.label,
-                            ty: f.ty.first().copied(),
+                            params: f.inits,
+                            results: f.ty.clone(),
+                            ty: f.type_name,
                             body,
                         }
                     }
                     DK::Loop => Expr::Loop {
                         label: f.label,
-                        ty: f.ty.first().copied(),
+                        params: f.inits,
+                        results: f.ty.clone(),
+                        ty: f.type_name,
                         body,
                     },
                     DK::If | DK::Else => {
@@ -1839,13 +1936,15 @@ fn try_while(l1: &str, body: &Block) -> Option<Stmt> {
     }
     let Stmt::Expr(Expr::Loop {
         label: l2,
+        params,
+        results,
         ty: None,
         body: lb,
     }) = &body.stmts[0]
     else {
         return None;
     };
-    if lb.tail.is_some() || lb.stmts.len() < 2 {
+    if lb.tail.is_some() || lb.stmts.len() < 2 || !params.is_empty() || !results.is_empty() {
         return None;
     }
     // The compiler emits `cond; i32.eqz; br_if`. That reads back as `!c` for a
@@ -1939,8 +2038,8 @@ fn visit(b: &mut Block, f: &mut dyn FnMut(&mut Stmt) -> bool) -> bool {
 }
 
 /// Calls `f` on every expression in `b`, nested ones included.
-fn visit_exprs(b: &mut Block, f: &mut dyn FnMut(&Expr)) {
-    fn block(b: &mut Block, f: &mut dyn FnMut(&Expr)) {
+fn visit_exprs(b: &mut Block, f: &mut dyn FnMut(&mut Expr)) {
+    fn block(b: &mut Block, f: &mut dyn FnMut(&mut Expr)) {
         for s in &mut b.stmts {
             if let Stmt::While { body, .. } = s {
                 block(body, f);
@@ -1951,7 +2050,7 @@ fn visit_exprs(b: &mut Block, f: &mut dyn FnMut(&Expr)) {
             expr(t, f);
         }
     }
-    fn expr(e: &mut Expr, f: &mut dyn FnMut(&Expr)) {
+    fn expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
         f(e);
         match e {
             Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Tee(_, x) => expr(x, f),
@@ -1976,7 +2075,10 @@ fn visit_exprs(b: &mut Block, f: &mut dyn FnMut(&Expr)) {
                     block(b, f);
                 }
             }
-            Expr::Block { body, .. } | Expr::Loop { body, .. } => block(body, f),
+            Expr::Block { params, body, .. } | Expr::Loop { params, body, .. } => {
+                params.iter_mut().for_each(|p| expr(&mut p.init, f));
+                block(body, f)
+            }
             Expr::Lit(..) | Expr::Var(_) => {}
         }
     }
@@ -2016,6 +2118,8 @@ fn visit_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Stmt) -> bool) -> bool {
         Expr::If {
             cond, then, els, ..
         } => visit_expr(cond, f) && visit(then, f) && els.as_mut().is_none_or(|b| visit(b, f)),
-        Expr::Block { body, .. } | Expr::Loop { body, .. } => visit(body, f),
+        Expr::Block { params, body, .. } | Expr::Loop { params, body, .. } => {
+            params.iter_mut().all(|p| visit_expr(&mut p.init, f)) && visit(body, f)
+        }
     }
 }

@@ -94,7 +94,10 @@ fn walk_expr<'a>(e: &'a Expr, f: &mut dyn FnMut(Node<'a>)) {
                 walk_block(b, f);
             }
         }
-        Expr::Block { body, .. } | Expr::Loop { body, .. } => walk_block(body, f),
+        Expr::Block { params, body, .. } | Expr::Loop { params, body, .. } => {
+            params.iter().for_each(|p| walk_expr(&p.init, f));
+            walk_block(body, f)
+        }
     }
 }
 
@@ -126,10 +129,14 @@ fn size(func: &Func) -> usize {
 /// True when a function keeps values on the stack with `let`; those are not inlined.
 fn has_let(func: &Func) -> bool {
     let mut found = false;
-    walk_func(func, &mut |n| {
-        if let Node::Stmt(Stmt::Let(..)) = n {
-            found = true;
+    walk_func(func, &mut |n| match n {
+        Node::Stmt(Stmt::Let(..)) => found = true,
+        Node::Expr(Expr::Block { params, .. } | Expr::Loop { params, .. })
+            if !params.is_empty() =>
+        {
+            found = true
         }
+        _ => {}
     });
     found
 }
@@ -348,7 +355,10 @@ fn fold_expr(e: &mut Expr) {
                 fold_block(b);
             }
         }
-        Expr::Block { body, .. } | Expr::Loop { body, .. } => fold_block(body),
+        Expr::Block { params, body, .. } | Expr::Loop { params, body, .. } => {
+            params.iter_mut().for_each(|p| fold_expr(&mut p.init));
+            fold_block(body)
+        }
     }
     if let Some(v) = try_fold(e) {
         *e = v;
@@ -619,8 +629,18 @@ impl Inliner<'_> {
                     self.block(b, in_loop);
                 }
             }
-            Expr::Block { body, .. } => self.block(body, in_loop),
-            Expr::Loop { body, .. } => self.block(body, true),
+            Expr::Block { params, body, .. } => {
+                params
+                    .iter_mut()
+                    .for_each(|p| self.expr(&mut p.init, in_loop));
+                self.block(body, in_loop)
+            }
+            Expr::Loop { params, body, .. } => {
+                params
+                    .iter_mut()
+                    .for_each(|p| self.expr(&mut p.init, in_loop));
+                self.block(body, true)
+            }
         }
         let Expr::Call(name, args) = e else { return };
         if *name == self.caller {
@@ -752,7 +772,9 @@ impl Inliner<'_> {
         prologue.extend(body.stmts);
         Expr::Block {
             label: ret,
-            ty: callee.results.first().copied(),
+            params: vec![],
+            results: callee.results.clone(),
+            ty: None,
             body: Block {
                 stmts: prologue,
                 tail: body.tail,
@@ -902,8 +924,22 @@ fn rename_expr(
                 rename_block(b, vars, labels, ret);
             }
         }
-        Expr::Block { label, body, .. } | Expr::Loop { label, body, .. } => {
+        Expr::Block {
+            label,
+            params,
+            body,
+            ..
+        }
+        | Expr::Loop {
+            label,
+            params,
+            body,
+            ..
+        } => {
             label_name(labels, label);
+            for p in params {
+                rename_expr(&mut p.init, vars, labels, ret);
+            }
             rename_block(body, vars, labels, ret);
         }
     }
