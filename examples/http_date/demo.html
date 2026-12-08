@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WasmVeneer parse_http_date entries</title>
+<style>
+ :root { --bg:#f7f6f2; --card:#fff; --ink:#1f2328; --muted:#5f6670; --line:#d9d6cc; --accent:#2f6f5e; --bad:#a23b2a; }
+ @media (prefers-color-scheme: dark) { :root { --bg:#16181b; --card:#1f2226; --ink:#e7e6e1; --muted:#9aa1a9; --line:#34383e; --accent:#6fc2a8; --bad:#e58a78; } }
+ * { box-sizing: border-box; }
+ body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.5 system-ui, sans-serif; }
+ main { max-width: 980px; margin: 0 auto; padding: 28px 20px 48px; }
+ h1 { font-size: 22px; margin: 0 0 4px; } p.sub { color: var(--muted); margin: 0 0 20px; }
+ .cards { display:grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin-bottom: 20px; }
+ .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
+ .card h2 { font-size:15px; margin:0 0 6px; } .num { font-variant-numeric: tabular-nums; }
+ .stat { display:flex; justify-content:space-between; color:var(--muted); font-size:13.5px; } .stat b { color:var(--ink); font-weight:600; }
+ label { font-weight:600; font-size:13.5px; display:block; margin: 6px 0; }
+ textarea { width:100%; min-height: 170px; font: 13px/1.45 ui-monospace, Consolas, monospace; background:var(--card); color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:10px; }
+ .row { display:grid; grid-template-columns: 1fr 1fr; gap: 12px; } @media (max-width: 700px) { .row { grid-template-columns: 1fr; } }
+ pre { margin:0; background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px; min-height:60px; font: 13px/1.45 ui-monospace, Consolas, monospace; overflow:auto; max-height: 260px; }
+ .inv { color: var(--bad); } button { font: inherit; font-weight:600; background:var(--accent); color:#fff; border:0; border-radius:8px; padding:8px 14px; cursor:pointer; }
+ button:disabled { opacity:.6; cursor: default; } .bar { display:flex; gap:10px; align-items:center; margin: 12px 0; flex-wrap: wrap; } .muted { color:var(--muted); font-size:13.5px; }
+ .agree { font-weight:600; } .agree.ok { color: var(--accent); } .agree.no { color: var(--bad); }
+ table { border-collapse: collapse; width:100%; font-size:14px; } td, th { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); } th { color:var(--muted); font-weight:600; }
+ td.r, th.r { text-align:right; }
+</style></head><body><main>
+<h1>parse_http_date in WasmVeneer</h1>
+<p class="sub">Two entries for calculated.world, written by hand in WasmVeneer: one for the smallest download, one for speed.
+Each line is an HTTP-date (IMF-fixdate, RFC 850 or asctime); each answer is its Unix time in seconds, or <code>invalid</code>. Nothing here is submitted.</p>
+<div class="cards">
+ <div class="card"><h2>Small</h2>
+  <div class="stat"><span>Module</span><b class="num">1,533 bytes</b></div>
+  <div class="stat"><span>Gzipped</span><b class="num">1,040 bytes</b></div>
+  <div class="stat"><span>Board record now</span><b class="num">1,266 bytes</b></div></div>
+ <div class="card"><h2>Fast</h2>
+  <div class="stat"><span>Module</span><b class="num">2,732 bytes</b></div>
+  <div class="stat"><span>Gzipped</span><b class="num">1,856 bytes</b></div>
+  <div class="stat"><span>Approach</span><b>8 bytes at a time, SIMD line search</b></div></div>
+</div>
+<label for="in">Input lines</label>
+<textarea id="in" spellcheck="false">Sun, 06 Nov 1994 08:49:37 GMT
+Sunday, 06-Nov-94 08:49:37 GMT
+Sun Nov  6 08:49:37 1994
+Thu, 01 Jan 1970 00:00:00 GMT
+Wed, 31 Dec 1969 23:59:59 GMT
+Fri, 31 Dec 9999 23:59:59 GMT
+Tue, 29 Feb 2000 12:00:00 GMT
+Mon, 29 Feb 1900 12:00:00 GMT
+Mon, 06 Nov 1994 08:49:37 GMT
+Sun, 06 Nov 1994 24:00:00 GMT
+sun, 06 nov 1994 08:49:37 gmt
+Saturday, 31-Dec-69 23:59:59 GMT</textarea>
+<div class="bar"><button id="run">Run both</button><span id="agree" class="agree"></span></div>
+<div class="row">
+ <div><label>Small</label><pre id="out-small"></pre></div>
+ <div><label>Fast</label><pre id="out-fast"></pre></div>
+</div>
+<h2 style="font-size:16px;margin:26px 0 6px">Speed in this browser</h2>
+<p class="muted">Renders 2,000 generated lines (most IMF-fixdate, some invalid) repeatedly in each module and reports the median time per pass.</p>
+<div class="bar"><button id="bench">Time them</button><span id="bstat" class="muted"></span></div>
+<table><thead><tr><th>Entry</th><th class="r">Median per pass</th><th class="r">Throughput</th></tr></thead><tbody id="btab"></tbody></table>
+</main>
+<script>
+const SRC = { small: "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", fast: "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" };
+const dec = (s) => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const mods = {};
+for (const k in SRC) mods[k] = new WebAssembly.Instance(new WebAssembly.Module(dec(SRC[k])), {}).exports;
+function render(x, bytes) {
+  new Uint8Array(x.memory.buffer).set(bytes, x.input_ptr());
+  const r = x.render(bytes.length);
+  return new Uint8Array(x.memory.buffer, Number(r >> 32n), Number(r & 0xffffffffn));
+}
+const enc = new TextEncoder(), td = new TextDecoder('latin1');
+function show(id, text) {
+  const el = document.getElementById(id); el.textContent = '';
+  for (const line of text.split('\n').slice(0, -1)) {
+    const s = document.createElement('div'); s.textContent = line;
+    if (line === 'invalid') s.className = 'inv'; el.appendChild(s);
+  }
+}
+function run() {
+  let t = document.getElementById('in').value; if (t && !t.endsWith('\n')) t += '\n';
+  const b = enc.encode(t).slice(0, 65536);
+  const outs = {};
+  for (const k in mods) { outs[k] = td.decode(render(mods[k], b)); show('out-' + k, outs[k]); }
+  const a = document.getElementById('agree');
+  a.textContent = outs.small === outs.fast ? 'Both agree on every line.' : 'They disagree.';
+  a.className = 'agree ' + (outs.small === outs.fast ? 'ok' : 'no');
+}
+document.getElementById('run').onclick = run; run();
+function corpus() {
+  const W = ['Mon','Tue','Wed','Thu','Fri','Sat','Sun'], F = ['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'];
+  const M = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  let seed = 7; const rnd = (k) => { seed = (seed * 1103515245 + 12345) >>> 0; return (seed >>> 8) % k; };
+  const p = (v, n = 2) => String(v).padStart(n, '0'); const lines = [];
+  for (let i = 0; i < 2000; i++) {
+    const ms = Date.UTC(1900 + rnd(200), rnd(12), 1 + rnd(28), rnd(24), rnd(60), rnd(60)), d = new Date(ms);
+    const wd = (d.getUTCDay() + 6) % 7, f = rnd(20);
+    let s = f < 17 ? `${W[wd]}, ${p(d.getUTCDate())} ${M[d.getUTCMonth()]} ${d.getUTCFullYear()} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())} GMT`
+      : f < 19 ? `${W[wd]} ${M[d.getUTCMonth()]} ${String(d.getUTCDate()).padStart(2, ' ')} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())} ${d.getUTCFullYear()}`
+      : `${F[wd]}, ${p(d.getUTCDate())}-${M[d.getUTCMonth()]}-${p(d.getUTCFullYear() % 100)} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())} GMT`;
+    if (rnd(20) === 0) s = s.replace('1', 'x');
+    lines.push(s);
+  }
+  return enc.encode(lines.join('\n') + '\n');
+}
+document.getElementById('bench').onclick = async () => {
+  const btn = document.getElementById('bench'), st = document.getElementById('bstat'); btn.disabled = true;
+  const b = corpus(), res = {}; for (const k in mods) res[k] = [];
+  for (let r = 0; r < 40; r++) {
+    for (const k in mods) { const t0 = performance.now(); for (let j = 0; j < 10; j++) render(mods[k], b); res[k].push((performance.now() - t0) / 10); }
+    st.textContent = `round ${r + 1} of 40`; await new Promise(q => setTimeout(q, 0));
+  }
+  const tb = document.getElementById('btab'); tb.textContent = '';
+  for (const k in res) {
+    const s = res[k].sort((x, y) => x - y), med = s[s.length >> 1];
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${k === 'small' ? 'Small' : 'Fast'}</td><td class="r num">${(med * 1000).toFixed(0)} µs</td><td class="r num">${(b.length / med / 1000).toFixed(0)} MB/s</td>`;
+    tb.appendChild(tr);
+  }
+  st.textContent = `${b.length.toLocaleString()} bytes per pass`; btn.disabled = false;
+};
+</script></body></html>

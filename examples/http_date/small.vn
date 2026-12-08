@@ -1,0 +1,122 @@
+// calculated.world parse_http_date, written small in WasmVeneer.
+// Each input line is an HTTP-date (RFC 9110 5.6.7); each output line is its Unix time in seconds, or `invalid`.
+//
+// The three layouts are patterns walked by one loop: a digit is a field (0 day, 1 year, 2 hour, 3 minute,
+// 4 second), w a weekday, W a full weekday, m a month, _ a space or a digit (asctime's day). RFC 850
+// (30 to 33 bytes) is pattern bytes 0 to 22, IMF-fixdate (29) 23 to 47, asctime (24) 48 to 67.
+// Then 18 three-letter names at 68 (weekdays 0 to 6, months 7 to 18) and full weekday names at 125.
+// Field values live at 200 (four bytes each). Input at 256, output at 65792.
+export memory 10, 10;
+data mem[0] = "W, 00-m-11 22:33:44 GMTw, 00 m 1111 22:33:44 GMTw m _0 22:33:44 1111MonTueWedThuFriSatSunJanFebMarAprMayJunJulAugSepOctNovDecMonday,   Tuesday,  Wednesday,Thursday, Friday,   Saturday, Sunday,   ";
+
+export fn input_ptr() : int { 256 }
+export fn input_bytes_cap() : int { 65536 }
+export fn output_bytes_cap() : int { 524288 }
+
+export fn render(int len) : long {
+  int end = 256 + len;
+  int a = 256;
+  int o = 65792;
+  while a < end {
+    // the line is bytes a to e (its line feed, or the end)
+    int e = a;
+    while e < end && i32.load8_u(e) != 10 { e = e + 1; }
+    int n = e - a;
+    int k = 0;
+    int pe = 23;
+    if n == 29 { k = 23; pe = 48; }
+    if n == 24 { k = 48; pe = 68; }
+    memory.fill(200, 0, 20);
+    int wd = 99;
+    int mo = 99;
+    // i walks the line; a mismatch sets it past the end, where no line ends
+    int i = a;
+    while k < pe {
+      int c = i32.load8_u(k);
+      int d = i32.load8_u(i) - 48;
+      if c - 48 < 10 && c >= 48 || c == 95 {
+        // a digit; where _ allows it, a space counts as 0
+        if i32.lt_u(9, d) && (c != 95 || d != -16) { i = 200000; break; }
+        int at = 200 + (c - 48) % 47 * 4;
+        i32.store(at, i32.load(at) * 10 + (d & 15));
+        i = i + 1;
+      } else if c == 119 || c == 87 || c == 109 {
+        // a three-letter name (a month where a weekday belongs gives 7 or more, which no date has)
+        int found = 99;
+        int q = 0;
+        while q < 19 {
+          if (i32.load(i) ^ i32.load(68 + q * 3)) & 16777215 == 0 { found = q; }
+          q = q + 1;
+        }
+        i = i + 3;
+        if c == 109 { mo = found; } else { wd = found; }
+        if c == 87 && found < 7 {
+          // the rest of the full weekday name, up to its comma (one name every 10 bytes)
+          int r = 128 + found * 10;
+          while i32.load8_u(r) != 44 {
+            if i32.load8_u(i) != i32.load8_u(r) { i = 200000; break; }
+            i = i + 1;
+            r = r + 1;
+          }
+        }
+      } else {
+        if i32.load8_u(i) != c { i = 200000; break; }
+        i = i + 1;
+      }
+      k = k + 1;
+    }
+    int day = i32.load(200);
+    int yr = i32.load(204);
+    int hh = i32.load(208);
+    int mm = i32.load(212);
+    int ss = i32.load(216);
+    // RFC 850's two-digit years are 1970 to 2069
+    if n > 29 {
+      yr = yr + 1900;
+      if yr < 1970 { yr = yr + 100; }
+    }
+    // days in the month (mo is 7 for January): 31 or 30, alternating from January and again from
+    // August; February has 29 in a year that divides by 4, or by 16 when it divides by 100
+    int mn = mo - 6;
+    int dim = 30 + ((mn ^ mn >> 3) & 1);
+    if mo == 8 {
+      dim = 28;
+      int lm = 3;
+      if yr % 100 == 0 { lm = 15; }
+      if yr & lm == 0 { dim = 29; }
+    }
+    // days counted from March, with the year moved on by 400 so every count is positive; day 865566
+    // is 1970-01-01, and day 0 was a Tuesday
+    int y = yr + 400;
+    int m = mo - 9;
+    if mo < 9 { y = y - 1; m = mo + 3; }
+    int t = y * 365 + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day;
+    if i == e && mo > 6 && mo < 19 && day >= 1 && day <= dim && hh < 24 && mm < 60 && ss < 60
+        && (t + 1) % 7 == wd {
+      long v = ((t - 865566) as long) * 86400L + ((hh * 3600 + mm * 60 + ss) as long);
+      if v < 0L {
+        i32.store8(o, 45);
+        o = o + 1;
+        v = 0L - v;
+      }
+      // count the digits, then write them from the last
+      long w = v;
+      while w > 9L { w = w / 10L; o = o + 1; }
+      int p = o;
+      o = o + 2;
+      loop 'digit {
+        i32.store8(p, (v % 10L) as int + 48);
+        v = v / 10L;
+        p = p - 1;
+        br_if 'digit v != 0L;
+      }
+      i32.store8(o - 1, 10);
+    } else {
+      // "invalid\n"
+      i64.store(o, 748839352262880873L);
+      o = o + 8;
+    }
+    a = e + 1;
+  }
+  (65792L << 32L) | ((o - 65792) as long)
+}

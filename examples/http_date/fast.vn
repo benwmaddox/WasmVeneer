@@ -1,0 +1,171 @@
+// calculated.world parse_http_date, written fast in WasmVeneer.
+// Each input line is an HTTP-date (RFC 9110 5.6.7); each output line is its Unix time in seconds, or `invalid`.
+//
+// The line length picks the layout: 29 bytes IMF-fixdate, 24 asctime, 30 to 33 RFC 850. Each layout is checked
+// eight bytes at a time: xor with the expected text turns digits into 0 to 9 and fixed bytes into 0.
+//
+// Memory: a month table at 0 (16 slots of [name, month 1 to 12], by a multiplicative hash of the three letters),
+// a weekday table at 128 (8 slots of [name, weekday 0 to 6 | full name length << 8, rest of the full name and its
+// comma]), days in each month at 256, the digit pairs "00" to "99" at 272. Input at 512, output at 66048.
+export memory 10, 10;
+data mem[0] = "Jul\00\07\00\00\00Nov\00\0b\00\00\00\ff\ff\ff\ff\ff\ff\ff\ffOct\00\0a\00\00\00May\00\05\00\00\00Dec\00\0c\00\00\00Mar\00\03\00\00\00Apr\00\04\00\00\00\ff\ff\ff\ff\ff\ff\ff\ffSep\00\09\00\00\00\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ffJan\00\01\00\00\00Jun\00\06\00\00\00Feb\00\02\00\00\00Aug\00\08\00\00\00Fri\00\04\06\00\00day,\00\00\00\00Mon\00\00\06\00\00day,\00\00\00\00Sun\00\06\06\00\00day,\00\00\00\00Sat\00\05\08\00\00urday,\00\00Thu\00\03\08\00\00rsday,\00\00\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ffWed\00\02\09\00\00nesday,\00Tue\00\01\07\00\00sday,\00\00\00\00\1f\1c\1f\1e\1f\1e\1f\1f\1e\1f\1e\1f\00\00\0000010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+export fn input_ptr() : int { 512 }
+export fn input_bytes_cap() : int { 65536 }
+export fn output_bytes_cap() : int { 524288 }
+
+// "HH:MM:SS" at p as seconds into the day, or -1.
+fn clock(int p) : int {
+  long x = i64.load(p) ^ 0x30303A30303A3030L;
+  long bad = (x & 0xF0F0FFF0F0FFF0F0L) | ((x + 0x0606000606000606L) & 0x1010001010001010L);
+  int h = ((x & 15L) * 10L + (x >> 8L & 15L)) as int;
+  int m = ((x >> 24L & 15L) * 10L + (x >> 32L & 15L)) as int;
+  int s = ((x >> 48L & 15L) * 10L + (x >> 56L & 15L)) as int;
+  if bad != 0L || h > 23 || m > 59 || s > 59 { -1 } else { h * 3600 + m * 60 + s }
+}
+
+// The eight decimal digits of r (below 100000000), one per byte, most significant first, as numbers 0 to 9.
+// Each step splits every lane in two at once: 4+4 digits, then 2+2, then 1+1, dividing by multiplying.
+fn digits8(int r) : long {
+  int hi = i32.div_u(r, 10000);
+  long x = (hi as long) | ((r - hi * 10000) as long << 32L);
+  long y = (x * 5243L >> 19L) & 0x0000007F0000007FL;
+  x = y | (x - y * 100L) << 16L;
+  y = (x * 103L >> 10L) & 0x000F000F000F000FL;
+  y | (x - y * 10L) << 8L
+}
+
+export fn render(int len) : long {
+  int end = 512 + len;
+  int a = 512;
+  int o = 66048;
+  while a < end {
+    // the line feed: the first in the next 32 bytes, else further on; the line ends there or at the end
+    v128 nl = i8x16.splat(10);
+    int found = i8x16.bitmask(i8x16.eq(v128.load(a), nl))
+      | i8x16.bitmask(i8x16.eq(v128.load[offset=16](a), nl)) << 16;
+    int e = a + i32.ctz(found);
+    if found == 0 {
+      e = a + 32;
+      while e < end && i32.load8_u(e) != 10 { e = e + 1; }
+    }
+    if e > end { e = end; }
+    int n = e - a;
+
+    long bad = 1L;
+    int wname = 0;
+    int mname = 0;
+    int day = 0;
+    int yr = 0;
+    int tp = 0;
+    int wlen = 3;
+    if n == 29 {
+      // "Sun, 06 Nov 1994 08:49:37 GMT"
+      long c1 = i64.load(a);
+      long c2 = i64.load[offset=8](a);
+      wname = (c1 as int) & 16777215;
+      long x1 = (c1 >> 24L) ^ 0x203030202CL;
+      long x2 = (c2 >> 24L) ^ 0x3030303020L;
+      bad = (x1 & 0xFFF0F0FFFFL) | ((x1 + 0x0006060000L) & 0x0010100000L)
+        | (x2 & 0xF0F0F0F0FFL) | ((x2 + 0x0606060600L) & 0x1010101000L)
+        | (((i32.load[offset=25](a) ^ 0x544D4720) | (i32.load8_u[offset=16](a) ^ 32)) as long);
+      day = ((x1 >> 16L & 15L) * 10L + (x1 >> 24L & 15L)) as int;
+      mname = (c2 as int) & 16777215;
+      yr = ((x2 >> 8L & 15L) * 1000L + (x2 >> 16L & 15L) * 100L + (x2 >> 24L & 15L) * 10L + (x2 >> 32L & 15L)) as int;
+      tp = a + 17;
+    } else if n == 24 {
+      // "Sun Nov  6 08:49:37 1994"
+      long k1 = i64.load(a);
+      long k2 = (i64.load[offset=16](a) >> 24L) ^ 0x3030303020L;
+      wname = (k1 as int) & 16777215;
+      mname = ((k1 >> 32L) as int) & 16777215;
+      int d1 = i32.load8_u[offset=8](a) - 48;
+      int d2 = i32.load8_u[offset=9](a) - 48;
+      if d1 == -16 { d1 = 0; }
+      bad = ((k1 & 0xFF000000FF000000L) ^ 0x2000000020000000L)
+        | (k2 & 0xF0F0F0F0FFL) | ((k2 + 0x0606060600L) & 0x1010101000L)
+        | ((i32.lt_u(9, d1) | i32.lt_u(9, d2) | (i32.load8_u[offset=10](a) != 32)) as long);
+      day = d1 * 10 + d2;
+      yr = ((k2 >> 8L & 15L) * 1000L + (k2 >> 16L & 15L) * 100L + (k2 >> 24L & 15L) * 10L + (k2 >> 32L & 15L)) as int;
+      tp = a + 11;
+    } else if i32.lt_u(n - 30, 4) {
+      // "Sunday, 06-Nov-94 08:49:37 GMT": b is the comma
+      int b = e - 24;
+      wname = i32.load(a) & 16777215;
+      wlen = n - 24;
+      long c = i64.load(b);
+      long x = c ^ 0x2D3030202CL;
+      long y = (i64.load[offset=8](b) & 0xFFFFFFFFL) ^ 0x2030302DL;
+      bad = (x & 0xFFF0F0FFFFL) | ((x + 0x0006060000L) & 0x0010100000L)
+        | (y & 0xFFF0F0FFL) | ((y + 0x00060600L) & 0x00101000L)
+        | ((i32.load[offset=20](b) ^ 0x544D4720) as long);
+      day = ((x >> 16L & 15L) * 10L + (x >> 24L & 15L)) as int;
+      mname = ((c >> 40L) as int) & 16777215;
+      yr = ((y >> 8L & 15L) * 10L + (y >> 16L & 15L)) as int + 1900;
+      if yr < 1970 { yr = yr + 100; }
+      tp = b + 12;
+    }
+
+    int secs = clock(tp);
+    if n != 29 && n != 24 && wlen == 3 { secs = -1; }
+
+    // the names, through their hash tables
+    int ms = i32.shr_u(mname * 26596, 28) * 8;
+    int mo = i32.load[offset=4](ms);
+    int ws = 128 + i32.shr_u(wname * 2522, 29) * 16;
+    int wv = i32.load[offset=4](ws);
+    int wd = wv & 255;
+    if i32.load(ms) != mname { mo = 0; }
+    if i32.load(ws) != wname { wd = 99; }
+    if wlen > 3 {
+      // the rest of the full weekday name and its comma
+      long mask = (1L << ((wlen - 2) * 8) as long) - 1L;
+      if wv >> 8 != wlen || ((i64.load[offset=3](a) ^ i64.load[offset=8](ws)) & mask) != 0L { wd = 99; }
+    }
+
+    // days in the month; February has 29 in a year that divides by 4, or by 16 when it divides by 100
+    int dim = i32.load8_u[offset=256](mo);
+    if mo == 2 {
+      int lm = 3;
+      if i32.rem_u(yr, 100) == 0 { lm = 15; }
+      if yr & lm == 0 { dim = 29; }
+    }
+    // days counted from March, with the year moved on by 400 so every count is positive; day 865566
+    // is 1970-01-01, and day 0 was a Tuesday
+    int yy = yr + 400;
+    int m = mo - 3;
+    if mo < 3 { yy = yy - 1; m = mo + 9; }
+    int t = yy * 365 + (yy >> 2) - i32.div_u(yy, 100) + i32.div_u(yy, 400) + i32.div_u(153 * m + 2, 5) + day;
+    if bad == 0L && mo != 0 && day >= 1 && day <= dim && secs >= 0 && i32.rem_u(t + 1, 7) == wd {
+      long v = ((t - 865566) as long) * 86400L + (secs as long);
+      // a minus sign that only counts when the value is negative
+      i32.store8(o, 45);
+      o = o + (v < 0L) as int;
+      if v < 0L { v = 0L - v; }
+      long top = i64.div_u(v, 100000000L);
+      long lo = digits8((v - top * 100000000L) as int);
+      if top == 0L {
+        // up to eight digits: skip the leading zeros (a set bit at the last digit keeps one for 0)
+        long z = i64.ctz(lo | 0x0100000000000000L) >> 3L;
+        i64.store(o, (lo + 0x3030303030303030L) >> (z << 3L));
+        o = o + 8 - z as int;
+      } else {
+        // up to four more digits in front of eight
+        long hi = digits8(top as int) >> 32L;
+        long zh = i64.ctz(hi | 0x01000000L) >> 3L;
+        i32.store(o, ((hi + 0x30303030L) >> (zh << 3L)) as int);
+        o = o + 4 - zh as int;
+        i64.store(o, lo + 0x3030303030303030L);
+        o = o + 8;
+      }
+      i32.store8(o, 10);
+      o = o + 1;
+    } else {
+      // "invalid\n"
+      i64.store(o, 748839352262880873L);
+      o = o + 8;
+    }
+    a = e + 1;
+  }
+  (66048L << 32L) | ((o - 66048) as long)
+}
