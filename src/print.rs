@@ -90,8 +90,16 @@ fn params(ps: &[Param]) -> String {
         .join(", ")
 }
 
-fn result(r: Option<Ty>) -> String {
-    r.map_or(String::new(), |t| format!(" : {}", t.name()))
+/// ` : int`, ` : (int, int)`, or nothing.
+fn results(rs: &[Ty]) -> String {
+    match rs {
+        [] => String::new(),
+        [t] => format!(" : {}", t.name()),
+        _ => format!(
+            " : ({})",
+            rs.iter().map(|t| t.name()).collect::<Vec<_>>().join(", ")
+        ),
+    }
 }
 
 fn field_ty(f: &FieldTy) -> String {
@@ -208,7 +216,7 @@ impl Printer {
                     quote(&i.field),
                     i.name,
                     params(&i.params),
-                    result(i.result),
+                    results(&i.results),
                     type_suffix(&i.ty)
                 ));
             }
@@ -218,7 +226,7 @@ impl Printer {
                     export_prefix(&f.export, &f.name),
                     f.name,
                     params(&f.params),
-                    result(f.result),
+                    results(&f.results),
                     type_suffix(&f.ty)
                 ));
                 self.indent += 1;
@@ -358,7 +366,7 @@ impl Printer {
                 if e.is_blocklike() { t } else { format!("{t};") }
             }
             Stmt::Assign(n, e) => format!("{n} = {};", self.expr(e, 0)),
-            Stmt::Let(n, e) => format!("let {n} = {};", self.expr(e, 0)),
+            Stmt::Let(n, e) => format!("let {} = {};", n.join(", "), self.expr(e, 0)),
             Stmt::While { label, cond, body } => {
                 let shown = label.as_ref().filter(|l| nested_jump(body, l));
                 let lt = shown.map_or(String::new(), |l| format!("'{l} "));
@@ -403,6 +411,16 @@ impl Printer {
             Expr::Lit(v, t) => (lit(v, *t), 12),
             Expr::Var(n) => (n.clone(), 12),
             Expr::Tee(n, x) => (format!("({n} := {})", self.expr(x, 0)), 12),
+            Expr::Tuple(es) => (
+                format!(
+                    "({})",
+                    es.iter()
+                        .map(|x| self.expr(x, 0))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                12,
+            ),
             Expr::Unary(op, x) => {
                 let s = if matches!(**x, Expr::Lit(..)) {
                     format!("({})", self.expr(x, 0))
@@ -576,7 +594,7 @@ fn nested_jump(b: &Block, label: &str) -> bool {
             Expr::Lit(..) | Expr::Var(_) => false,
             Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Tee(_, x) => in_expr(x, label, deep),
             Expr::Binary(_, a, b) => in_expr(a, label, deep) || in_expr(b, label, deep),
-            Expr::Call(_, a) | Expr::Op { args: a, .. } => {
+            Expr::Call(_, a) | Expr::Op { args: a, .. } | Expr::Tuple(a) => {
                 a.iter().any(|x| in_expr(x, label, deep))
             }
             Expr::BrIf { value, cond, .. } => {

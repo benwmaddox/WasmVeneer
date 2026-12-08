@@ -142,6 +142,17 @@ keeping dead code when an exact round trip is wanted.
 - Not yet: the sugar planned above (`Point { x: 1 }`, `p.x`, `a[i]`). The calls come first so the
   round trip stays one-to-one.
 
+## Multi-value (2026-12-08)
+
+- Step 1 done: functions and imports give several values, `fn f() : (int, int)`.
+  `(a, b)` writes them; `let q, r = f();` names them (stack values, no locals);
+  `return (a, b);`, `br 'fn (a, b);` and `br_table` carry them. The decompiler names
+  several results with `let s0, s1 = f();` and gives `f()` back when they pass straight on.
+  The optimizer does not inline functions with several results, or with tail calls.
+- Spec suite: 2344 of 2570 (91.2%), 212 files fully.
+- Next: blocks and loops with params and several results; `if` with params; `br_if` and
+  `br_on_*` with several values.
+
 ## parse_http_date leaderboard entries (2026-12-08)
 
 All seven ranked entries decompile and compile back:

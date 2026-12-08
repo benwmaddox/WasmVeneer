@@ -41,13 +41,38 @@ pub fn compile_with(m: &Module, temps_as_locals: bool) -> R<Vec<u8>> {
 }
 
 /// The source type of an instruction's result: comparisons give bool.
-fn op_result(name: &str, sig: &instr::Sig) -> R<Option<Ty>> {
+/// What an instruction gives, as source types.
+fn op_results(name: &str, sig: &instr::Sig) -> Vec<Ty> {
     match sig.results.as_slice() {
-        [] => Ok(None),
-        [v] if instr::returns_bool(name) && *v == Val::I32 => Ok(Some(Ty::Bool)),
-        [v] => Ok(Some(Ty::from_val(*v))),
-        _ => Err(format!(
-            "{name} gives more than one value, which is not supported yet"
+        [v] if instr::returns_bool(name) && *v == Val::I32 => vec![Ty::Bool],
+        vs => vs.iter().map(|v| Ty::from_val(*v)).collect(),
+    }
+}
+
+/// `int`, or `(int, int)` for several types.
+fn types_name(ts: &[Ty]) -> String {
+    match ts {
+        [t] => t.name().to_string(),
+        _ => format!(
+            "({})",
+            ts.iter().map(|t| t.name()).collect::<Vec<_>>().join(", ")
+        ),
+    }
+}
+
+const TUPLE_HERE: &str = "(a, b) gives several values; it can only be what a function or block gives, a return or br value, or what a `let a, b = ...;` names";
+
+/// The one value of an expression, or an error that says how to name several.
+fn one(what: &str, ts: Vec<Ty>) -> R<Option<Ty>> {
+    match ts.len() {
+        0 => Ok(None),
+        1 => Ok(Some(ts[0])),
+        n => Err(format!(
+            "{what} gives {n} values; name them with `let {} = ...;`",
+            (0..n)
+                .map(|k| format!("v{k}"))
+                .collect::<Vec<_>>()
+                .join(", ")
         )),
     }
 }
@@ -167,7 +192,7 @@ fn sub_type(m: &ModTypes, t: &TypeInfo) -> R<wasm_encoder::SubType> {
 struct FuncInfo {
     index: u32,
     params: Vec<Ty>,
-    result: Option<Ty>,
+    results: Vec<Ty>,
 }
 
 struct GlobalInfo {
@@ -247,12 +272,9 @@ impl Compiler {
         what: &str,
         ty: &Option<String>,
         params: &[Param],
-        result: Option<Ty>,
+        results: &[Ty],
     ) -> R<u32> {
-        let (p, r) = sig_of(
-            &params.iter().map(|p| p.ty).collect::<Vec<_>>(),
-            &result.into_iter().collect::<Vec<_>>(),
-        );
+        let (p, r) = sig_of(&params.iter().map(|p| p.ty).collect::<Vec<_>>(), results);
         if let Some(t) = ty {
             let i = self.lookup(Space::Type, t)?;
             match &self.types[i as usize].comp {
@@ -386,14 +408,14 @@ impl Compiler {
         }
         let sigs = imports
             .iter()
-            .map(|i| (&i.name, &i.params, i.result))
-            .chain(funcs.iter().map(|f| (&f.name, &f.params, f.result)));
-        for (index, (name, params, result)) in sigs.enumerate() {
+            .map(|i| (&i.name, &i.params, &i.results))
+            .chain(funcs.iter().map(|f| (&f.name, &f.params, &f.results)));
+        for (index, (name, params, results)) in sigs.enumerate() {
             self.bind(Space::Func, name, index as u32)?;
             let info = FuncInfo {
                 index: index as u32,
                 params: params.iter().map(|p| p.ty).collect(),
-                result,
+                results: results.clone(),
             };
             self.funcs.insert(name.clone(), info);
         }
@@ -422,13 +444,13 @@ impl Compiler {
         // Function types: imports, then definitions.
         let mut import_types = HashMap::new();
         for i in &imports {
-            let t = self.func_type(&i.name, &i.ty, &i.params, i.result)?;
+            let t = self.func_type(&i.name, &i.ty, &i.params, &i.results)?;
             import_types.insert(i.name.clone(), t);
         }
         let mut func_sec = FunctionSection::new();
         let mut func_types: Vec<u32> = imports.iter().map(|i| import_types[&i.name]).collect();
         for f in &funcs {
-            let t = self.func_type(&f.name, &f.ty, &f.params, f.result)?;
+            let t = self.func_type(&f.name, &f.ty, &f.params, &f.results)?;
             func_sec.function(t);
             func_types.push(t);
         }
@@ -998,14 +1020,15 @@ enum Kind {
 struct Frame {
     kind: Kind,
     label: Option<String>,
-    ty: Option<Ty>,
+    /// What a branch to this frame carries: a block's or if's results, a loop's params.
+    carries: Vec<Ty>,
 }
 
 struct FnCompiler<'a> {
     m: &'a Compiler,
     fname: String,
     vars: HashMap<String, (u32, Ty)>,
-    result: Option<Ty>,
+    results: Vec<Ty>,
     frames: Vec<Frame>,
     out: Vec<I<'static>>,
     /// `let` values: each one's type, and its local when they are lowered to locals.
@@ -1026,7 +1049,7 @@ impl<'a> FnCompiler<'a> {
             m,
             fname: what.to_string(),
             vars: HashMap::new(),
-            result: None,
+            results: vec![],
             frames: vec![],
             out: vec![],
             temps: HashMap::new(),
@@ -1054,7 +1077,7 @@ impl<'a> FnCompiler<'a> {
             m,
             fname: f.name.clone(),
             vars,
-            result: f.result,
+            results: f.results.clone(),
             frames: vec![],
             out: vec![],
             temps: HashMap::new(),
@@ -1070,22 +1093,34 @@ impl<'a> FnCompiler<'a> {
     fn collect_temps(&mut self, b: &Block) -> R<()> {
         for s in &b.stmts {
             match s {
-                Stmt::Let(n, e) => {
+                Stmt::Let(ns, e) => {
                     self.temps_in_expr(e)?;
-                    if self.vars.contains_key(n) || self.temps.contains_key(n) {
-                        return self.err(format!("'{n}' is declared twice"));
+                    let ts = self.infer_n(e)?;
+                    let what = ns.join(", ");
+                    if ts.is_empty() {
+                        return self.err(format!("let {what}: the expression gives no value"));
                     }
-                    let Some(t) = self.infer(e)? else {
-                        return self.err(format!("let {n}: the expression gives no value"));
-                    };
-                    let local = if self.m.temps_as_locals {
-                        let i = (self.vars.len() + self.extra_locals.len()) as u32;
-                        self.extra_locals.push(t);
-                        Some(i)
-                    } else {
-                        None
-                    };
-                    self.temps.insert(n.clone(), (t, local));
+                    if ts.len() != ns.len() {
+                        return self.err(format!(
+                            "let {what} names {} values, but the expression gives {}: {}",
+                            ns.len(),
+                            ts.len(),
+                            types_name(&ts)
+                        ));
+                    }
+                    for (n, t) in ns.iter().zip(ts) {
+                        if self.vars.contains_key(n) || self.temps.contains_key(n) {
+                            return self.err(format!("'{n}' is declared twice"));
+                        }
+                        let local = if self.m.temps_as_locals {
+                            let i = (self.vars.len() + self.extra_locals.len()) as u32;
+                            self.extra_locals.push(t);
+                            Some(i)
+                        } else {
+                            None
+                        };
+                        self.temps.insert(n.clone(), (t, local));
+                    }
                 }
                 Stmt::Expr(e) | Stmt::Assign(_, e) | Stmt::BrIf(_, e) => self.temps_in_expr(e)?,
                 Stmt::BrTable(_, _, v, e) => {
@@ -1122,7 +1157,7 @@ impl<'a> FnCompiler<'a> {
                 self.temps_in_expr(a)?;
                 self.temps_in_expr(b)
             }
-            Expr::Call(_, args) | Expr::Op { args, .. } => {
+            Expr::Call(_, args) | Expr::Op { args, .. } | Expr::Tuple(args) => {
                 args.iter().try_for_each(|a| self.temps_in_expr(a))
             }
             Expr::BrIf { value, cond, .. } => {
@@ -1213,9 +1248,9 @@ impl<'a> FnCompiler<'a> {
         self.frames.push(Frame {
             kind: Kind::Block,
             label: Some(FN_LABEL.to_string()),
-            ty: f.result,
+            carries: f.results.clone(),
         });
-        self.block(&f.body, f.result)?;
+        self.block(&f.body, &f.results)?;
         self.frames.pop();
 
         let mut runs: Vec<(u32, ValType)> = Vec::new();
@@ -1275,9 +1310,10 @@ impl<'a> FnCompiler<'a> {
             }
             Expr::Cast(_, t) => Some(*t),
             Expr::Call(n, _) => match self.m.funcs.get(n) {
-                Some(f) => f.result,
+                Some(f) => one(n, f.results.clone()).or_else(|e| self.err(e))?,
                 None => return self.err(format!("unknown function '{n}'")),
             },
+            Expr::Tuple(_) => return self.err(TUPLE_HERE),
             Expr::Op {
                 name,
                 imms,
@@ -1304,7 +1340,7 @@ impl<'a> FnCompiler<'a> {
                 },
                 _ => {
                     let (_, sig) = self.build_op(name, imms, keys)?;
-                    op_result(name, &sig).or_else(|e| self.err(e))?
+                    one(name, op_results(name, &sig)).or_else(|e| self.err(e))?
                 }
             },
             Expr::If { then, els, .. } => match els {
@@ -1532,7 +1568,7 @@ impl<'a> FnCompiler<'a> {
                 self.frames.push(Frame {
                     kind: Kind::If,
                     label: None,
-                    ty: Some(Ty::Bool),
+                    carries: vec![Ty::Bool],
                 });
                 if *op == BinOp::AndAlso {
                     self.emit(b)?;
@@ -1588,38 +1624,31 @@ impl<'a> FnCompiler<'a> {
                 }
                 Ok(Some(*to))
             }
-            Expr::Call(n, args) => {
-                let Some(f) = self.m.funcs.get(n) else {
-                    return self.err(format!("unknown function '{n}'"));
-                };
-                if f.params.len() != args.len() {
-                    return self.err(format!(
-                        "{n} takes {} arguments, given {}",
-                        f.params.len(),
-                        args.len()
-                    ));
-                }
-                let (index, params, result) = (f.index, f.params.clone(), f.result);
-                for (a, t) in args.iter().zip(params) {
-                    self.emit_as(a, t)?;
-                }
-                self.out.push(I::Call(index));
-                Ok(result)
+            Expr::Call(n, _) => {
+                let ts = self.emit_n(e)?;
+                one(n, ts).or_else(|e| self.err(e))
             }
-            Expr::Op {
-                name,
-                imms,
-                keys,
-                args,
-            } => self.emit_op(name, imms, keys, args),
+            Expr::Op { name, .. } => {
+                let ts = self.emit_n(e)?;
+                one(name, ts).or_else(|e| self.err(e))
+            }
+            Expr::Tuple(_) => self.err(TUPLE_HERE),
             Expr::BrOn { on, label, value } => self.br_on(*on, label, value),
             Expr::BrIf { label, value, cond } => {
-                let (d, ty, kind) = self.label_depth(label)?;
-                let ty = if kind == Kind::Loop { None } else { ty };
-                let Some(t) = ty else {
-                    return self.err(format!(
-                        "br_if '{label} carries no value; write `br_if '{label} condition;`"
-                    ));
+                let (d, ts, _) = self.label_depth(label)?;
+                let t = match ts.as_slice() {
+                    [t] => *t,
+                    [] => {
+                        return self.err(format!(
+                            "br_if '{label} carries no value; write `br_if '{label} condition;`"
+                        ));
+                    }
+                    ts => {
+                        return self.err(format!(
+                            "br_if '{label} would carry {}; br_if with several values is not supported yet",
+                            types_name(ts)
+                        ));
+                    }
                 };
                 self.emit_as(value, t)?;
                 self.emit_cond(cond)?;
@@ -1638,15 +1667,16 @@ impl<'a> FnCompiler<'a> {
                 };
                 self.emit_cond(cond)?;
                 self.out.push(I::If(self.block_type(ty)?));
+                let tys: Vec<Ty> = ty.into_iter().collect();
                 self.frames.push(Frame {
                     kind: Kind::If,
                     label: label.clone(),
-                    ty,
+                    carries: tys.clone(),
                 });
-                self.block(then, ty)?;
+                self.block(then, &tys)?;
                 if let Some(els) = els {
                     self.out.push(I::Else);
-                    self.block(els, ty)?;
+                    self.block(els, &tys)?;
                 }
                 self.frames.pop();
                 self.out.push(I::End);
@@ -1660,12 +1690,14 @@ impl<'a> FnCompiler<'a> {
                     I::Block(self.block_type(*ty)?)
                 });
                 let kind = if is_loop { Kind::Loop } else { Kind::Block };
+                let tys: Vec<Ty> = ty.iter().copied().collect();
                 self.frames.push(Frame {
                     kind,
                     label: Some(label.clone()),
-                    ty: *ty,
+                    // A branch to a loop starts it again, carrying its params (none here).
+                    carries: if is_loop { vec![] } else { tys.clone() },
                 });
-                self.block(body, *ty)?;
+                self.block(body, &tys)?;
                 self.frames.pop();
                 self.out.push(I::End);
                 Ok(*ty)
@@ -1684,13 +1716,117 @@ impl<'a> FnCompiler<'a> {
         instr::build(name, imms, keys, &resolve, &self.m.mt).or_else(|e| self.err(e))
     }
 
+    /// Emits an expression that may give several values: a call, an instruction
+    /// or a tuple. Anything else gives at most one.
+    fn emit_n(&mut self, e: &Expr) -> R<Vec<Ty>> {
+        match e {
+            Expr::Call(n, args) => {
+                let Some(f) = self.m.funcs.get(n) else {
+                    return self.err(format!("unknown function '{n}'"));
+                };
+                if f.params.len() != args.len() {
+                    return self.err(format!(
+                        "{n} takes {} arguments, given {}",
+                        f.params.len(),
+                        args.len()
+                    ));
+                }
+                let (index, params, results) = (f.index, f.params.clone(), f.results.clone());
+                for (a, t) in args.iter().zip(params) {
+                    self.emit_as(a, t)?;
+                }
+                self.out.push(I::Call(index));
+                Ok(results)
+            }
+            Expr::Op {
+                name,
+                imms,
+                keys,
+                args,
+            } => self.emit_op(name, imms, keys, args),
+            Expr::Tuple(es) => {
+                let mut ts = vec![];
+                for x in es {
+                    ts.push(self.value_ty(x)?);
+                    self.emit(x)?;
+                }
+                Ok(ts)
+            }
+            _ => Ok(self.emit(e)?.into_iter().collect()),
+        }
+    }
+
+    /// The types of an expression that may give several values.
+    fn infer_n(&self, e: &Expr) -> R<Vec<Ty>> {
+        match e {
+            Expr::Call(n, _) => match self.m.funcs.get(n) {
+                Some(f) => Ok(f.results.clone()),
+                None => self.err(format!("unknown function '{n}'")),
+            },
+            Expr::Op {
+                name, imms, keys, ..
+            } if !matches!(
+                name.as_str(),
+                "select"
+                    | "any.convert_extern"
+                    | "extern.convert_any"
+                    | "ref.as_non_null"
+                    | "ref.is_null"
+            ) =>
+            {
+                let (_, sig) = self.build_op(name, imms, keys)?;
+                Ok(op_results(name, &sig))
+            }
+            Expr::Tuple(es) => es.iter().map(|x| self.value_ty(x)).collect(),
+            _ => Ok(self.infer(e)?.into_iter().collect()),
+        }
+    }
+
+    /// Emits the values `want` asks for: none, one, or several from a tuple or
+    /// a call that gives several. `what` names the place, for errors.
+    fn emit_values(&mut self, v: Option<&Expr>, want: &[Ty], what: &str) -> R<()> {
+        match (v, want) {
+            (None, []) => Ok(()),
+            (Some(_), []) => self.err(format!("{what} takes no value")),
+            (None, ts) => self.err(format!("{what} needs a {} value", types_name(ts))),
+            (Some(e), [t]) => self.emit_as(e, *t),
+            (Some(e), ts) => {
+                let got = self.infer_n(e)?;
+                let fits = got.len() == ts.len()
+                    && got.iter().zip(ts).all(|(g, t)| self.m.mt.fits(*g, *t));
+                if !fits {
+                    return self.err(format!(
+                        "{what} needs {}, found {}",
+                        types_name(ts),
+                        if got.is_empty() {
+                            "no value".to_string()
+                        } else {
+                            types_name(&got)
+                        }
+                    ));
+                }
+                match e {
+                    Expr::Tuple(es) => {
+                        for (x, t) in es.iter().zip(ts) {
+                            self.emit_as(x, *t)?;
+                        }
+                    }
+                    _ => {
+                        self.emit_n(e)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn emit_op(
         &mut self,
         name: &str,
         imms: &[Imm],
         keys: &[(String, Imm)],
         args: &[Expr],
-    ) -> R<Option<Ty>> {
+    ) -> R<Vec<Ty>> {
         // Instructions that take any reference.
         if matches!(name, "ref.is_null" | "ref.as_non_null") {
             if args.len() != 1 {
@@ -1703,14 +1839,14 @@ impl<'a> FnCompiler<'a> {
             let (instr, _) = self.build_op(name, imms, keys)?;
             self.emit(&args[0])?;
             self.out.push(instr);
-            return Ok(Some(if name == "ref.is_null" {
+            return Ok(vec![if name == "ref.is_null" {
                 Ty::Bool
             } else {
                 Ty::Ref(RefTy {
                     nullable: false,
                     ..r
                 })
-            }));
+            }]);
         }
         // Converting between extern and any keeps whether the value can be null.
         if matches!(name, "any.convert_extern" | "extern.convert_any") && args.len() == 1 {
@@ -1724,7 +1860,7 @@ impl<'a> FnCompiler<'a> {
                     ..
                 })
             );
-            return Ok(Some(convert_result(name, nullable)));
+            return Ok(vec![convert_result(name, nullable)]);
         }
         // `select[funcref](a, b, c)`: the typed form, whose condition is a bool like select's.
         if name == "select" && !imms.is_empty() {
@@ -1737,7 +1873,7 @@ impl<'a> FnCompiler<'a> {
             self.emit_as(&args[1], t)?;
             self.emit_cond(&args[2])?;
             self.out.push(instr);
-            return Ok(Some(t));
+            return Ok(vec![t]);
         }
         if name == "select" {
             if !keys.is_empty() {
@@ -1756,7 +1892,7 @@ impl<'a> FnCompiler<'a> {
             self.emit_as(&args[1], t)?;
             self.emit_cond(&args[2])?;
             self.out.push(I::Select);
-            return Ok(Some(t));
+            return Ok(vec![t]);
         }
         if instr::row(name).is_some_and(|r| r.mem) && self.m.memories == 0 {
             return self.err(format!("{name} needs a memory; add `memory 1;`"));
@@ -1776,29 +1912,31 @@ impl<'a> FnCompiler<'a> {
             self.emit_arg(name, a, *p)?;
         }
         self.out.push(instr);
-        op_result(name, &sig).or_else(|e| self.err(e))
+        Ok(op_results(name, &sig))
     }
 
     /// Emits a block's statements, then its tail as a value of type `want`.
-    fn block(&mut self, b: &Block, want: Option<Ty>) -> R<()> {
+    fn block(&mut self, b: &Block, want: &[Ty]) -> R<()> {
         // `let` values never cross into a block or out of it.
         let outer = std::mem::take(&mut self.pending);
         for s in &b.stmts {
             self.checked(|c| c.stmt(s))?;
-            if let Stmt::Let(n, _) = s
-                && self.temps[n].1.is_none()
-            {
-                self.pending.push(n.clone());
+            if let Stmt::Let(ns, _) = s {
+                for n in ns {
+                    if self.temps[n].1.is_none() {
+                        self.pending.push(n.clone());
+                    }
+                }
             }
         }
         self.checked(|c| match (&b.tail, want) {
-            (Some(t), Some(ty)) => c.emit_as(t, ty),
-            (Some(t), None) => {
-                if c.emit(t)?.is_some() {
+            (Some(t), []) => {
+                for _ in c.emit_n(t)? {
                     c.out.push(I::Drop);
                 }
                 Ok(())
             }
+            (Some(t), ts) => c.emit_values(Some(t), ts, "this block's value"),
             (None, _) => Ok(()),
         })?;
         // Values left on the stack are fine only where the end can't be reached.
@@ -1840,19 +1978,32 @@ impl<'a> FnCompiler<'a> {
         Ok(())
     }
 
-    fn find_frame(&self, pred: impl Fn(&Frame) -> bool, what: &str) -> R<(u32, Option<Ty>, Kind)> {
+    fn find_frame(&self, pred: impl Fn(&Frame) -> bool, what: &str) -> R<(u32, Vec<Ty>, Kind)> {
         for (i, f) in self.frames.iter().enumerate().rev() {
             if pred(f) {
-                return Ok(((self.frames.len() - 1 - i) as u32, f.ty, f.kind));
+                return Ok((
+                    (self.frames.len() - 1 - i) as u32,
+                    f.carries.clone(),
+                    f.kind,
+                ));
             }
         }
         self.err(format!("no enclosing {what}"))
     }
 
     fn br_on(&mut self, on: BrOn, label: &str, value: &Expr) -> R<Option<Ty>> {
-        let (d, lty, kind) = self.label_depth(label)?;
-        let lty = if kind == Kind::Loop { None } else { lty };
+        let (d, lts, _) = self.label_depth(label)?;
         let w = on.word();
+        let lty = match lts.as_slice() {
+            [] => None,
+            [l] => Some(*l),
+            ts => {
+                return self.err(format!(
+                    "{w} '{label}: the label takes {}, which {w} cannot carry yet",
+                    types_name(ts)
+                ));
+            }
+        };
         let v = match on {
             BrOn::Cast(from, _) | BrOn::CastFail(from, _) => {
                 self.emit_as(value, Ty::Ref(from))?;
@@ -1907,7 +2058,7 @@ impl<'a> FnCompiler<'a> {
         Ok(on.falls(v).map(Ty::Ref))
     }
 
-    fn label_depth(&self, l: &str) -> R<(u32, Option<Ty>, Kind)> {
+    fn label_depth(&self, l: &str) -> R<(u32, Vec<Ty>, Kind)> {
         self.find_frame(
             |f| {
                 matches!(f.kind, Kind::Block | Kind::Loop | Kind::If)
@@ -1919,15 +2070,18 @@ impl<'a> FnCompiler<'a> {
 
     fn stmt(&mut self, s: &Stmt) -> R<()> {
         match s {
-            Stmt::Let(n, e) => {
-                let t = self.temps[n].0;
-                self.emit_as(e, t)?;
-                if let Some(i) = self.temps[n].1 {
-                    self.out.push(I::LocalSet(i));
+            Stmt::Let(ns, e) => {
+                let ts: Vec<Ty> = ns.iter().map(|n| self.temps[n].0).collect();
+                self.emit_values(Some(e), &ts, &format!("let {}", ns.join(", ")))?;
+                // Lowered to locals: the last value is on top, so it is stored first.
+                for n in ns.iter().rev() {
+                    if let Some(i) = self.temps[n].1 {
+                        self.out.push(I::LocalSet(i));
+                    }
                 }
             }
             Stmt::Expr(e) => {
-                if self.emit(e)?.is_some() {
+                for _ in self.emit_n(e)? {
                     self.out.push(I::Drop);
                 }
             }
@@ -1950,18 +2104,18 @@ impl<'a> FnCompiler<'a> {
                 self.frames.push(Frame {
                     kind: Kind::WhileBreak,
                     label: label.clone(),
-                    ty: None,
+                    carries: vec![],
                 });
                 self.out.push(I::Loop(BlockType::Empty));
                 self.frames.push(Frame {
                     kind: Kind::WhileContinue,
                     label: label.clone(),
-                    ty: None,
+                    carries: vec![],
                 });
                 self.emit_cond(cond)?;
                 self.out.push(I::I32Eqz);
                 self.out.push(I::BrIf(1));
-                self.block(body, None)?;
+                self.block(body, &[])?;
                 self.out.push(I::Br(0));
                 self.frames.pop();
                 self.frames.pop();
@@ -1989,34 +2143,28 @@ impl<'a> FnCompiler<'a> {
                 self.out.push(I::Br(d));
             }
             Stmt::Return(v) => {
-                match (v, self.result) {
-                    (Some(e), Some(t)) => self.emit_as(e, t)?,
-                    (None, None) => {}
-                    (Some(_), None) => {
+                match (v, self.results.as_slice()) {
+                    (Some(_), []) => {
                         return self.err("return with a value in a function with no result");
                     }
-                    (None, Some(t)) => {
-                        return self.err(format!("return needs a {} value", t.name()));
+                    (v, ts) => {
+                        let ts = ts.to_vec();
+                        self.emit_values(v.as_ref(), &ts, "return")?
                     }
                 }
                 self.out.push(I::Return);
             }
             Stmt::Br(l, v) => {
-                let (d, ty, kind) = self.label_depth(l)?;
-                let ty = if kind == Kind::Loop { None } else { ty };
-                match (v, ty) {
-                    (Some(e), Some(t)) => self.emit_as(e, t)?,
-                    (None, None) => {}
-                    (Some(_), None) => return self.err(format!("br '{l} carries no value")),
-                    (None, Some(t)) => {
-                        return self.err(format!("br '{l} needs a {} value", t.name()));
-                    }
+                let (d, ts, _) = self.label_depth(l)?;
+                if v.is_some() && ts.is_empty() {
+                    return self.err(format!("br '{l} carries no value"));
                 }
+                self.emit_values(v.as_ref(), &ts, &format!("br '{l}"))?;
                 self.out.push(I::Br(d));
             }
             Stmt::BrIf(l, c) => {
-                let (d, ty, kind) = self.label_depth(l)?;
-                if kind != Kind::Loop && ty.is_some() {
+                let (d, ty, _) = self.label_depth(l)?;
+                if !ty.is_empty() {
                     return self.err(format!(
                         "br_if '{l} needs a value: write `br_if '{l} value if condition`"
                     ));
@@ -2026,10 +2174,9 @@ impl<'a> FnCompiler<'a> {
             }
             Stmt::BrTable(ls, def, v, idx) => {
                 let mut depths = Vec::new();
-                let mut carried = None;
+                let mut carried = vec![];
                 for (k, l) in std::iter::once(def).chain(ls.iter()).enumerate() {
-                    let (d, ty, kind) = self.label_depth(l)?;
-                    let ty = if kind == Kind::Loop { None } else { ty };
+                    let (d, ty, _) = self.label_depth(l)?;
                     if k == 0 {
                         carried = ty;
                     } else if ty != carried {
@@ -2039,17 +2186,13 @@ impl<'a> FnCompiler<'a> {
                     depths.push(d);
                 }
                 let def = depths.remove(0);
-                match (v, carried) {
-                    (Some(e), Some(t)) => self.emit_as(e, t)?,
-                    (None, None) => {}
-                    (Some(_), None) => return self.err("br_table: its targets take no value"),
-                    (None, Some(t)) => {
-                        return self.err(format!(
-                            "br_table needs a {} value: write `br_table [...] 'L value, index;`",
-                            t.name()
-                        ));
-                    }
+                if v.is_none() && !carried.is_empty() {
+                    return self.err(format!(
+                        "br_table needs a {} value: write `br_table [...] 'L value, index;`",
+                        types_name(&carried)
+                    ));
                 }
+                self.emit_values(v.as_ref(), &carried, "br_table")?;
                 self.emit_arg("br_table", idx, Val::I32)?;
                 self.out.push(I::BrTable(Cow::Owned(depths), def));
             }

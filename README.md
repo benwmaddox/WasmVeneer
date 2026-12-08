@@ -85,6 +85,24 @@ br_if 'again more;  // then the earlier result is used
 That is how optimizers such as wasm-opt shape code, so decompiled output uses it.
 The compiler refuses a `let` used twice, out of order, never, or inside a nested block.
 
+**Several values**: a function can give more than one value. `(a, b)` writes them,
+and `let` names them, each kept on the stack like any `let`:
+
+```
+fn divmod(uint a, uint b) : (uint, uint) {
+  (a / b, a % b)
+}
+
+fn digits(uint n) : uint {
+  let q, r = divmod(n, 10u);
+  q + r
+}
+```
+
+`return (a, b);` and `br 'fn (a, b);` carry several values too, and a call that gives
+several can be returned or passed straight on. Anywhere else a value with several parts
+is an error that says how to name them.
+
 **References**: `funcref` and `externref` (nullable), `ref func` and `ref extern` (never null),
 and the GC names such as `anyref`. A non-null reference fits where a nullable one is expected.
 `ref.null[func]()`, `ref.func[f]()`, `ref.is_null(r)` (a `bool`), `ref.as_non_null(r)`,
@@ -163,8 +181,8 @@ names what is missing, never a guess.
 
 ## Not supported yet
 
-- Exceptions (tags, `try_table`), multi-value (functions and blocks with several results,
-  blocks with parameters), stack switching, custom descriptors and exact types
+- Exceptions (tags, `try_table`), blocks with parameters or several results,
+  stack switching, custom descriptors and exact types
 - `br_on_null` to a label that takes values, and `br_table` targets that take different types
 - Code after an unconditional jump is dropped when decompiling, so such modules come back smaller
 - Numbers padded to a fixed width (as LLVM writes them for linking) come back unpadded

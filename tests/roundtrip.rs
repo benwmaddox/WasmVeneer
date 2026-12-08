@@ -67,6 +67,9 @@ fn instance(wasm: &[u8]) -> (Store<Vec<i32>>, wasmi::Instance) {
             c.data_mut().push(v)
         })
         .unwrap();
+    linker
+        .func_wrap("env", "pair", |v: i32| (v, v as i64 * 2))
+        .unwrap();
     let inst = linker.instantiate_and_start(&mut store, &module).unwrap();
     (store, inst)
 }
@@ -815,4 +818,69 @@ fn gc_errors_are_clear() {
     compile(&format!(
         "{types} fn up(ref B b) : ref A {{ b }} fn down(ref A a) : ref B {{ ref.cast[ref B](a) }}"
     ));
+}
+
+#[test]
+fn several_values_run_the_same_after_round_trip() {
+    let original = wat::parse_file("tests/wat/multi.wat").unwrap();
+    let src = wasmveneer::decompile_bytes(&original).unwrap();
+    for needed in [
+        "fn divmod(int a, int b) : (int, int)",
+        "let s0, s1 = divmod(a, b);",
+        "return (1, 2);",
+        "br 'fn (5, 6);",
+        "  swap(a, b)
+",
+    ] {
+        assert!(
+            src.contains(needed),
+            "missing `{needed}` in
+{src}"
+        );
+    }
+    let again = compile(&src);
+    let opt = compile_opt(&src);
+    for wasm in [original, again, opt] {
+        let (mut s, i) = instance(&wasm);
+        assert_eq!(
+            call!(s, i, "divmod", (i32, i32) -> (i32, i32), (17, 5)),
+            (3, 2)
+        );
+        assert_eq!(call!(s, i, "sum_divmod", (i32, i32) -> i32, (17, 5)), 5);
+        assert_eq!(call!(s, i, "swap_sub", (i32, i32) -> i32, (10, 3)), -7);
+        assert_eq!(
+            call!(s, i, "forward", (i32, i32) -> (i32, i32), (1, 2)),
+            (2, 1)
+        );
+        assert_eq!(call!(s, i, "early", (i32) -> (i32, i32), (0,)), (3, 4));
+        assert_eq!(call!(s, i, "early", (i32) -> (i32, i32), (1,)), (5, 6));
+        assert_eq!(call!(s, i, "early", (i32) -> (i32, i32), (2,)), (1, 2));
+        assert_eq!(call!(s, i, "first", (i32, i32) -> i32, (17, 5)), 3);
+    }
+}
+
+#[test]
+fn several_values_errors_are_clear() {
+    let f = "fn two() : (int, int) { (1, 2) } ";
+    let cases = [
+        (
+            "fn g() : int { two() + 1 }",
+            "two gives 2 values; name them with `let v0, v1 = ...;`",
+        ),
+        ("fn g() : int { int x = two(); x }", "two gives 2 values"),
+        (
+            "fn g() : (int, long) { two() }",
+            "needs (int, long), found (int, int)",
+        ),
+        ("fn g() : int { (1, 2) }", "(a, b) gives several values"),
+        ("fn g() : (int, int) { 1 }", "needs (int, int)"),
+        (
+            "fn g() : int { let a, b, c = two(); a }",
+            "names 3 values, but the expression gives 2: (int, int)",
+        ),
+    ];
+    for (src, want) in cases {
+        let e = compile_err(&format!("{f}{src}"));
+        assert!(e.contains(want), "{src}: got {e}");
+    }
 }

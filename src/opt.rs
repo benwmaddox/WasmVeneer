@@ -77,7 +77,9 @@ fn walk_expr<'a>(e: &'a Expr, f: &mut dyn FnMut(Node<'a>)) {
             walk_expr(a, f);
             walk_expr(b, f);
         }
-        Expr::Call(_, args) | Expr::Op { args, .. } => args.iter().for_each(|a| walk_expr(a, f)),
+        Expr::Call(_, args) | Expr::Op { args, .. } | Expr::Tuple(args) => {
+            args.iter().for_each(|a| walk_expr(a, f))
+        }
         Expr::BrIf { value, cond, .. } => {
             walk_expr(value, f);
             walk_expr(cond, f);
@@ -132,6 +134,19 @@ fn has_let(func: &Func) -> bool {
     found
 }
 
+/// A tail call leaves the function it is written in, so it can't be moved into another.
+fn has_tail_call(func: &Func) -> bool {
+    let mut found = false;
+    walk_func(func, &mut |n| {
+        if let Node::Expr(Expr::Op { name, .. }) = n
+            && name.starts_with("return_call")
+        {
+            found = true;
+        }
+    });
+    found
+}
+
 /// Names a function reads or writes that are not its own params or locals.
 fn global_uses(func: &Func) -> HashSet<String> {
     let own: HashSet<&String> = func
@@ -142,8 +157,8 @@ fn global_uses(func: &Func) -> HashSet<String> {
         .collect();
     let mut lets = HashSet::new();
     walk_func(func, &mut |n| {
-        if let Node::Stmt(Stmt::Let(x, _)) = n {
-            lets.insert(x.clone());
+        if let Node::Stmt(Stmt::Let(xs, _)) = n {
+            lets.extend(xs.iter().cloned());
         }
     });
     let mut out = HashSet::new();
@@ -316,7 +331,9 @@ fn fold_expr(e: &mut Expr) {
             fold_expr(a);
             fold_expr(b);
         }
-        Expr::Call(_, args) | Expr::Op { args, .. } => args.iter_mut().for_each(fold_expr),
+        Expr::Call(_, args) | Expr::Op { args, .. } | Expr::Tuple(args) => {
+            args.iter_mut().for_each(fold_expr)
+        }
         Expr::BrIf { value, cond, .. } => {
             fold_expr(value);
             fold_expr(cond);
@@ -473,6 +490,8 @@ fn inline(m: &mut Module) {
             .filter(|(n, f)| {
                 !recursive(n)
                     && !has_let(f)
+                    && !has_tail_call(f)
+                    && f.results.len() <= 1
                     && (size(f) <= INLINE_SIZE
                         || (count.get(n.as_str()) == Some(&1) && f.export.is_none()))
             })
@@ -583,7 +602,7 @@ impl Inliner<'_> {
                 self.expr(a, in_loop);
                 self.expr(b, in_loop);
             }
-            Expr::Call(_, args) | Expr::Op { args, .. } => {
+            Expr::Call(_, args) | Expr::Op { args, .. } | Expr::Tuple(args) => {
                 args.iter_mut().for_each(|a| self.expr(a, in_loop))
             }
             Expr::BrIf { value, cond, .. } => {
@@ -733,7 +752,7 @@ impl Inliner<'_> {
         prologue.extend(body.stmts);
         Expr::Block {
             label: ret,
-            ty: callee.result,
+            ty: callee.results.first().copied(),
             body: Block {
                 stmts: prologue,
                 tail: body.tail,
@@ -781,8 +800,12 @@ fn rename_block(
     for s in &mut b.stmts {
         match s {
             Stmt::Expr(e) => rename_expr(e, vars, labels, ret),
-            Stmt::Assign(n, e) | Stmt::Let(n, e) => {
+            Stmt::Assign(n, e) => {
                 var_name(vars, n);
+                rename_expr(e, vars, labels, ret);
+            }
+            Stmt::Let(ns, e) => {
+                ns.iter_mut().for_each(|n| var_name(vars, n));
                 rename_expr(e, vars, labels, ret);
             }
             Stmt::While { label, cond, body } => {
@@ -852,7 +875,7 @@ fn rename_expr(
             rename_expr(a, vars, labels, ret);
             rename_expr(b, vars, labels, ret);
         }
-        Expr::Call(_, args) | Expr::Op { args, .. } => args
+        Expr::Call(_, args) | Expr::Op { args, .. } | Expr::Tuple(args) => args
             .iter_mut()
             .for_each(|a| rename_expr(a, vars, labels, ret)),
         Expr::BrIf { label, value, cond } => {

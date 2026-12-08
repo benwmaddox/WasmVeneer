@@ -448,7 +448,8 @@ pub struct Import {
     /// `as T`: the function's type, when it must be a particular type entry.
     pub ty: Option<String>,
     pub params: Vec<Param>,
-    pub result: Option<Ty>,
+    /// `: int`, or `: (int, int)` for several results.
+    pub results: Vec<Ty>,
 }
 
 /// `data memory[16] = "hi";` (active) or `data greeting = "hi";` (passive).
@@ -528,7 +529,8 @@ pub struct Func {
     /// `as T`: the function's type, when it must be a particular type entry.
     pub ty: Option<String>,
     pub params: Vec<Param>,
-    pub result: Option<Ty>,
+    /// `: int`, or `: (int, int)` for several results.
+    pub results: Vec<Ty>,
     /// Locals are declared at the top of the function body, before any statement.
     pub locals: Vec<Local>,
     pub body: Block,
@@ -558,7 +560,8 @@ pub enum Stmt {
     Assign(String, Expr),
     /// `let s = e;`: a value left on the wasm stack, with no local behind it.
     /// It is used exactly once, and values are used in the order they were made.
-    Let(String, Expr),
+    /// `let q, r = divmod(a, b);` names each value of an expression that gives several.
+    Let(Vec<String>, Expr),
     While {
         label: Option<String>,
         cond: Expr,
@@ -714,6 +717,8 @@ pub enum Expr {
         keys: Vec<(String, Imm)>,
         args: Vec<Expr>,
     },
+    /// `(a, b)`: several values, where a function, block, `return` or `br` gives them.
+    Tuple(Vec<Expr>),
     /// `(x := e)`: store into a local and also produce the value.
     Tee(String, Box<Expr>),
     If {

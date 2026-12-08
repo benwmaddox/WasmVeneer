@@ -385,11 +385,7 @@ impl Parser {
         if self.eat_kw("fn") {
             let name = self.ident()?;
             let params = self.params()?;
-            let result = if self.eat_punct(":") {
-                Some(self.ty()?)
-            } else {
-                None
-            };
+            let results = self.results()?;
             let ty = if self.eat_kw("as") {
                 Some(self.ident()?)
             } else {
@@ -403,7 +399,7 @@ impl Parser {
                     name,
                     ty,
                     params,
-                    result,
+                    results,
                 }));
             }
             self.expect_punct("{")?;
@@ -426,7 +422,7 @@ impl Parser {
                 name,
                 ty,
                 params,
-                result,
+                results,
                 locals,
                 body,
             }));
@@ -636,22 +632,7 @@ impl Parser {
                     self.expect_punct(",")?;
                 }
             }
-            let mut results = Vec::new();
-            if self.eat_punct(":") {
-                if self.eat_punct("(") {
-                    if !self.eat_punct(")") {
-                        loop {
-                            results.push(self.ty()?);
-                            if self.eat_punct(")") {
-                                break;
-                            }
-                            self.expect_punct(",")?;
-                        }
-                    }
-                } else {
-                    results.push(self.ty()?);
-                }
-            }
+            let results = self.results()?;
             Comp::Func { params, results }
         };
         self.expect_punct(";")?;
@@ -661,6 +642,27 @@ impl Parser {
             sup,
             comp,
         })
+    }
+
+    /// `: int` or `: (int, int)`; nothing when there is no `:`.
+    fn results(&mut self) -> R<Vec<Ty>> {
+        let mut results = Vec::new();
+        if self.eat_punct(":") {
+            if self.eat_punct("(") {
+                if !self.eat_punct(")") {
+                    loop {
+                        results.push(self.ty()?);
+                        if self.eat_punct(")") {
+                            break;
+                        }
+                        self.expect_punct(",")?;
+                    }
+                }
+            } else {
+                results.push(self.ty()?);
+            }
+        }
+        Ok(results)
     }
 
     /// `mut byte`, `double`, `ref null Node`: a struct field or array element.
@@ -807,9 +809,12 @@ impl Parser {
                 }
             }
             "let" => {
-                let name = self.ident()?;
+                let mut names = vec![self.ident()?];
+                while self.eat_punct(",") {
+                    names.push(self.ident()?);
+                }
                 self.expect_punct("=")?;
-                Stmt::Let(name, self.expr()?)
+                Stmt::Let(names, self.expr()?)
             }
             "br" => {
                 let l = self.label()?;
@@ -1007,6 +1012,15 @@ impl Parser {
         }
         if self.eat_punct("(") {
             let e = self.expr()?;
+            if self.eat_punct(",") {
+                // `(a, b)`: several values.
+                let mut es = vec![e, self.expr()?];
+                while self.eat_punct(",") {
+                    es.push(self.expr()?);
+                }
+                self.expect_punct(")")?;
+                return Ok(Expr::Tuple(es));
+            }
             self.expect_punct(")")?;
             return Ok(e);
         }

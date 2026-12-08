@@ -327,13 +327,10 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
         let (p, r) = mt
             .func(*t)
             .ok_or("a function's type is not a function type")?;
-        if r.len() > 1 {
-            return Err("functions with more than one result are not supported yet".into());
-        }
         funcs.push(FnSig {
             name: name(Space::Func, i as u32),
             params: p.to_vec(),
-            result: r.first().copied(),
+            results: r.to_vec(),
         });
     }
     let mut gvals = Vec::new();
@@ -438,7 +435,7 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
                     name: sig.name.clone(),
                     ty: None,
                     params,
-                    result: sig.result.map(Ty::from_val),
+                    results: sig.results.iter().map(|v| Ty::from_val(*v)).collect(),
                 }));
                 fi += 1;
             }
@@ -685,8 +682,8 @@ fn const_expr(ctx: &Ctx, e: &wasmparser::ConstExpr, ty: Ty, what: &str) -> R<Exp
         ctx,
         fname: what.to_string(),
         vars: vec![],
-        result: Some(ty),
-        frames: vec![DFrame::new(DK::Func, String::new(), Some(ty))],
+        result: vec![ty],
+        frames: vec![DFrame::new(DK::Func, String::new(), vec![ty])],
         labels: 0,
         done: None,
         skip_depth: 0,
@@ -886,7 +883,7 @@ impl Namer {
 struct FnSig {
     name: String,
     params: Vec<Val>,
-    result: Option<Val>,
+    results: Vec<Val>,
 }
 
 struct Ctx {
@@ -920,7 +917,8 @@ enum DK {
 struct DFrame {
     kind: DK,
     label: String,
-    ty: Option<Ty>,
+    /// What the block gives, and what a branch to it (not a loop) carries.
+    ty: Vec<Ty>,
     stmts: Vec<Stmt>,
     /// Expressions waiting to be used, each with its source type.
     stack: Vec<(Expr, Ty)>,
@@ -935,7 +933,7 @@ struct DFrame {
 }
 
 impl DFrame {
-    fn new(kind: DK, label: String, ty: Option<Ty>) -> Self {
+    fn new(kind: DK, label: String, ty: Vec<Ty>) -> Self {
         DFrame {
             kind,
             label,
@@ -955,7 +953,7 @@ struct FnDec<'a> {
     ctx: &'a Ctx,
     fname: String,
     vars: Vec<(String, Ty)>,
-    result: Option<Ty>,
+    result: Vec<Ty>,
     frames: Vec<DFrame>,
     labels: u32,
     done: Option<Block>,
@@ -1011,13 +1009,13 @@ fn decompile_func(
         });
     }
 
-    let result = sig.result.map(Ty::from_val);
+    let results: Vec<Ty> = sig.results.iter().map(|v| Ty::from_val(*v)).collect();
     let mut d = FnDec {
         ctx,
         fname: fname.clone(),
         vars,
-        result,
-        frames: vec![DFrame::new(DK::Func, String::new(), result)],
+        result: results.clone(),
+        frames: vec![DFrame::new(DK::Func, String::new(), results.clone())],
         labels: 0,
         done: None,
         skip_depth: 0,
@@ -1056,10 +1054,32 @@ fn decompile_func(
         name: fname,
         ty: None,
         params,
-        result,
+        results,
         locals,
         body,
     })
+}
+
+/// Several values as `(a, b)`. When they are exactly what the last statement's
+/// `let a, b = e;` named, in order, that is just `e`.
+fn several(stmts: &mut Vec<Stmt>, vs: Vec<(Expr, Ty)>, want: &[Ty]) -> Expr {
+    if let Some(Stmt::Let(names, _)) = stmts.last()
+        && names.len() == vs.len()
+        && vs
+            .iter()
+            .zip(names)
+            .zip(want)
+            .all(|(((e, t), n), w)| matches!(e, Expr::Var(v) if v == n) && t == w)
+        && let Some(Stmt::Let(_, e)) = stmts.pop()
+    {
+        return e;
+    }
+    Expr::Tuple(
+        vs.into_iter()
+            .zip(want)
+            .map(|((e, t), w)| fit(e, t, *w))
+            .collect(),
+    )
 }
 
 /// A value for an integer slot: bools need an explicit `as int` there.
@@ -1160,7 +1180,7 @@ impl<'a> FnDec<'a> {
             }
             let name = self.namer.fresh(&format!("s{}", self.temps.len()));
             self.temps.insert(name.clone());
-            self.top().stmts.push(Stmt::Let(name.clone(), e));
+            self.top().stmts.push(Stmt::Let(vec![name.clone()], e));
             kept.push((Expr::Var(name), t));
         }
         self.top().stack = kept;
@@ -1169,24 +1189,60 @@ impl<'a> FnDec<'a> {
     }
 
     fn produce(&mut self, e: Expr, ty: Option<Ty>) -> R<()> {
-        match ty {
-            Some(t) => {
-                self.push(e, t);
+        self.produce_n(e, ty.into_iter().collect())
+    }
+
+    /// Adds an expression's values: none makes a statement, one waits on the
+    /// stack, and several are named by a `let` and wait there by name.
+    fn produce_n(&mut self, e: Expr, tys: Vec<Ty>) -> R<()> {
+        match tys.as_slice() {
+            [] => self.stmt(Stmt::Expr(e)),
+            [t] => {
+                self.push(e, *t);
                 Ok(())
             }
-            None => self.stmt(Stmt::Expr(e)),
+            _ => {
+                let names: Vec<String> = tys
+                    .iter()
+                    .map(|_| {
+                        let n = self.namer.fresh(&format!("s{}", self.temps.len()));
+                        self.temps.insert(n.clone());
+                        n
+                    })
+                    .collect();
+                self.stmt(Stmt::Let(names.clone(), e))?;
+                for (n, t) in names.into_iter().zip(tys) {
+                    self.push(Expr::Var(n), t);
+                }
+                Ok(())
+            }
         }
     }
 
-    fn block_ty(&self, bt: WBlockType) -> R<Option<Ty>> {
+    /// Takes the values a branch or return carries: none, one, or several as `(a, b)`.
+    fn take_values(&mut self, want: &[Ty]) -> R<Option<Expr>> {
+        Ok(match want {
+            [] => None,
+            [w] => {
+                let (e, t) = self.pop()?;
+                Some(fit(e, t, *w))
+            }
+            ws => {
+                let vs = self.pop_n(ws.len())?;
+                Some(several(&mut self.top().stmts, vs, ws))
+            }
+        })
+    }
+
+    fn block_ty(&self, bt: WBlockType) -> R<Vec<Ty>> {
         match bt {
-            WBlockType::Empty => Ok(None),
+            WBlockType::Empty => Ok(vec![]),
             WBlockType::Type(v) => {
                 let v = val(&self.ctx.mt, v).or_else(|e| self.err(e))?;
                 if concrete(v) {
                     self.ctx.used_types.set(true);
                 }
-                Ok(Some(Ty::from_val(v)))
+                Ok(vec![Ty::from_val(v)])
             }
             WBlockType::FuncType(_) => self.err("blocks with parameters are not supported yet"),
         }
@@ -1217,7 +1273,13 @@ impl<'a> FnDec<'a> {
         let Ty::Ref(v) = t else {
             return self.err(format!("{} on a value that is not a reference", on.word()));
         };
-        if on.carries(v).is_none() && lty.is_some() {
+        if lty.len() > 1 {
+            return self.err(format!(
+                "{} to a label that takes several values is not supported yet",
+                on.word()
+            ));
+        }
+        if on.carries(v).is_none() && !lty.is_empty() {
             return self.err(format!(
                 "{} to a label that takes a value is not supported yet",
                 on.word()
@@ -1235,16 +1297,16 @@ impl<'a> FnDec<'a> {
         Ok(())
     }
 
-    fn target(&mut self, depth: u32) -> R<(String, Option<Ty>)> {
+    fn target(&mut self, depth: u32) -> R<(String, Vec<Ty>)> {
         let i = self.frames.len() - 1 - depth as usize;
         if matches!(self.frames[i].kind, DK::If | DK::Else) && self.frames[i].label.is_empty() {
             self.frames[i].label = self.new_label();
         }
         let f = &self.frames[i];
         match f.kind {
-            DK::Block | DK::If | DK::Else => Ok((f.label.clone(), f.ty)),
-            DK::Loop => Ok((f.label.clone(), None)),
-            DK::Func => Ok((FN_LABEL.to_string(), f.ty)),
+            DK::Block | DK::If | DK::Else => Ok((f.label.clone(), f.ty.clone())),
+            DK::Loop => Ok((f.label.clone(), vec![])),
+            DK::Func => Ok((FN_LABEL.to_string(), f.ty.clone())),
         }
     }
 
@@ -1254,14 +1316,24 @@ impl<'a> FnDec<'a> {
         if f.dead {
             f.stack.clear();
         }
-        let tail = match f.ty {
-            Some(want) if f.stack.len() == 1 => {
+        let tail = match f.ty.as_slice() {
+            [want] if f.stack.len() == 1 => {
                 let (e, t) = f.stack.pop().unwrap();
                 f.tail_ty = Some(t);
-                Some(Box::new(fit(e, t, want)))
+                Some(Box::new(fit(e, t, *want)))
             }
-            Some(_) if f.stack.is_empty() && f.dead => None,
-            None if f.stack.is_empty() => None,
+            ws if ws.len() > 1 && f.stack.len() == ws.len() => {
+                let vs = std::mem::take(&mut f.stack);
+                let mut stmts = stmts;
+                let tail = several(&mut stmts, vs, ws);
+                f.dead = false;
+                return Ok(Block {
+                    stmts,
+                    tail: Some(Box::new(tail)),
+                });
+            }
+            [] if f.stack.is_empty() => None,
+            _ if f.stack.is_empty() && f.dead => None,
             _ => {
                 return self
                     .err("a block ends with an unexpected number of values; not supported yet");
@@ -1338,20 +1410,20 @@ impl<'a> FnDec<'a> {
                         return Ok(());
                     }
                     DK::Block => {
-                        if f.ty.is_none()
+                        if f.ty.is_empty()
                             && let Some(w) = try_while(&f.label, &body)
                         {
                             return self.stmt(w);
                         }
                         Expr::Block {
                             label: f.label,
-                            ty: f.ty,
+                            ty: f.ty.first().copied(),
                             body,
                         }
                     }
                     DK::Loop => Expr::Loop {
                         label: f.label,
-                        ty: f.ty,
+                        ty: f.ty.first().copied(),
                         body,
                     },
                     DK::If | DK::Else => {
@@ -1362,7 +1434,7 @@ impl<'a> FnDec<'a> {
                         };
                         // A branch may end in a jump instead of a value, but the type has
                         // to come from somewhere: at least one branch must give a value.
-                        if f.ty.is_some()
+                        if !f.ty.is_empty()
                             && then.tail.is_none()
                             && els.as_ref().is_none_or(|b| b.tail.is_none())
                         {
@@ -1383,24 +1455,21 @@ impl<'a> FnDec<'a> {
                         }
                     }
                 };
-                self.produce(expr, f.ty)?;
+                self.produce_n(expr, f.ty)?;
             }
             Operator::Br { relative_depth } => {
                 let (l, ty) = self.target(relative_depth)?;
-                let v = match ty {
-                    Some(want) => {
-                        let (e, t) = self.pop()?;
-                        Some(fit(e, t, want))
-                    }
-                    None => None,
-                };
+                let v = self.take_values(&ty)?;
                 self.stmt(Stmt::Br(l, v))?;
                 self.top().dead = true;
             }
             Operator::BrIf { relative_depth } => {
                 let (l, ty) = self.target(relative_depth)?;
                 let (c, t) = self.pop()?;
-                match ty {
+                if ty.len() > 1 {
+                    return self.err("br_if with several values is not supported yet");
+                }
+                match ty.first().copied() {
                     // The value stays on the stack when the branch is not taken.
                     Some(want) => {
                         let (v, vt) = self.pop()?;
@@ -1447,13 +1516,7 @@ impl<'a> FnDec<'a> {
                     );
                 }
                 let (idx, t) = self.pop()?;
-                let v = match dty {
-                    Some(want) => {
-                        let (v, vt) = self.pop()?;
-                        Some(fit(v, vt, want))
-                    }
-                    None => None,
-                };
+                let v = self.take_values(&dty)?;
                 self.stmt(Stmt::BrTable(
                     ls.into_iter().map(|x| x.0).collect(),
                     def,
@@ -1463,13 +1526,8 @@ impl<'a> FnDec<'a> {
                 self.top().dead = true;
             }
             Operator::Return => {
-                let v = match self.result {
-                    Some(want) => {
-                        let (e, t) = self.pop()?;
-                        Some(fit(e, t, want))
-                    }
-                    None => None,
-                };
+                let want = self.result.clone();
+                let v = self.take_values(&want)?;
                 self.stmt(Stmt::Return(v))?;
                 self.top().dead = true;
             }
@@ -1561,15 +1619,18 @@ impl<'a> FnDec<'a> {
             }
             Operator::Call { function_index } => {
                 let f = &self.ctx.funcs[function_index as usize];
-                let (name, ps, res) =
-                    (f.name.clone(), f.params.clone(), f.result.map(Ty::from_val));
+                let (name, ps, res) = (
+                    f.name.clone(),
+                    f.params.clone(),
+                    f.results.iter().map(|v| Ty::from_val(*v)).collect(),
+                );
                 let args = self.pop_n(ps.len())?;
                 let args = args
                     .into_iter()
                     .zip(ps)
                     .map(|((e, t), p)| fit(e, t, Ty::from_val(p)))
                     .collect();
-                self.produce(Expr::Call(name, args), res)?;
+                self.produce_n(Expr::Call(name, args), res)?;
             }
             ref other => {
                 if let Some(lit) = const_lit(other) {
@@ -1599,20 +1660,19 @@ impl<'a> FnDec<'a> {
                         let (e, t) = simple_expr(name, sig.results[0], args);
                         self.push(e, t);
                     } else {
-                        if sig.results.len() > 1 {
-                            return self.err(format!(
-                                "{name} gives more than one value, which is not supported yet"
-                            ));
-                        }
                         let args = args.into_iter().map(|(e, t)| to_int(e, t)).collect();
-                        let ty = sig.results.first().map(|v| {
-                            if instr::returns_bool(name) {
-                                Ty::Bool
-                            } else {
-                                Ty::from_val(*v)
-                            }
-                        });
-                        self.produce(
+                        let ty = sig
+                            .results
+                            .iter()
+                            .map(|v| {
+                                if instr::returns_bool(name) {
+                                    Ty::Bool
+                                } else {
+                                    Ty::from_val(*v)
+                                }
+                            })
+                            .collect();
+                        self.produce_n(
                             Expr::Op {
                                 name: name.into(),
                                 imms,
@@ -1899,7 +1959,9 @@ fn visit_exprs(b: &mut Block, f: &mut dyn FnMut(&Expr)) {
                 expr(a, f);
                 expr(b, f);
             }
-            Expr::Call(_, args) | Expr::Op { args, .. } => args.iter_mut().for_each(|a| expr(a, f)),
+            Expr::Call(_, args) | Expr::Op { args, .. } | Expr::Tuple(args) => {
+                args.iter_mut().for_each(|a| expr(a, f))
+            }
             Expr::BrIf { value, cond, .. } => {
                 expr(value, f);
                 expr(cond, f);
@@ -1946,7 +2008,9 @@ fn visit_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Stmt) -> bool) -> bool {
         Expr::Lit(..) | Expr::Var(_) => true,
         Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Tee(_, x) => visit_expr(x, f),
         Expr::Binary(_, a, b) => visit_expr(a, f) && visit_expr(b, f),
-        Expr::Call(_, args) | Expr::Op { args, .. } => args.iter_mut().all(|a| visit_expr(a, f)),
+        Expr::Call(_, args) | Expr::Op { args, .. } | Expr::Tuple(args) => {
+            args.iter_mut().all(|a| visit_expr(a, f))
+        }
         Expr::BrIf { value, cond, .. } => visit_expr(value, f) && visit_expr(cond, f),
         Expr::BrOn { value, .. } => visit_expr(value, f),
         Expr::If {
