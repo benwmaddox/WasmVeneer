@@ -9,6 +9,7 @@ pub mod comptime;
 pub mod decompile;
 pub mod instr;
 pub mod lexer;
+pub mod loops;
 pub mod op_table;
 pub mod opt;
 pub mod parser;
@@ -42,6 +43,39 @@ pub fn compile_source(src: &str, mode: Mode) -> Result<Vec<u8>, String> {
                 .map_err(|e| format!("internal error in the optimizer: {e}"))
         }
     }
+}
+
+/// The report on what the optimizer left undone (calls it kept, and why) and on what each loop does per pass,
+/// for finding where to look when code is slower than it should be. See `opt::optimize_explained` and `loops`.
+pub fn report(src: &str) -> Result<String, String> {
+    let mut m = parser::parse(src)?;
+    comptime::resolve(&mut m)?;
+    // the same checks as a build, so a report is only made for code that compiles
+    compile::compile(&m)?;
+    let notes = opt::optimize_explained(&mut m);
+    let mut out = String::from(
+        "optimizer:
+",
+    );
+    if notes.is_empty() {
+        out.push_str(
+            "  every call was inlined; nothing to report
+",
+        );
+    }
+    for n in notes {
+        out.push_str(&format!(
+            "  {n}
+"
+        ));
+    }
+    out.push_str(
+        "
+loops (after optimizing; one pass, loops inside it counted on their own):
+",
+    );
+    out.push_str(&loops::report(&m));
+    Ok(out)
 }
 
 /// A wasm binary, or wat text, to source text.

@@ -14,6 +14,7 @@ fn multiply(int a, int b) : int {
 ```
 cargo run -- build file.vn [-o out.wasm]
 cargo run -- wat file.vn
+cargo run -- report file.vn        (what the optimizer kept, and what each loop does per pass)
 cargo run -- decompile file.wasm   (or file.wat)
 cargo run -- roundtrip file        (.vn, .wasm or .wat)
 ```
@@ -264,6 +265,41 @@ judged by its size once that call is in place, so a tiny helper never makes its 
 so on), so long, clear names cost nothing in the shipped module.
 
 Errors never depend on the mode: the whole program is type-checked as written first.
+
+### `report`: where to look when code is slow
+
+`report` says what the optimizer left undone, and why, and what each loop does on one pass. It
+points at places to measure; a benchmark decides. For example:
+
+```
+optimizer:
+  days_of stays a call, from render (2 calls): it is 146 syntax-tree nodes (more than 16) and is called from 2 places
+  10 data segments joined into 3 (those within 8 bytes of each other)
+
+loops (after optimizing; one pass, loops inside it counted on their own):
+fn render
+  loop 2: while line < input_end && times < 655360
+    each pass (every branch counted): 573 expressions, 33 loads, 2 stores, 27 branches
+    vector-to-number moves: i16x8.extract_lane_u, i32x4.extract_lane x3, i8x16.bitmask x2, v128.any_true
+    hint: `line` is carried to the next pass, and its new value can wait on a load and a vector-to-number move made from the old one (through feed_bits): passes cannot overlap there
+```
+
+- **Optimizer notes**: each function still called, from where, and why it was not inlined (too
+  big for its number of callers, calls itself, uses `let`, a tail call, several results, or a
+  caller local with the name of a global it uses). Then the functions removed, and what happened to
+  the data segments.
+- **Loops**, counted after inlining, so inlined code counts where it now runs:
+  - loads, stores, branches and calls on one pass;
+  - moves from a vector to a plain number (`extract_lane`, `bitmask`, `any_true`), which cost more
+    on some processors than others;
+  - vector constants made inside the loop: V8 builds a `v128.const` or a splat of a literal again
+    on every pass, where a load from memory is one instruction;
+  - divides by a value known only at run time (a divide by a constant becomes a multiply);
+  - values carried from one pass to the next. One whose new value waits on a load, a vector move,
+    a call or a divide made from its old value keeps passes from overlapping: following a chain of
+    addresses through memory is the usual case. Values a pass sets before reading are not carried.
+
+The checks err towards reporting: an assignment in any branch counts.
 
 ## How the decompiler works
 

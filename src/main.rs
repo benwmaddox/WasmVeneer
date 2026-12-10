@@ -5,6 +5,8 @@ const USAGE: &str = "usage:
   wasmveneer build <file.vn> [-o out.wasm] [--exact] [--strip-names]   compile to a wasm binary
                                              (--strip-names leaves out the debug names section)
   wasmveneer wat <file.vn|file.wasm> [--exact] [--offsets]   compile (or read) and print wat text
+  wasmveneer report <file.vn>                say which calls the optimizer kept (and why) and what each loop
+                                             does per pass, with hints on what may slow it down
   wasmveneer decompile <file.wasm|file.wat>  print source for a wasm module
   wasmveneer roundtrip <file>                check source -> wasm -> source -> wasm gives the same bytes";
 
@@ -62,6 +64,12 @@ fn run(args: &[String]) -> Result<(), String> {
             } else {
                 print!("{}", wasmveneer::to_wat(&wasm)?);
             }
+        }
+        "report" => {
+            print!(
+                "{}",
+                wasmveneer::report(&text(file)?).map_err(|e| format!("{file}: {e}"))?
+            );
         }
         "decompile" => {
             print!(

@@ -1427,6 +1427,10 @@ pub fn parse_int_text(text: &str) -> Result<i128, String> {
 /// A string of 1 to 4 bytes as an `int`, or 5 to 8 bytes as a `long`, little-endian: the
 /// number a load of those bytes from memory gives.
 pub fn string_number(s: &[u8]) -> Option<Expr> {
+    // (longer strings are no number; checked first, since their bytes would shift past 64 bits)
+    if s.len() > 8 {
+        return None;
+    }
     let mut v: u64 = 0;
     for (k, b) in s.iter().enumerate() {
         v |= (*b as u64) << (8 * k);

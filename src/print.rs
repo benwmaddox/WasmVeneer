@@ -21,6 +21,16 @@ pub fn print(m: &Module) -> String {
     p.out
 }
 
+/// One expression as source text, as it would be printed inside a function (for reports that quote code).
+pub fn expr_text(e: &Expr) -> String {
+    let mut p = Printer {
+        out: String::new(),
+        indent: 0,
+        whiles: vec![],
+    };
+    p.expr(e, 0)
+}
+
 struct Printer {
     out: String,
     indent: usize,

@@ -16,6 +16,21 @@ use std::collections::{HashMap, HashSet};
 const INLINE_SIZE: usize = 16;
 
 pub fn optimize(m: &mut Module) {
+    optimize_explained(m);
+}
+
+/// Optimizes `m` like `optimize`, and says what the optimizer left undone and why: each function still called
+/// (with the reason it was not inlined), the functions removed, and what happened to the data segments. When
+/// code is slower than expected, this shows where a call or a separate segment stayed.
+pub fn optimize_explained(m: &mut Module) -> Vec<String> {
+    let funcs_before: Vec<String> = m
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Func(f) => Some(f.name.clone()),
+            _ => None,
+        })
+        .collect();
     inline(m);
     for item in &mut m.items {
         if let Item::Func(f) = item {
@@ -28,14 +43,120 @@ pub fn optimize(m: &mut Module) {
         }
     }
     shake(m);
-    join_data(m);
+    let data_note = join_data(m);
+    let mut notes = kept_calls(m);
+    let after: HashSet<String> = m
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Func(f) => Some(f.name.clone()),
+            _ => None,
+        })
+        .collect();
+    let gone: Vec<String> = funcs_before
+        .into_iter()
+        .filter(|n| !after.contains(n))
+        .collect();
+    if !gone.is_empty() {
+        notes.push(format!(
+            "removed (inlined everywhere, or never called from anything exported): {}",
+            gone.join(", ")
+        ));
+    }
+    notes.extend(data_note);
+    notes
+}
+
+/// One note for each function still called after inlining: who calls it, how often, and why it stayed.
+fn kept_calls(m: &Module) -> Vec<String> {
+    let funcs: Vec<&Func> = m
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Func(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+    let graph: HashMap<&str, Vec<String>> =
+        funcs.iter().map(|f| (f.name.as_str(), calls(f))).collect();
+    let reaches_itself = |start: &str| {
+        let mut seen = HashSet::new();
+        let mut work: Vec<&str> = graph[start].iter().map(|s| s.as_str()).collect();
+        while let Some(n) = work.pop() {
+            if n == start {
+                return true;
+            }
+            if seen.insert(n)
+                && let Some(next) = graph.get(n)
+            {
+                work.extend(next.iter().map(|s| s.as_str()));
+            }
+        }
+        false
+    };
+    let mut notes = vec![];
+    for callee in &funcs {
+        // (caller, calls from it) in source order
+        let mut callers: Vec<(&str, usize)> = vec![];
+        for f in &funcs {
+            let k = graph[f.name.as_str()]
+                .iter()
+                .filter(|c| **c == callee.name)
+                .count();
+            if k > 0 {
+                callers.push((&f.name, k));
+            }
+        }
+        if callers.is_empty() {
+            continue;
+        }
+        let sites: usize = callers.iter().map(|c| c.1).sum();
+        let reason = inline_refusal(callee, reaches_itself(&callee.name), sites).unwrap_or_else(|| {
+            // It could be inlined; what stopped it is in the caller.
+            let globals = global_uses(callee);
+            let clash = funcs.iter().filter(|f| callers.iter().any(|c| c.0 == f.name)).find_map(|f| {
+                let own: HashSet<String> = f
+                    .params
+                    .iter()
+                    .map(|p| p.name.clone())
+                    .chain(all_locals(f).into_iter().map(|l| l.name.clone()))
+                    .collect();
+                globals.iter().find(|g| own.contains(*g)).map(|g| (f.name.clone(), g.clone()))
+            });
+            match clash {
+                Some((caller, g)) => format!(
+                    "it uses the global `{g}`, and `{caller}` has a local of that name, which would take its place"
+                ),
+                None => format!(
+                    "inlining stops after {INLINE_ROUNDS} rounds, and calls nested this deep were not reached"
+                ),
+            }
+        });
+        let from: Vec<String> = callers
+            .iter()
+            .map(|(c, k)| {
+                if *k == 1 {
+                    c.to_string()
+                } else {
+                    format!("{c} ({k} calls)")
+                }
+            })
+            .collect();
+        notes.push(format!(
+            "{} stays a call, from {}: {reason}",
+            callee.name,
+            from.join(", ")
+        ));
+    }
+    notes
 }
 
 /// Joins active data segments that sit close together into one, since each segment costs a few bytes of its
 /// own. Only when every active segment has a fixed address in the same memory and none overlap: then the
 /// order they are written in does not matter, and the bytes between two of them are zero. Nothing is joined
 /// when code refers to segments (`memory.init`, `data.drop`), since that counts them.
-fn join_data(m: &mut Module) {
+/// Says what it did, or why it joined nothing, when there are segments to join.
+fn join_data(m: &mut Module) -> Option<String> {
     const GAP: usize = 8;
     let mut refers = false;
     for item in &m.items {
@@ -50,7 +171,9 @@ fn join_data(m: &mut Module) {
         }
     }
     if refers {
-        return;
+        return Some(
+            "data segments not joined: code uses memory.init or data.drop, which count them".into(),
+        );
     }
     // (item index, memory, start, end, offset type)
     let mut segs: Vec<(usize, String, usize, usize, Option<Ty>)> = vec![];
@@ -58,15 +181,23 @@ fn join_data(m: &mut Module) {
         let Item::Data(d) = item else { continue };
         let Some((mem, Expr::Lit(LitVal::Int(at), s))) = &d.active else {
             if d.active.is_some() {
-                return;
+                return Some(
+                    "data segments not joined: one has an address that is not a fixed number"
+                        .into(),
+                );
             }
             continue;
         };
-        let Ok(at) = usize::try_from(*at) else { return };
+        let Ok(at) = usize::try_from(*at) else {
+            return Some("data segments not joined: one has an address out of range".into());
+        };
         segs.push((k, mem.clone(), at, at + d.bytes.len(), *s));
     }
-    if segs.len() < 2 || segs.iter().any(|s| s.1 != segs[0].1) {
-        return;
+    if segs.len() < 2 {
+        return None;
+    }
+    if segs.iter().any(|s| s.1 != segs[0].1) {
+        return Some("data segments not joined: they are in different memories".into());
     }
     // The gaps are known to be zero only in a memory the module makes itself: an imported or shared memory
     // may already hold bytes there, and joining would write zeros over them.
@@ -74,12 +205,15 @@ fn join_data(m: &mut Module) {
         |i| matches!(i, Item::Memory(x) if x.name == segs[0].1 && x.import.is_none() && !x.shared),
     );
     if !own {
-        return;
+        return Some(
+            "data segments not joined: the memory is imported or shared, so the bytes between them may not be zero"
+                .into(),
+        );
     }
     let mut sorted = segs.clone();
     sorted.sort_by_key(|s| s.2);
     if sorted.windows(2).any(|w| w[1].2 < w[0].3) {
-        return;
+        return Some("data segments not joined: two of them overlap".into());
     }
     // Groups of segments close enough to join, each written as one segment where its first one was.
     let bytes_of = |k: usize, m: &Module| match &m.items[k] {
@@ -120,6 +254,18 @@ fn join_data(m: &mut Module) {
         k += 1;
         !drop.contains(&(k - 1))
     });
+    let left = segs.len() - drop.len();
+    Some(if drop.is_empty() {
+        format!(
+            "{} data segments, none within {GAP} bytes of another, so none joined",
+            segs.len()
+        )
+    } else {
+        format!(
+            "{} data segments joined into {left} (those within {GAP} bytes of each other)",
+            segs.len()
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -671,8 +817,43 @@ fn fold_stmt(s: &mut Stmt) {
 // ---------------------------------------------------------------------------
 // Inlining
 
+/// Inlining runs at most this many rounds; each round inlines the functions that call no other candidate.
+const INLINE_ROUNDS: usize = 4;
+
+/// Why `f` is not inlined where it is called, or None when it can be. `recursive`: it reaches itself through
+/// calls. `call_sites`: how many calls to it the module has. The inliner and the report (`explain`) both ask
+/// this, so the report says exactly what the inliner decided.
+fn inline_refusal(f: &Func, recursive: bool, call_sites: usize) -> Option<String> {
+    if recursive {
+        return Some("it calls itself (directly or through other functions)".into());
+    }
+    if has_let(f) {
+        return Some("it keeps values on the stack (`let`, or block params)".into());
+    }
+    if has_tail_call(f) {
+        return Some("it makes a tail call, which leaves the function it is written in".into());
+    }
+    if f.results.len() > 1 {
+        return Some("it gives several results".into());
+    }
+    let n = size(f);
+    if n > INLINE_SIZE {
+        if call_sites != 1 {
+            return Some(format!(
+                "it is {n} syntax-tree nodes (more than {INLINE_SIZE}) and is called from {call_sites} places"
+            ));
+        }
+        if f.export.is_some() {
+            return Some(format!(
+                "it is {n} syntax-tree nodes (more than {INLINE_SIZE}) and exported, so it stays anyway"
+            ));
+        }
+    }
+    None
+}
+
 fn inline(m: &mut Module) {
-    for _round in 0..4 {
+    for _round in 0..INLINE_ROUNDS {
         let funcs: HashMap<String, Func> = m
             .items
             .iter()
@@ -719,12 +900,8 @@ fn inline(m: &mut Module) {
         let cands: HashMap<String, (Func, HashSet<String>)> = funcs
             .iter()
             .filter(|(n, f)| {
-                !recursive(n)
-                    && !has_let(f)
-                    && !has_tail_call(f)
-                    && f.results.len() <= 1
-                    && (size(f) <= INLINE_SIZE
-                        || (count.get(n.as_str()) == Some(&1) && f.export.is_none()))
+                inline_refusal(f, recursive(n), count.get(n.as_str()).copied().unwrap_or(0))
+                    .is_none()
             })
             .map(|(n, f)| (n.clone(), (f.clone(), global_uses(f))))
             .collect();
