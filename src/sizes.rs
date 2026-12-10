@@ -12,12 +12,23 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Where a module's bytes go. `consts`: the module's int consts and their values; `addresses`: which of them
 /// address memory (see `address_consts`).
+/// Bytes `bytes` take gzipped at the highest level: a deflate stream plus gzip's 18 bytes of header and
+/// trailer. Sites and contests that rank gzipped size may use another compressor (zopfli finds a few percent
+/// more), so this is close rather than exact.
+pub fn gzipped(bytes: &[u8]) -> usize {
+    miniz_oxide::deflate::compress_to_vec(bytes, 10).len() + 18
+}
+
 pub fn breakdown(
     wasm: &[u8],
     consts: &[(String, Ty, i128)],
     addresses: &HashSet<String>,
 ) -> Result<Vec<String>, String> {
-    let shipped = crate::without_custom_sections(wasm)?.len();
+    let stripped = crate::without_custom_sections(wasm)?;
+    let shipped = stripped.len();
+    // the code and data sections' bytes, to compress each alone
+    let mut code_section: &[u8] = &[];
+    let mut data_section: &[u8] = &[];
     let mut names_bytes = 0;
     let mut data_bytes = 0;
     let mut imported_funcs = 0u32;
@@ -46,8 +57,12 @@ pub fn breakdown(
                     }
                 }
             }
+            wasmparser::Payload::CodeSectionStart {
+                unchecked_range: r, ..
+            } => code_section = wasm.get(r.start as usize..r.end as usize).unwrap_or(&[]),
             wasmparser::Payload::DataSection(r) => {
                 data_bytes += (r.range().end - r.range().start) as usize;
+                data_section = &wasm[r.range().start as usize..r.range().end as usize];
                 for d in r {
                     let d = d.map_err(|e| e.to_string())?;
                     if let wasmparser::DataKind::Active { offset_expr, .. } = d.kind {
@@ -78,13 +93,31 @@ pub fn breakdown(
         }
     }
     let code: usize = bodies.iter().map(|b| b.1).sum();
-    let mut out = vec![format!(
-        "{shipped} bytes as shipped: {code} in function bodies, {data_bytes} in data, the rest in types, \
-         imports, exports and the like"
-    )];
+    let mut out = vec![
+        format!(
+            "{shipped} bytes as shipped: {code} in function bodies, {data_bytes} in data, the rest in types, \
+             imports, exports and the like"
+        ),
+        format!(
+            "{} bytes gzipped (deflate at its highest level): code alone {}, data alone {}. Gzip shrinks \
+             repeated byte runs, so a change can save raw bytes and still cost gzipped ones",
+            gzipped(&stripped),
+            if code_section.is_empty() {
+                0
+            } else {
+                gzipped(code_section)
+            },
+            if data_section.is_empty() {
+                0
+            } else {
+                gzipped(data_section)
+            },
+        ),
+    ];
     if names_bytes > 0 {
         out.push(format!(
-            "plus {names_bytes} bytes of debug names, which build --strip-names leaves out"
+            "plus {names_bytes} bytes of debug names ({} gzipped), which build --strip-names leaves out",
+            gzipped(wasm).saturating_sub(gzipped(&stripped))
         ));
     }
     bodies.sort_by(|a, b| b.1.cmp(&a.1));

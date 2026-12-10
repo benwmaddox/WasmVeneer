@@ -316,6 +316,7 @@ fn render
 size:
   11 data segments joined into 4 (those within 8 bytes of each other)
   4039 bytes as shipped: 2203 in function bodies, 1703 in data, the rest in types, imports, exports and the like
+  2119 bytes gzipped (deflate at its highest level): code alone 1499, data alone 542. ...
   largest function bodies (bytes): render 1891, days_of 252, month_of 43
   data by table (named by the const at its start; bytes): DAY_MASKS 892 (129 zero), MONTH_GROUPS 224 (1 zero), MONTHS 128 (48 zero), ...
 ```
@@ -325,12 +326,13 @@ size:
   results, or a caller local with the name of a global it uses).
 - **Size**: for `--goal size`, which functions were inlined and the bytes each saved, and which
   were kept and the bytes inlining would have added. Then the functions removed or merged, the
-  data segments, the shipped size split into code and data, the debug names, and the largest
-  functions. Then suggestions:
+  data segments, the shipped size split into code and data, the gzipped size (deflate at its
+  highest level, within about 1% of `gzip -9`; contests such as calculated.world rank gzipped
+  size), the debug names, and the largest functions. Then suggestions:
   - a number written many times, with the immutable global to declare in its place
-    (`global int THREE_BYTES = 16777215;`) and the bytes that saves before gzip. Gzip already
-    shrinks repeats (on `fast.vn` this saves 24 bytes raw but adds 15 gzipped), and in a hot loop
-    a global is a load where a literal is free, so it is not done for you;
+    (`global int THREE_BYTES = 16777215;`), measured in a trial build raw and gzipped. Gzip
+    already shrinks repeats (on `fast.vn` it saves 7 bytes raw but adds 4 gzipped), and in a hot
+    loop a global is a load where a literal is free, so it is not done for you;
   - exported functions that each only return a different number: with a memory layout that made
     the numbers equal, the functions would merge into one behind every export.
   Then the data by table: each const used to address memory (in a load, a store, an `offset=`,

@@ -293,6 +293,9 @@ fn number_written_often() {
         "suggestion: 16777215 (const MASK) is written 6 times, 5 bytes each",
     );
     has(&r, "`global int MASK = 16777215;` in place of the const");
+    // the change is measured in a trial build, raw and gzipped
+    has(&r, "Measured: raw ");
+    has(&r, ", gzipped ");
     // only suggested: the module still has the literals
     let wasm = wasmveneer::compile_for(src, wasmveneer::Goal::Size).unwrap();
     assert!(
@@ -347,4 +350,16 @@ fn scan_with_end_test() {
         &r,
         "(`i32.store8(end, 10);`), lets the loop be `while i32.load8_u(p) != 10`",
     );
+}
+
+/// The size part gives the gzipped size, and what the debug names cost gzipped.
+#[test]
+fn gzipped_size() {
+    let r = report("export memory 1;
+export fn f(int x) : int { x * 3 + 1 }
+");
+    has(&r, " bytes gzipped (deflate at its highest level): code alone ");
+    has(&r, "bytes of debug names (");
+    // repeats compress: a kilobyte of zeros gzips to a few dozen bytes
+    assert!(wasmveneer::sizes::gzipped(&[0u8; 1024]) < 40);
 }

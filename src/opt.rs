@@ -337,7 +337,8 @@ pub fn export_hints(m: &Module) -> Vec<String> {
 /// (`i32.const 16777215` is 5 bytes), where reading an immutable global costs 2 (`global.get 0`) after a few
 /// bytes to declare it. Only suggested, not done: gzip already shrinks repeated bytes, so the change can make
 /// the compressed module bigger, and an engine turns a literal into the instruction itself where a global is a
-/// load. `consts`: the source's integer consts, to name a number by the const it came from.
+/// load. Each suggestion is measured: a trial module with the global, raw and gzipped. `consts`: the source's
+/// integer consts, to name a number by the const it came from.
 pub fn number_hints(m: &Module, consts: &[(String, Ty, i128)]) -> Vec<String> {
     let mut uses: Vec<((i128, Ty), usize)> = vec![];
     for item in &m.items {
@@ -372,10 +373,71 @@ pub fn number_hints(m: &Module, consts: &[(String, Ty, i128)]) -> Vec<String> {
         })
         .collect();
     found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    // (raw, gzipped) bytes of a module as shipped
+    let measure = |m: &Module| -> Option<(i64, i64)> {
+        let wasm = crate::compile::compile_with(m, true).ok()?;
+        let w = crate::without_custom_sections(&wasm).ok()?;
+        Some((w.len() as i64, crate::sizes::gzipped(&w) as i64))
+    };
+    let before = measure(m);
+    // a name no function, param, local or global uses
+    let mut taken: HashSet<String> = HashSet::new();
+    for item in &m.items {
+        match item {
+            Item::Func(f) => {
+                taken.insert(f.name.clone());
+                taken.extend(f.params.iter().map(|p| p.name.clone()));
+                taken.extend(all_locals(f).into_iter().map(|l| l.name.clone()));
+            }
+            Item::Global(g) => {
+                taken.insert(g.name.clone());
+            }
+            _ => {}
+        }
+    }
+    let free = (0..).map(|k| format!("number_{k}")).find(|n| !taken.contains(n)).unwrap_or_default();
+    // what the change does, measured: the module with this number read from a new global
+    let measured = |v: i128, t: Ty| -> String {
+        let mut trial = m.clone();
+        for item in &mut trial.items {
+            if let Item::Func(f) = item {
+                each_func_expr_mut(f, &mut |e| {
+                    if let Expr::Lit(LitVal::Int(x), s) = e
+                        && *x == v
+                        && LitVal::Int(0).ty(*s) == t
+                    {
+                        *e = Expr::Var(free.clone());
+                    }
+                });
+            }
+        }
+        trial.items.push(Item::Global(Global {
+            export: None,
+            import: None,
+            mutable: false,
+            ty: t,
+            name: free.clone(),
+            init: Some(int_lit(v, t)),
+        }));
+        let change = |d: i64| match d {
+            d if d < 0 => format!("{} smaller", -d),
+            0 => "the same".to_string(),
+            d => format!("{d} bigger"),
+        };
+        match (before, measure(&trial)) {
+            (Some((raw0, gz0)), Some((raw1, gz1))) => format!(
+                "Measured: raw {}, gzipped {}{}",
+                change(raw1 - raw0),
+                change(gz1 - gz0),
+                if gz1 >= gz0 { ", so it does not pay where the download is gzipped" } else { "" }
+            ),
+            _ => "It could not be measured (the trial did not compile)".to_string(),
+        }
+    };
     found
         .into_iter()
         .take(5)
-        .map(|(saved, v, t, n, width)| {
+        .map(|(_, v, t, n, width)| {
             let from = consts.iter().find(|c| c.1 == t && c.2 == v).map(|c| c.0.as_str());
             let (name, origin) = match from {
                 Some(c) => (c.to_string(), format!(" (const {c})")),
@@ -395,11 +457,11 @@ pub fn number_hints(m: &Module, consts: &[(String, Ty, i128)]) -> Vec<String> {
             };
             format!(
                 "suggestion: {v}{origin} is written {n} times, {width} bytes each. Declared once as an \
-                 immutable global, `global {} {name} = {literal};`{}, each use is 2 bytes: about {saved} \
-                 bytes smaller before gzip. Gzip already shrinks repeats, so compare the gzipped size; in a hot \
-                 loop a global is a load where a literal is free",
+                 immutable global, `global {} {name} = {literal};`{}, each use is 2 bytes. {}. In a hot loop a \
+                 global is a load where a literal is free",
                 t.name(),
                 if from.is_some() { " in place of the const" } else { "" },
+                measured(v, t),
             )
         })
         .collect()

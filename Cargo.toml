@@ -12,6 +12,8 @@ wasmprinter = "0.264.0"
 wat = "1.264.0"
 # Runs `const` values and `build` blocks while compiling.
 wasmi = { version = "2.0.5", features = ["simd"] }
+# Deflate, for the gzipped size `report` gives (sites and contests rank modules gzipped).
+miniz_oxide = "0.8.9"
 
 [dev-dependencies]
 wast = "264.0.0"
