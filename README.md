@@ -255,6 +255,11 @@ instruction as written. The optimizer:
   nodes or fewer) and functions called from only one place;
 - folds constants: `2 * 3 + 1` becomes `7`, `if true { a } else { b }` becomes `a`
   (it never folds anything that traps at run time, such as `7 / 0`);
+- folds a range check into one unsigned compare: `x >= 1 && x <= 31` becomes
+  `i32.le_u(x - 1, 30)`, since a value below 1 wraps around to a large unsigned one. Only when
+  `x` has no side effects, and only for two tests next to each other in a chain;
+- merges functions with the same type, params, locals and body: the others' calls and exports
+  go to the first;
 - removes functions, imports, globals and memory that nothing exported can reach;
 - joins data segments that sit within 8 bytes of each other, when none overlap (each segment
   costs a few bytes of its own).
@@ -276,6 +281,10 @@ judged by its size once that call is in place, so a tiny helper never makes its 
 so on), so long, clear names cost nothing in the shipped module.
 
 Errors never depend on the mode: the whole program is type-checked as written first.
+
+The optimizer only makes changes that never make code slower or bigger (inlining follows the
+goal). Changes that trade one for the other, or reshape the program, are suggested by `report`
+with what to write instead, so what a source compiles to stays predictable.
 
 ### `report`: where to look when code is slow
 
@@ -315,8 +324,15 @@ size:
   it would cost too many bytes for the goal, it calls itself, uses `let`, a tail call, several
   results, or a caller local with the name of a global it uses).
 - **Size**: for `--goal size`, which functions were inlined and the bytes each saved, and which
-  were kept and the bytes inlining would have added. Then the functions removed, the data
-  segments, the shipped size split into code and data, the debug names, and the largest functions.
+  were kept and the bytes inlining would have added. Then the functions removed or merged, the
+  data segments, the shipped size split into code and data, the debug names, and the largest
+  functions. Then suggestions:
+  - a number written many times, with the immutable global to declare in its place
+    (`global int THREE_BYTES = 16777215;`) and the bytes that saves before gzip. Gzip already
+    shrinks repeats (on `fast.vn` this saves 24 bytes raw but adds 15 gzipped), and in a hot loop
+    a global is a load where a literal is free, so it is not done for you;
+  - exported functions that each only return a different number: with a memory layout that made
+    the numbers equal, the functions would merge into one behind every export.
   Then the data by table: each const used to address memory (in a load, a store, an `offset=`,
   or a local or function result that ends up in one) names the bytes from its address up to the
   next one, with how many are zero. A table that is mostly zero, or that a short loop could fill,
@@ -340,7 +356,11 @@ size:
     which costs time when the arm is often skipped; when the arm nearly always runs, working it
     out early lets it overlap with the test, so the hint names the trade rather than a fix. Only
     work that could move without changing what the program does is named: nothing between it and
-    the `if` changes what it reads, and nothing after the `if` needs it.
+    the `if` changes what it reads, and nothing after the `if` needs it;
+  - a chain of three or more loads in a pass, each address made from the last load's value: a
+    table keyed by another table's answer. One wider entry holding both answers takes one load;
+  - a scan that tests the end and then the byte (`p < end && i32.load8_u(p) != 10`): with the
+    stop byte written just past the end once (`i32.store8(end, 10);`), the loop needs one test.
 
 The checks err towards reporting: an assignment in any branch counts.
 

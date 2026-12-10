@@ -26,9 +26,9 @@ pub fn resolve(m: &mut Module) -> Result<(), String> {
     resolve_keeping(m).map(|_| ())
 }
 
-/// Like `resolve`, and gives the int consts' values, in the order they are declared (the size report names data
-/// by them).
-pub fn resolve_keeping(m: &mut Module) -> Result<Vec<(String, i128)>, String> {
+/// Like `resolve`, and gives the integer consts' values and types, in the order they are declared (the size
+/// report names data and numbers by them).
+pub fn resolve_keeping(m: &mut Module) -> Result<Vec<(String, Ty, i128)>, String> {
     let mut kept = vec![];
     if !m
         .items
@@ -63,9 +63,9 @@ pub fn resolve_keeping(m: &mut Module) -> Result<Vec<(String, i128)>, String> {
                     _ => eval_const(&done, &c.name, c.ty, value)?,
                 };
                 if let Expr::Lit(LitVal::Int(v), _) = &lit
-                    && c.ty == Ty::Int
+                    && matches!(c.ty, Ty::Int | Ty::UInt | Ty::Long | Ty::ULong)
                 {
-                    kept.push((c.name.clone(), *v));
+                    kept.push((c.name.clone(), c.ty, *v));
                 }
                 values.insert(c.name, lit);
             }

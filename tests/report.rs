@@ -278,3 +278,73 @@ fn data_by_table() {
     lacks(&r, "below every named table");
     lacks(&r, "NONE");
 }
+
+// ---------------------------------------------------------------------------
+// Suggestions: changes with a trade-off are shown, not made
+
+#[test]
+fn number_written_often() {
+    let src = "export memory 1;\nconst int MASK = 0xFFFFFF;\nexport fn f(int p) : int {\n  \
+               (i32.load(p) & MASK) + (i32.load(p + 4) & MASK) + (i32.load(p + 8) & MASK) + (i32.load(p + 12) & MASK) \
+               + (i32.load(p + 16) & MASK) + (i32.load(p + 20) & MASK)\n}\n";
+    let r = wasmveneer::report(src, wasmveneer::Goal::Size).unwrap();
+    has(
+        &r,
+        "suggestion: 16777215 (const MASK) is written 6 times, 5 bytes each",
+    );
+    has(&r, "`global int MASK = 16777215;` in place of the const");
+    // only suggested: the module still has the literals
+    let wasm = wasmveneer::compile_for(src, wasmveneer::Goal::Size).unwrap();
+    assert!(
+        !wasmveneer::decompile_bytes(&wasm)
+            .unwrap()
+            .contains("global ")
+    );
+}
+
+#[test]
+fn exports_that_return_numbers() {
+    let src =
+        "export memory 1;\nexport fn input_ptr() : int { 256 }\nexport fn cap() : int { 65536 }\n";
+    let r = wasmveneer::report(src, wasmveneer::Goal::Size).unwrap();
+    has(
+        &r,
+        "suggestion: input_ptr returns 256, cap returns 65536: exported functions that only return a number",
+    );
+}
+
+#[test]
+fn chain_of_loads() {
+    let r = report(
+        "export memory 1;\nexport fn f(int n) : int {\n  int s = 0;\n  int i = 0;\n  while i < n {\n    \
+         int a = i32.load(i * 4);\n    int b = i32.load(a);\n    int c = i32.load8_u(b + 8);\n    s = s + c;\n    \
+         i = i + 1;\n  }\n  s\n}\n",
+    );
+    has(&r, "hint: a chain of 3 loads runs through each pass");
+    has(&r, "(it ends at `i32.load8_u(b + 8)`)");
+}
+
+/// Two loads deep is a lookup keyed by the input: no hint.
+#[test]
+fn two_loads_are_no_chain() {
+    let r = report(
+        "export memory 1;\nexport fn f(int n) : int {\n  int s = 0;\n  int i = 0;\n  while i < n {\n    \
+         s = s + i32.load(i32.load(i * 4));\n    i = i + 1;\n  }\n  s\n}\n",
+    );
+    lacks(&r, "chain of");
+}
+
+#[test]
+fn scan_with_end_test() {
+    let r = report(
+        "export memory 1;\nexport fn f(int p, int end) : int {\n  while p < end && i32.load8_u(p) != 10 { p = p + 1; }\n  p\n}\n",
+    );
+    has(
+        &r,
+        "hint: each pass tests `p < end` and then the memory at `p`",
+    );
+    has(
+        &r,
+        "(`i32.store8(end, 10);`), lets the loop be `while i32.load8_u(p) != 10`",
+    );
+}

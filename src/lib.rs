@@ -91,6 +91,12 @@ pub fn report(src: &str, goal: Goal) -> Result<String, String> {
         for n in sizes::breakdown(&wasm, &consts, &addresses)? {
             line(&mut out, &n);
         }
+        for n in opt::export_hints(&m) {
+            line(&mut out, &n);
+        }
+        for n in opt::number_hints(&m, &consts) {
+            line(&mut out, &n);
+        }
     }
     Ok(out)
 }

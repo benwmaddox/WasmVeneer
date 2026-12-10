@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// address memory (see `address_consts`).
 pub fn breakdown(
     wasm: &[u8],
-    consts: &[(String, i128)],
+    consts: &[(String, Ty, i128)],
     addresses: &HashSet<String>,
 ) -> Result<Vec<String>, String> {
     let shipped = crate::without_custom_sections(wasm)?.len();
@@ -109,7 +109,7 @@ pub fn breakdown(
 /// The data bytes of each table, largest first, with how many are zero.
 fn data_by_table(
     segments: &[(i128, Vec<u8>)],
-    consts: &[(String, i128)],
+    consts: &[(String, Ty, i128)],
     addresses: &HashSet<String>,
 ) -> Vec<String> {
     let total: usize = segments.iter().map(|s| s.1.len()).sum();
@@ -125,7 +125,7 @@ fn data_by_table(
     };
     // table starts in address order; where two consts share an address, the first declared names it
     let mut starts: BTreeMap<i128, &str> = BTreeMap::new();
-    for (name, v) in consts {
+    for (name, _, v) in consts {
         if addresses.contains(name) && names_data(*v) {
             starts.entry(*v).or_insert(name);
         }

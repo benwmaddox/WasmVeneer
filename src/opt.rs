@@ -3,7 +3,13 @@
 //! - inlining: a call is replaced by the function's body. Which calls depends on the goal (`Goal`): with no
 //!   goal, small functions and functions called from one place; for speed, every function that can be; for
 //!   size, those whose inlining does not make the module bigger.
-//! - constant folding: `2 * 3 + 1` becomes `7`; `if true { a } else { b }` becomes `a`.
+//! - constant folding: `2 * 3 + 1` becomes `7`; `if true { a } else { b }` becomes `a`; a range check
+//!   `x >= 1 && x <= 31` becomes one unsigned compare, `i32.le_u(x - 1, 30)`.
+//! - merging: functions with the same type, locals and body become one.
+//!
+//! Only changes that never make code slower or bigger are made unasked (inlining follows the goal). Changes
+//! that trade one for the other are suggested by the report instead (`number_hints`, and the loop report),
+//! so what a source compiles to stays predictable.
 //! - tree shaking: functions, imports, globals and memory that nothing
 //!   exported can reach are removed.
 //!
@@ -75,7 +81,7 @@ pub fn optimize_for(m: &mut Module, goal: Goal) -> Notes {
     for (n, d) in trials.iter().filter(|t| *t.1 > 0) {
         notes.size.push(format!("{n} kept as a call: inlining it would add {d} bytes"));
     }
-    let data_note = finish(m);
+    let (merged, data_note) = finish(m);
     notes.speed = kept_calls(m, goal, &size_kept);
     let after: HashSet<String> = m
         .items
@@ -87,8 +93,11 @@ pub fn optimize_for(m: &mut Module, goal: Goal) -> Notes {
         .collect();
     let gone: Vec<String> = funcs_before
         .into_iter()
-        .filter(|n| !after.contains(n))
+        .filter(|n| !after.contains(n) && !merged.iter().any(|(dup, _)| dup == n))
         .collect();
+    for (dup, kept) in &merged {
+        notes.size.push(format!("{dup} merged into {kept}: the same type, locals and body"));
+    }
     if !gone.is_empty() {
         notes.size.push(format!(
             "removed (inlined everywhere, or never called from anything exported): {}",
@@ -99,8 +108,9 @@ pub fn optimize_for(m: &mut Module, goal: Goal) -> Notes {
     notes
 }
 
-/// The passes after inlining: folding, tree shaking, joining data. Says what happened to the data segments.
-fn finish(m: &mut Module) -> Option<String> {
+/// The passes after inlining: folding, merging, tree shaking, joining data. Gives the functions merged (each
+/// with the one it became) and what happened to the data segments.
+fn finish(m: &mut Module) -> (Vec<(String, String)>, Option<String>) {
     for item in &mut m.items {
         if let Item::Func(f) = item {
             for l in &mut f.locals {
@@ -111,8 +121,288 @@ fn finish(m: &mut Module) -> Option<String> {
             fold_block(&mut f.body);
         }
     }
+    let merged = merge_same(m);
     shake(m);
-    join_data(m)
+    (merged, join_data(m))
+}
+
+// ---------------------------------------------------------------------------
+// Merging functions that are the same
+
+/// Functions with the same type, params, locals and body become one: calls to the others, their exports and
+/// any other reference go to the first. Several exports often return the same number, and inlining can leave
+/// two helpers alike. Gives each merged function with the one it became.
+fn merge_same(m: &mut Module) -> Vec<(String, String)> {
+    let funcs: Vec<&Func> = m
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Func(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+    // a function without its name and export, to compare
+    let shape = |f: &Func| Func {
+        name: String::new(),
+        export: None,
+        ..f.clone()
+    };
+    let shapes: Vec<Func> = funcs.iter().map(|f| shape(f)).collect();
+    let mut into: HashMap<String, String> = HashMap::new();
+    let mut merged = vec![];
+    for (i, f) in funcs.iter().enumerate() {
+        if let Some(j) = (0..i).find(|&j| !into.contains_key(&funcs[j].name) && shapes[j] == shapes[i]) {
+            into.insert(f.name.clone(), funcs[j].name.clone());
+            merged.push((f.name.clone(), funcs[j].name.clone()));
+        }
+    }
+    if into.is_empty() {
+        return merged;
+    }
+    // the merged functions' exports now name the function they became
+    let mut exports = vec![];
+    m.items.retain(|i| match i {
+        Item::Func(f) if into.contains_key(&f.name) => {
+            if let Some(e) = &f.export {
+                exports.push(Item::Export(Export {
+                    name: e.clone(),
+                    kind: ExportKind::Func,
+                    target: into[&f.name].clone(),
+                }));
+            }
+            false
+        }
+        _ => true,
+    });
+    m.items.extend(exports);
+    let rename = |n: &mut String| {
+        if let Some(k) = into.get(n) {
+            *n = k.clone();
+        }
+    };
+    let mut fix = |e: &mut Expr| match e {
+        Expr::Call(n, _) => rename(n),
+        Expr::Op { name, imms, .. } if matches!(name.as_str(), "call" | "return_call" | "ref.func") => {
+            for i in imms {
+                if let Imm::Word(w) = i {
+                    rename(w);
+                }
+            }
+        }
+        _ => {}
+    };
+    for item in &mut m.items {
+        match item {
+            Item::Func(f) => each_func_expr_mut(f, &mut fix),
+            Item::Global(g) => g.init.iter_mut().for_each(|e| each_expr_mut(e, &mut fix)),
+            Item::Table(t) => t.init.iter_mut().for_each(|e| each_expr_mut(e, &mut fix)),
+            Item::Export(e) if e.kind == ExportKind::Func => rename(&mut e.target),
+            Item::Start(f) => rename(f),
+            Item::Elem(e) => match &mut e.items {
+                ElemItems::Funcs(fs) => fs.iter_mut().for_each(&rename),
+                ElemItems::Exprs(_, es) => es.iter_mut().for_each(|e| each_expr_mut(e, &mut fix)),
+            },
+            _ => {}
+        }
+    }
+    merged
+}
+
+/// Calls `f` on every expression in a function (locals' initial values and the body), inside first. Does not go
+/// into `v128.const`'s arguments, which must stay literals.
+fn each_func_expr_mut(func: &mut Func, f: &mut dyn FnMut(&mut Expr)) {
+    for l in &mut func.locals {
+        if let Some(e) = &mut l.init {
+            each_expr_mut(e, f);
+        }
+    }
+    each_block_mut(&mut func.body, f);
+}
+
+fn each_block_mut(b: &mut Block, f: &mut dyn FnMut(&mut Expr)) {
+    for st in &mut b.stmts {
+        match st {
+            Stmt::Expr(e)
+            | Stmt::Assign(_, e)
+            | Stmt::Local(Local { init: Some(e), .. })
+            | Stmt::Let(_, e)
+            | Stmt::BrIf(_, e)
+            | Stmt::Return(Some(e))
+            | Stmt::Br(_, Some(e)) => each_expr_mut(e, f),
+            Stmt::BrTable(_, _, v, e) => {
+                if let Some(v) = v {
+                    each_expr_mut(v, f);
+                }
+                each_expr_mut(e, f);
+            }
+            Stmt::While { cond, body, .. } => {
+                each_expr_mut(cond, f);
+                each_block_mut(body, f);
+            }
+            _ => {}
+        }
+    }
+    if let Some(t) = &mut b.tail {
+        each_expr_mut(t, f);
+    }
+}
+
+fn each_expr_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
+    match e {
+        Expr::Lit(..) | Expr::Var(_) => {}
+        Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Tee(_, x) => each_expr_mut(x, f),
+        Expr::Binary(_, a, b) => {
+            each_expr_mut(a, f);
+            each_expr_mut(b, f);
+        }
+        Expr::Op { name, .. } if name == "v128.const" => {}
+        Expr::Call(_, args) | Expr::Op { args, .. } | Expr::Tuple(args) => {
+            args.iter_mut().for_each(|a| each_expr_mut(a, f))
+        }
+        Expr::BrIf { value, cond, .. } => {
+            each_expr_mut(value, f);
+            each_expr_mut(cond, f);
+        }
+        Expr::BrOn { value, .. } => each_expr_mut(value, f),
+        Expr::If {
+            params,
+            cond,
+            then,
+            els,
+            ..
+        } => {
+            params.iter_mut().for_each(|p| each_expr_mut(&mut p.init, f));
+            each_expr_mut(cond, f);
+            each_block_mut(then, f);
+            if let Some(b) = els {
+                each_block_mut(b, f);
+            }
+        }
+        Expr::Block { params, body, .. } | Expr::Loop { params, body, .. } => {
+            params.iter_mut().for_each(|p| each_expr_mut(&mut p.init, f));
+            each_block_mut(body, f);
+        }
+    }
+    f(e);
+}
+
+// ---------------------------------------------------------------------------
+// Numbers written many times (a size suggestion)
+
+/// Bytes a signed LEB128 number takes, as wasm writes `i32.const` and `i64.const`.
+fn leb_bytes(mut v: i128) -> usize {
+    let mut n = 1;
+    while !(-64..64).contains(&v) {
+        v >>= 7;
+        n += 1;
+    }
+    n
+}
+
+/// A suggestion when several exported functions only return a number, each a different one: functions with the
+/// same body are merged (one function, several exports), so a memory layout that made the numbers equal would
+/// drop all but one. Each such function costs its entry in the function section and a body of a few bytes.
+pub fn export_hints(m: &Module) -> Vec<String> {
+    // (export name, number, bytes the function takes)
+    let mut numbers: Vec<(String, i128, usize)> = vec![];
+    for item in &m.items {
+        if let Item::Func(f) = item
+            && let Some(e) = &f.export
+            && f.params.is_empty()
+            && f.locals.is_empty()
+            && f.body.stmts.is_empty()
+            && let Some(Expr::Lit(LitVal::Int(v), _)) = f.body.tail.as_deref()
+        {
+            // function section entry, body size, local count, the const, end
+            numbers.push((e.clone(), *v, 1 + 1 + 1 + 1 + leb_bytes(*v) + 1));
+        }
+    }
+    let distinct: HashSet<i128> = numbers.iter().map(|n| n.1).collect();
+    if numbers.len() < 2 || distinct.len() < 2 {
+        return vec![];
+    }
+    numbers.sort_by(|a, b| a.2.cmp(&b.2));
+    let saved: usize = numbers[..numbers.len() - 1].iter().map(|n| n.2).sum();
+    let largest = numbers.iter().map(|n| n.1).max().unwrap_or(0);
+    let list: Vec<String> = numbers.iter().map(|(e, v, _)| format!("{e} returns {v}")).collect();
+    vec![format!(
+        "suggestion: {}: exported functions that only return a number. Functions with the same body are merged, \
+         so if the memory layout let them all return one number (say {largest}, with the input placed there), \
+         one function would back every export: about {saved} bytes smaller",
+        list.join(", ")
+    )]
+}
+
+/// Suggestions for numbers written many times in an optimized module. Each use costs the number's full width
+/// (`i32.const 16777215` is 5 bytes), where reading an immutable global costs 2 (`global.get 0`) after a few
+/// bytes to declare it. Only suggested, not done: gzip already shrinks repeated bytes, so the change can make
+/// the compressed module bigger, and an engine turns a literal into the instruction itself where a global is a
+/// load. `consts`: the source's integer consts, to name a number by the const it came from.
+pub fn number_hints(m: &Module, consts: &[(String, Ty, i128)]) -> Vec<String> {
+    let mut uses: Vec<((i128, Ty), usize)> = vec![];
+    for item in &m.items {
+        if let Item::Func(f) = item {
+            walk_func(f, &mut |n| {
+                if let Node::Expr(Expr::Lit(LitVal::Int(v), s)) = n {
+                    let t = LitVal::Int(0).ty(*s);
+                    if matches!(t, Ty::Int | Ty::UInt | Ty::Long | Ty::ULong) {
+                        match uses.iter_mut().find(|u| u.0 == (*v, t)) {
+                            Some(u) => u.1 += 1,
+                            None => uses.push(((*v, t), 1)),
+                        }
+                    }
+                }
+            });
+        }
+    }
+    // (bytes saved, value, type, uses, width)
+    let mut found: Vec<(usize, i128, Ty, usize, usize)> = uses
+        .into_iter()
+        .filter_map(|((v, t), n)| {
+            let bits = match t {
+                Ty::UInt => v as u32 as i32 as i128,
+                Ty::ULong => v as u64 as i64 as i128,
+                _ => v,
+            };
+            let width = 1 + leb_bytes(bits);
+            // type, mutability, the const instruction, end; then two bytes a use
+            let shared = 3 + width + n * 2;
+            let inline = n * width;
+            (inline >= shared + 4).then(|| (inline - shared, v, t, n, width))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    found
+        .into_iter()
+        .take(5)
+        .map(|(saved, v, t, n, width)| {
+            let from = consts.iter().find(|c| c.1 == t && c.2 == v).map(|c| c.0.as_str());
+            let (name, origin) = match from {
+                Some(c) => (c.to_string(), format!(" (const {c})")),
+                None => (format!("NUMBER_{}", v.unsigned_abs()), String::new()),
+            };
+            let suffix = match t {
+                Ty::Long => "L",
+                Ty::ULong => "UL",
+                Ty::UInt => "U",
+                _ => "",
+            };
+            // the smallest number of a type has no literal (its negation does not fit), so it is written as a sum
+            let literal = if (t == Ty::Long && v == i64::MIN as i128) || (t == Ty::Int && v == i32::MIN as i128) {
+                format!("{}{suffix} - 1{suffix}", v + 1)
+            } else {
+                format!("{v}{suffix}")
+            };
+            format!(
+                "suggestion: {v}{origin} is written {n} times, {width} bytes each. Declared once as an \
+                 immutable global, `global {} {name} = {literal};`{}, each use is 2 bytes: about {saved} \
+                 bytes smaller before gzip. Gzip already shrinks repeats, so compare the gzipped size; in a hot \
+                 loop a global is a load where a literal is free",
+                t.name(),
+                if from.is_some() { " in place of the const" } else { "" },
+            )
+        })
+        .collect()
 }
 
 /// The bytes `m` would compile to once optimizing is finished, leaving out custom sections such as names (the
@@ -685,7 +975,138 @@ fn fold_int(op: BinOp, t: Ty, x: i128, y: i128) -> Option<Expr> {
     }
 }
 
+/// The smallest and largest values of an integer type, as literals hold them.
+fn int_range(t: Ty) -> (i128, i128) {
+    match t {
+        Ty::Int => (i32::MIN as i128, i32::MAX as i128),
+        Ty::UInt => (0, u32::MAX as i128),
+        Ty::Long => (i64::MIN as i128, i64::MAX as i128),
+        _ => (0, u64::MAX as i128),
+    }
+}
+
+/// One side of a range check: `x >= 3`, `x < 10`, `3 <= x` and the like, as (x, its type, whether it is the lower
+/// bound, the bound counted inclusively).
+fn range_bound(e: &Expr) -> Option<(&Expr, Ty, bool, i128)> {
+    let Expr::Binary(op, l, r) = e else { return None };
+    let lit = |e: &Expr| match e {
+        Expr::Lit(LitVal::Int(v), s) if LitVal::Int(0).ty(*s).is_integer() => Some((*v, LitVal::Int(0).ty(*s))),
+        _ => None,
+    };
+    // (x, bound, type, lower, strict)
+    let (x, v, t, lower, strict) = match (lit(l), lit(r)) {
+        (None, Some((v, t))) => match op {
+            BinOp::Ge => (&**l, v, t, true, false),
+            BinOp::Gt => (&**l, v, t, true, true),
+            BinOp::Le => (&**l, v, t, false, false),
+            BinOp::Lt => (&**l, v, t, false, true),
+            _ => return None,
+        },
+        (Some((v, t)), None) => match op {
+            BinOp::Le => (&**r, v, t, true, false),
+            BinOp::Lt => (&**r, v, t, true, true),
+            BinOp::Ge => (&**r, v, t, false, false),
+            BinOp::Gt => (&**r, v, t, false, true),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let v = match (strict, lower) {
+        (false, _) => v,
+        (true, true) => v + 1,
+        (true, false) => v - 1,
+    };
+    let (min, max) = int_range(t);
+    (min..=max).contains(&v).then_some((x, t, lower, v))
+}
+
+/// Reading `e` twice gives what reading it once does, and it changes nothing: names, literals, arithmetic and
+/// loads, without calls, stores or assignments.
+fn reads_only(e: &Expr) -> bool {
+    match e {
+        Expr::Lit(..) | Expr::Var(_) => true,
+        Expr::Unary(_, x) | Expr::Cast(x, _) => reads_only(x),
+        Expr::Binary(_, a, b) => reads_only(a) && reads_only(b),
+        Expr::Op { name, args, .. } => {
+            !["store", "call", "memory.", "table.", "global.set", "grow", "atomic"]
+                .iter()
+                .any(|w| name.contains(w))
+                && args.iter().all(reads_only)
+        }
+        _ => false,
+    }
+}
+
+/// `x >= lo && x <= hi` (either order, with `<` or `>`, the bound on either side) as one unsigned compare:
+/// `le_u(x - lo, hi - lo)`. Values below `lo` wrap around to large unsigned numbers, so one compare checks both
+/// ends: smaller code, and no branch between the two tests.
+fn range_check(a: &Expr, b: &Expr) -> Option<Expr> {
+    let (xa, ta, lower_a, va) = range_bound(a)?;
+    let (xb, tb, lower_b, vb) = range_bound(b)?;
+    if xa != xb || ta != tb || lower_a == lower_b || !reads_only(xa) {
+        return None;
+    }
+    let (lo, hi) = if lower_a { (va, vb) } else { (vb, va) };
+    if lo > hi {
+        return None;
+    }
+    let width = if ta.val() == Val::I32 { "i32" } else { "i64" };
+    let shifted = if lo == 0 {
+        xa.clone()
+    } else {
+        Expr::Binary(BinOp::Sub, Box::new(xa.clone()), Box::new(int_lit(lo, ta)))
+    };
+    Some(Expr::Op {
+        name: format!("{width}.le_u"),
+        imms: vec![],
+        keys: vec![],
+        args: vec![shifted, int_lit(hi - lo, ta)],
+    })
+}
+
+/// A chain `a && b && c` (or `&`) with range checks next to each other folded (see `range_check`). `&&` groups
+/// to the left, so the two halves of `x > 6 && x < 19` in a longer chain are not one node's two sides. Only
+/// neighbors join: moving a test past another could skip one that traps.
+fn fold_range_chain(e: &Expr) -> Option<Expr> {
+    let Expr::Binary(op @ (BinOp::AndAlso | BinOp::And), ..) = e else { return None };
+    fn terms<'a>(e: &'a Expr, op: BinOp, out: &mut Vec<&'a Expr>) {
+        match e {
+            Expr::Binary(o, a, b) if *o == op => {
+                terms(a, op, out);
+                terms(b, op, out);
+            }
+            _ => out.push(e),
+        }
+    }
+    let mut parts = vec![];
+    terms(e, *op, &mut parts);
+    let mut out: Vec<Expr> = vec![];
+    let mut changed = false;
+    let mut i = 0;
+    while i < parts.len() {
+        if i + 1 < parts.len()
+            && let Some(r) = range_check(parts[i], parts[i + 1])
+        {
+            out.push(r);
+            changed = true;
+            i += 2;
+        } else {
+            out.push(parts[i].clone());
+            i += 1;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let mut it = out.into_iter();
+    let first = it.next()?;
+    Some(it.fold(first, |acc, t| Expr::Binary(*op, Box::new(acc), Box::new(t))))
+}
+
 fn try_fold(e: &Expr) -> Option<Expr> {
+    if let Some(r) = fold_range_chain(e) {
+        return Some(r);
+    }
     match e {
         Expr::Unary(UnOp::Neg, x) => match &**x {
             Expr::Lit(LitVal::Int(v), s) if LitVal::Int(0).ty(*s).is_integer() => {

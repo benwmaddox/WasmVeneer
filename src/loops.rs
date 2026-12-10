@@ -15,7 +15,10 @@
 //! - what each arm of the loop's top-level `if`s costs, since a pass runs only one arm and the every-branch
 //!   total overstates it;
 //! - a value that moves on one byte per pass with a byte load at it: a scan a vector compare does 16 at a time;
-//! - work done before an `if` but used only inside it, which runs even when the `if` does not.
+//! - work done before an `if` but used only inside it, which runs even when the `if` does not;
+//! - a chain of three or more loads in a pass, each address made from the last load's value: a table lookup
+//!   keyed by another table's answer, where one wider entry would do;
+//! - a scan whose test checks both the end and the byte: a stop byte written past the end drops one test.
 //!
 //! The counts come from the source, not from the engine's machine code, so they point at places to measure; a
 //! benchmark decides.
@@ -436,6 +439,170 @@ fn byte_steps(l: LoopRef) -> BTreeSet<String> {
     );
     set_steps.extend(tee_steps);
     set_steps.intersection(&byte_addresses).cloned().collect()
+}
+
+// ---------------------------------------------------------------------------
+// Chains of loads, and scans that test the end
+
+/// How many loads deep each value of one pass is: a load whose address is made from another load's value waits
+/// for it. Only values the pass sets itself are followed; one carried from the pass before is a start (that wait
+/// is the carried-value hint's).
+struct Chains<'a> {
+    values: HashMap<&'a str, Vec<&'a Expr>>,
+    carried: BTreeSet<String>,
+    memo: RefCell<HashMap<String, usize>>,
+}
+
+impl<'a> Chains<'a> {
+    fn new(l: LoopRef<'a>) -> Self {
+        let mut tees: Vec<(&'a str, &'a Expr)> = vec![];
+        let mut sets: Vec<(&'a str, &'a Expr)> = vec![];
+        visit_own(
+            l,
+            &mut |e| {
+                if let Expr::Tee(x, v) = e {
+                    tees.push((x, v));
+                }
+            },
+            &mut |st| match st {
+                Stmt::Assign(x, v)
+                | Stmt::Local(Local {
+                    name: x,
+                    init: Some(v),
+                    ..
+                }) => sets.push((x, v)),
+                _ => {}
+            },
+            &mut |_| {},
+        );
+        let mut values: HashMap<&'a str, Vec<&'a Expr>> = HashMap::new();
+        for (x, v) in tees.into_iter().chain(sets) {
+            values.entry(x).or_default().push(v);
+        }
+        Chains {
+            values,
+            carried: reads_of_old_values(l),
+            memo: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn name(&self, n: &str) -> usize {
+        if self.carried.contains(n) {
+            return 0;
+        }
+        if let Some(d) = self.memo.borrow().get(n) {
+            return *d;
+        }
+        // (a value made from itself counts from 0 on the way round)
+        self.memo.borrow_mut().insert(n.to_string(), 0);
+        let d = self
+            .values
+            .get(n)
+            .map(|vs| vs.iter().map(|v| self.depth(v)).max().unwrap_or(0))
+            .unwrap_or(0);
+        self.memo.borrow_mut().insert(n.to_string(), d);
+        d
+    }
+
+    fn depth(&self, e: &Expr) -> usize {
+        match e {
+            Expr::Var(n) => self.name(n),
+            Expr::Op { name, args, .. } if name.contains(".load") => {
+                1 + args.first().map_or(0, |a| self.depth(a))
+            }
+            Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Tee(_, x) => self.depth(x),
+            Expr::Binary(_, a, b) => self.depth(a).max(self.depth(b)),
+            Expr::Op { args, .. } | Expr::Tuple(args) => {
+                args.iter().map(|a| self.depth(a)).max().unwrap_or(0)
+            }
+            Expr::If {
+                cond, then, els, ..
+            } => {
+                let tail = |b: &Block| b.tail.as_deref().map_or(0, |t| self.depth(t));
+                self.depth(cond)
+                    .max(tail(then))
+                    .max(els.as_ref().map_or(0, tail))
+            }
+            Expr::Block { body, .. } => body.tail.as_deref().map_or(0, |t| self.depth(t)),
+            _ => 0,
+        }
+    }
+}
+
+/// The longest chain of loads in one pass, when it is three or more: (its length, the last load).
+fn load_chain(l: LoopRef) -> Option<(usize, String)> {
+    let chains = Chains::new(l);
+    let mut loads: Vec<&Expr> = vec![];
+    visit_own(
+        l,
+        &mut |e| {
+            if matches!(e, Expr::Op { name, .. } if name.contains(".load")) {
+                loads.push(e);
+            }
+        },
+        &mut |_| {},
+        &mut |_| {},
+    );
+    let (d, e) = loads
+        .into_iter()
+        .map(|e| (chains.depth(e), e))
+        .max_by_key(|x| x.0)?;
+    (d >= 3).then(|| (d, short(e)))
+}
+
+/// A `while` that tests the end and then loads at the same place: `p < end && i32.load8_u(p) != 10`. Gives the
+/// hint, with the change written out when the test is a byte compared with a number.
+fn sentinel_hint(l: LoopRef) -> Option<String> {
+    let LoopRef::While(Stmt::While { cond, .. }) = l else {
+        return None;
+    };
+    let Expr::Binary(BinOp::AndAlso, bound, test) = cond else {
+        return None;
+    };
+    let Expr::Binary(BinOp::Lt | BinOp::Le | BinOp::Ne | BinOp::Gt | BinOp::Ge, x, y) = &**bound
+    else {
+        return None;
+    };
+    let (at, end) = match (&**x, &**y) {
+        (Expr::Var(p), other) | (other, Expr::Var(p)) => (p, other),
+        _ => return None,
+    };
+    let mut loads_there = false;
+    let mut v = Visit {
+        expr: &mut |e| {
+            if let Expr::Op { name, args, .. } = e
+                && name.contains(".load")
+                && args.first().is_some_and(|a| names_read(a).contains(at))
+            {
+                loads_there = true;
+            }
+        },
+        stmt: &mut |_| {},
+        inner: &mut |_| {},
+    };
+    v.expr(test);
+    if !loads_there {
+        return None;
+    }
+    let store = match &**test {
+        Expr::Binary(BinOp::Ne, a, b) => match (&**a, &**b) {
+            (Expr::Op { name, .. }, Expr::Lit(LitVal::Int(c), _))
+            | (Expr::Lit(LitVal::Int(c), _), Expr::Op { name, .. })
+                if name.contains(".load8") =>
+            {
+                format!(" (`i32.store8({}, {c});`)", short(end))
+            }
+            _ => String::new(),
+        },
+        _ => String::new(),
+    };
+    Some(format!(
+        "hint: each pass tests `{}` and then the memory at `{at}`. Writing the value the scan stops at just past \
+         the end, once before the loop{store}, lets the loop be `while {}`: one test a pass, when the memory past \
+         the end is free to write",
+        short(bound),
+        short(test)
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1044,6 +1211,16 @@ fn report_loop(out: &mut String, l: LoopRef, depth: usize, number: &mut usize) {
             "{pad}hint: `{v}` moves on one byte per pass and each pass loads the byte at it: comparing 16 bytes \
              at once (i8x16.eq, then i8x16.bitmask and i32.ctz for the first match) covers 16 per pass\n"
         ));
+    }
+    if let Some((d, last)) = load_chain(l) {
+        out.push_str(&format!(
+            "{pad}hint: a chain of {d} loads runs through each pass, each address made from the last load's value \
+             (it ends at `{last}`), so each waits for the one before. A table entry that also holds what the next \
+             table would give (one wider entry, one load) shortens the chain\n"
+        ));
+    }
+    if let Some(h) = sentinel_hint(l) {
+        out.push_str(&format!("{pad}{h}\n"));
     }
     report_needed_in_arm(out, l, &pad);
     let mut inners = vec![];
