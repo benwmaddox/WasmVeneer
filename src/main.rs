@@ -7,7 +7,7 @@ const USAGE: &str = "usage:
                                              debug names section)
   wasmveneer wat <file.vn|file.wasm> [--exact] [--goal speed|size] [--offsets]
                                              compile (or read) and print wat text
-  wasmveneer report <file.vn> [--goal speed|size]
+  wasmveneer report <file.vn|file.wasm> [--goal speed|size]
                                              say what the optimizer left undone and why: for speed, the
                                              calls kept and what each loop does per pass; for size, what
                                              inlining did to the bytes and where they go
@@ -62,7 +62,9 @@ fn run(args: &[String]) -> Result<(), String> {
         }
     };
     if goal.is_some() && mode == wasmveneer::Mode::Exact {
-        return Err("--goal steers the optimizer, which --exact turns off: use one or the other".into());
+        return Err(
+            "--goal steers the optimizer, which --exact turns off: use one or the other".into(),
+        );
     }
     let goal = goal.unwrap_or(wasmveneer::Goal::Balanced);
     // an optimized build for the goal, or an exact one
@@ -100,7 +102,12 @@ fn run(args: &[String]) -> Result<(), String> {
         "report" => {
             print!(
                 "{}",
-                wasmveneer::report(&text(file)?, goal).map_err(|e| format!("{file}: {e}"))?
+                if file.ends_with(".vn") {
+                    wasmveneer::report(&text(file)?, goal)
+                } else {
+                    wasmveneer::report_wasm(&read(file)?, goal)
+                }
+                .map_err(|e| format!("{file}: {e}"))?
             );
         }
         "decompile" => {

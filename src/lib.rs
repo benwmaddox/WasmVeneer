@@ -10,12 +10,12 @@ pub mod decompile;
 pub mod instr;
 pub mod lexer;
 pub mod loops;
-pub mod sizes;
 pub mod op_table;
 pub mod opt;
 pub mod parser;
 mod place;
 pub mod print;
+pub mod sizes;
 pub mod types;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,14 +59,39 @@ fn compile_checked(src: &str) -> Result<(ast::Module, Vec<u8>), String> {
 /// loop does per pass) and a size part (what inlining did to the bytes, functions removed, data segments, and
 /// where the bytes go). The speed goal shows the speed part, the size goal the size part, no goal both.
 pub fn report(src: &str, goal: Goal) -> Result<String, String> {
+    report_on(src, goal, None)
+}
+
+/// The report for a module someone already built (a `.wasm` file, or wat text): its code is decompiled and
+/// looked at as it is, without optimizing it again, and the size part measures the file's own bytes. Useful for
+/// seeing what the hints say about other compilers' output, or a submitted entry.
+pub fn report_wasm(bytes: &[u8], goal: Goal) -> Result<String, String> {
+    let wasm = wat::parse_bytes(bytes).map_err(|e| e.to_string())?;
+    let src = print::print(&decompile::decompile(&wasm)?);
+    report_on(&src, goal, Some(&wasm))
+}
+
+/// The report on `src`; with `built`, the module it was decompiled from (left as it is, and measured).
+fn report_on(src: &str, goal: Goal, built: Option<&[u8]>) -> Result<String, String> {
     let mut m = parser::parse(src)?;
     let addresses = sizes::address_consts(&m);
     let consts = comptime::resolve_keeping(&mut m)?;
     // the same checks as a build, so a report is only made for code that compiles
     compile::compile(&m)?;
-    let notes = opt::optimize_for(&mut m, goal);
-    let wasm = compile::compile_with(&m, true).map_err(|e| format!("internal error in the optimizer: {e}"))?;
+    let (notes, wasm) = match built {
+        // someone else's module: no optimizing, and its own bytes
+        Some(b) => (opt::Notes::default(), b.to_vec()),
+        None => {
+            let notes = opt::optimize_for(&mut m, goal);
+            let wasm = compile::compile_with(&m, true)
+                .map_err(|e| format!("internal error in the optimizer: {e}"))?;
+            (notes, wasm)
+        }
+    };
     let mut out = format!("goal: {}\n", goal.name());
+    if built.is_some() {
+        out.push_str("(a built module: decompiled and looked at as it is, not optimized again)\n");
+    }
     let line = |out: &mut String, text: &str| {
         out.push_str("  ");
         out.push_str(text);
@@ -74,13 +99,20 @@ pub fn report(src: &str, goal: Goal) -> Result<String, String> {
     };
     if goal != Goal::Size {
         out.push_str("\nspeed:\n");
-        if notes.speed.is_empty() {
+        if notes.speed.is_empty() && built.is_none() {
             line(&mut out, "every call was inlined");
         }
         for n in &notes.speed {
             line(&mut out, n);
         }
-        out.push_str("\nspeed: loops (after optimizing; one pass, loops inside it counted on their own):\n");
+        for n in opt::offset_hints(&m) {
+            line(&mut out, &n);
+        }
+        out.push_str(if built.is_some() {
+            "\nspeed: loops (one pass, loops inside it counted on their own):\n"
+        } else {
+            "\nspeed: loops (after optimizing; one pass, loops inside it counted on their own):\n"
+        });
         out.push_str(&loops::report(&m));
     }
     if goal != Goal::Speed {
@@ -96,6 +128,12 @@ pub fn report(src: &str, goal: Goal) -> Result<String, String> {
         }
         for n in opt::number_hints(&m, &consts) {
             line(&mut out, &n);
+        }
+        // (the balanced report already gave it under speed)
+        if goal == Goal::Size {
+            for n in opt::offset_hints(&m) {
+                line(&mut out, &n);
+            }
         }
     }
     Ok(out)

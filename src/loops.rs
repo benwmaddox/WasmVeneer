@@ -104,12 +104,27 @@ fn is_variable_divide(e: &Expr) -> bool {
 }
 
 /// A vector made from literals only: built again on every pass when it sits in a loop.
+/// A vector constant worth hoisting. All zeros and all ones are left out: engines make those from a register
+/// in one instruction (`pxor`, `pcmpeqd`), cheaper than a load.
 fn is_vector_const(e: &Expr) -> bool {
     match e {
-        Expr::Op { name, args, .. } => {
-            name == "v128.const"
-                || (name.ends_with(".splat") && args.iter().all(|a| matches!(a, Expr::Lit(..))))
+        Expr::Op { name, imms, .. } if name == "v128.const" => {
+            let lanes: Vec<i128> = imms
+                .iter()
+                .filter_map(|i| match i {
+                    Imm::Num(n) => Some(*n),
+                    Imm::Word(_) => None,
+                })
+                .collect();
+            !(lanes.iter().all(|n| *n == 0) || lanes.iter().all(|n| *n == -1))
         }
+        Expr::Op { name, args, .. } if name.ends_with(".splat") => match args.as_slice() {
+            [Expr::Lit(LitVal::Int(0 | -1), _)] => false,
+            [Expr::Lit(LitVal::Float(f), _)] => f
+                .parse::<f64>()
+                .map_or(true, |v| v != 0.0 || v.is_sign_negative()),
+            _ => args.iter().all(|a| matches!(a, Expr::Lit(..))),
+        },
         _ => false,
     }
 }
@@ -1171,8 +1186,8 @@ fn report_loop(out: &mut String, l: LoopRef, depth: usize, number: &mut usize) {
     }
     for c in &p.vector_consts {
         out.push_str(&format!(
-            "{pad}hint: `{c}` is a vector constant made on every pass (V8 builds one again each time); a load \
-             from memory is cheaper\n"
+            "{pad}hint: `{c}` is a vector constant made on every pass (V8 builds one again each time). Set it \
+             in a local once before the loop (or pass it in as a param) and it stays in a register\n"
         ));
     }
     for d in &p.divides {

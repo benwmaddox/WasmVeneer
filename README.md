@@ -264,6 +264,10 @@ instruction as written. The optimizer:
 - joins data segments that sit within 8 bytes of each other, when none overlap (each segment
   costs a few bytes of its own).
 
+`report` also takes a built `.wasm` (or `.wat`) file: it is decompiled and looked at as it is,
+not optimized again, and the size part measures the file's own bytes. That shows what the hints
+say about another compiler's output.
+
 `--goal speed` or `--goal size` (on `build`, `wat` and `report`) says what to favor when the two
 pull apart, which for now means inlining:
 
@@ -330,11 +334,15 @@ size:
   highest level, within about 1% of `gzip -9`; contests such as calculated.world rank gzipped
   size), the debug names, and the largest functions. Then suggestions:
   - a number written many times, with the immutable global to declare in its place
-    (`global int THREE_BYTES = 16777215;`), measured in a trial build raw and gzipped. Gzip
-    already shrinks repeats (on `fast.vn` it saves 7 bytes raw but adds 4 gzipped), and in a hot
-    loop a global is a load where a literal is free, so it is not done for you;
+    (`global int THREE_BYTES = 16777215;`), measured in a trial build raw and gzipped and shown
+    only when the gzipped module gets smaller. Gzip already shrinks repeats (on `fast.vn` it saves
+    7 bytes raw but adds 4 gzipped), and in a hot loop a global is a load where a literal is free,
+    so it is not done for you;
   - exported functions that each only return a different number: with a memory layout that made
-    the numbers equal, the functions would merge into one behind every export.
+    the numbers equal, the functions would merge into one behind every export;
+  - loads and stores that add a number to the address (`i32.load(p * 4 + 1024)`), which
+    `i32.load[offset=1024](p * 4)` writes smaller and with one add fewer. Not automatic: past
+    4 GiB the add wraps around where `offset=` traps. (Given under speed too.)
   Then the data by table: each const used to address memory (in a load, a store, an `offset=`,
   or a local or function result that ends up in one) names the bytes from its address up to the
   next one, with how many are zero. A table that is mostly zero, or that a short loop could fill,

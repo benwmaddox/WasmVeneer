@@ -70,16 +70,30 @@ pub fn optimize_for(m: &mut Module, goal: Goal) -> Notes {
     // what each size trial did to the bytes (after minus before), by function
     let mut trials: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
     let size_kept = inline(m, goal, &mut trials);
-    let saved: Vec<String> = trials.iter().filter(|t| *t.1 < 0).map(|(n, d)| format!("{n} ({})", -d)).collect();
-    let same: Vec<&str> = trials.iter().filter(|t| *t.1 == 0).map(|t| t.0.as_str()).collect();
+    let saved: Vec<String> = trials
+        .iter()
+        .filter(|t| *t.1 < 0)
+        .map(|(n, d)| format!("{n} ({})", -d))
+        .collect();
+    let same: Vec<&str> = trials
+        .iter()
+        .filter(|t| *t.1 == 0)
+        .map(|t| t.0.as_str())
+        .collect();
     if !saved.is_empty() {
-        notes.size.push(format!("inlined, saving bytes: {}", saved.join(", ")));
+        notes
+            .size
+            .push(format!("inlined, saving bytes: {}", saved.join(", ")));
     }
     if !same.is_empty() {
-        notes.size.push(format!("inlined, same size: {}", same.join(", ")));
+        notes
+            .size
+            .push(format!("inlined, same size: {}", same.join(", ")));
     }
     for (n, d) in trials.iter().filter(|t| *t.1 > 0) {
-        notes.size.push(format!("{n} kept as a call: inlining it would add {d} bytes"));
+        notes.size.push(format!(
+            "{n} kept as a call: inlining it would add {d} bytes"
+        ));
     }
     let (merged, data_note) = finish(m);
     notes.speed = kept_calls(m, goal, &size_kept);
@@ -96,7 +110,9 @@ pub fn optimize_for(m: &mut Module, goal: Goal) -> Notes {
         .filter(|n| !after.contains(n) && !merged.iter().any(|(dup, _)| dup == n))
         .collect();
     for (dup, kept) in &merged {
-        notes.size.push(format!("{dup} merged into {kept}: the same type, locals and body"));
+        notes.size.push(format!(
+            "{dup} merged into {kept}: the same type, locals and body"
+        ));
     }
     if !gone.is_empty() {
         notes.size.push(format!(
@@ -151,7 +167,9 @@ fn merge_same(m: &mut Module) -> Vec<(String, String)> {
     let mut into: HashMap<String, String> = HashMap::new();
     let mut merged = vec![];
     for (i, f) in funcs.iter().enumerate() {
-        if let Some(j) = (0..i).find(|&j| !into.contains_key(&funcs[j].name) && shapes[j] == shapes[i]) {
+        if let Some(j) =
+            (0..i).find(|&j| !into.contains_key(&funcs[j].name) && shapes[j] == shapes[i])
+        {
             into.insert(f.name.clone(), funcs[j].name.clone());
             merged.push((f.name.clone(), funcs[j].name.clone()));
         }
@@ -182,7 +200,9 @@ fn merge_same(m: &mut Module) -> Vec<(String, String)> {
     };
     let mut fix = |e: &mut Expr| match e {
         Expr::Call(n, _) => rename(n),
-        Expr::Op { name, imms, .. } if matches!(name.as_str(), "call" | "return_call" | "ref.func") => {
+        Expr::Op { name, imms, .. }
+            if matches!(name.as_str(), "call" | "return_call" | "ref.func") =>
+        {
             for i in imms {
                 if let Imm::Word(w) = i {
                     rename(w);
@@ -271,7 +291,9 @@ fn each_expr_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
             els,
             ..
         } => {
-            params.iter_mut().for_each(|p| each_expr_mut(&mut p.init, f));
+            params
+                .iter_mut()
+                .for_each(|p| each_expr_mut(&mut p.init, f));
             each_expr_mut(cond, f);
             each_block_mut(then, f);
             if let Some(b) = els {
@@ -279,7 +301,9 @@ fn each_expr_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
             }
         }
         Expr::Block { params, body, .. } | Expr::Loop { params, body, .. } => {
-            params.iter_mut().for_each(|p| each_expr_mut(&mut p.init, f));
+            params
+                .iter_mut()
+                .for_each(|p| each_expr_mut(&mut p.init, f));
             each_block_mut(body, f);
         }
     }
@@ -324,7 +348,10 @@ pub fn export_hints(m: &Module) -> Vec<String> {
     numbers.sort_by(|a, b| a.2.cmp(&b.2));
     let saved: usize = numbers[..numbers.len() - 1].iter().map(|n| n.2).sum();
     let largest = numbers.iter().map(|n| n.1).max().unwrap_or(0);
-    let list: Vec<String> = numbers.iter().map(|(e, v, _)| format!("{e} returns {v}")).collect();
+    let list: Vec<String> = numbers
+        .iter()
+        .map(|(e, v, _)| format!("{e} returns {v}"))
+        .collect();
     vec![format!(
         "suggestion: {}: exported functions that only return a number. Functions with the same body are merged, \
          so if the memory layout let them all return one number (say {largest}, with the input placed there), \
@@ -395,9 +422,13 @@ pub fn number_hints(m: &Module, consts: &[(String, Ty, i128)]) -> Vec<String> {
             _ => {}
         }
     }
-    let free = (0..).map(|k| format!("number_{k}")).find(|n| !taken.contains(n)).unwrap_or_default();
+    let free = (0..)
+        .map(|k| format!("number_{k}"))
+        .find(|n| !taken.contains(n))
+        .unwrap_or_default();
     // what the change does, measured: the module with this number read from a new global
-    let measured = |v: i128, t: Ty| -> String {
+    // (the text, and whether the gzipped module gets smaller)
+    let measured = |v: i128, t: Ty| -> (String, bool) {
         let mut trial = m.clone();
         for item in &mut trial.items {
             if let Item::Func(f) = item {
@@ -425,19 +456,32 @@ pub fn number_hints(m: &Module, consts: &[(String, Ty, i128)]) -> Vec<String> {
             d => format!("{d} bigger"),
         };
         match (before, measure(&trial)) {
-            (Some((raw0, gz0)), Some((raw1, gz1))) => format!(
-                "Measured: raw {}, gzipped {}{}",
-                change(raw1 - raw0),
-                change(gz1 - gz0),
-                if gz1 >= gz0 { ", so it does not pay where the download is gzipped" } else { "" }
+            (Some((raw0, gz0)), Some((raw1, gz1))) => (
+                format!(
+                    "Measured: raw {}, gzipped {}",
+                    change(raw1 - raw0),
+                    change(gz1 - gz0)
+                ),
+                gz1 < gz0,
             ),
-            _ => "It could not be measured (the trial did not compile)".to_string(),
+            _ => (
+                "It could not be measured (the trial did not compile)".to_string(),
+                true,
+            ),
         }
     };
-    found
+    // Only the ones that make the gzipped module smaller are shown: gzip already shrinks repeated numbers, and
+    // across every entry tried so far sharing one never paid once compressed.
+    let mut tried = 0;
+    let mut shown: Vec<String> = found
         .into_iter()
         .take(5)
-        .map(|(_, v, t, n, width)| {
+        .filter_map(|(_, v, t, n, width)| {
+            tried += 1;
+            let (measure_text, pays) = measured(v, t);
+            if !pays {
+                return None;
+            }
             let from = consts.iter().find(|c| c.1 == t && c.2 == v).map(|c| c.0.as_str());
             let (name, origin) = match from {
                 Some(c) => (c.to_string(), format!(" (const {c})")),
@@ -461,10 +505,91 @@ pub fn number_hints(m: &Module, consts: &[(String, Ty, i128)]) -> Vec<String> {
                  global is a load where a literal is free",
                 t.name(),
                 if from.is_some() { " in place of the const" } else { "" },
-                measured(v, t),
+                measure_text,
             )
+            .into()
         })
-        .collect()
+        .collect();
+    if shown.is_empty() && tried > 0 {
+        shown.push(format!(
+            "{tried} number(s) written many times were measured as immutable globals: each made the raw module \
+             smaller but not the gzipped one (gzip already shrinks repeats), so none is suggested"
+        ));
+    }
+    shown
+}
+
+/// Loads and stores whose address is `x + C`: the memory instructions carry an offset of their own, so
+/// `i32.load[offset=C](x)` drops the constant and the add (smaller, and one instruction fewer each time).
+/// Only suggested: with the add, an address that passes 4 GiB wraps around to a small one; with `offset=` it
+/// traps, so the two differ for very large `x`.
+pub fn offset_hints(m: &Module) -> Vec<String> {
+    let mut sites: Vec<(String, String, usize)> = vec![];
+    for item in &m.items {
+        let Item::Func(f) = item else { continue };
+        walk_func(f, &mut |n| {
+            let Node::Expr(Expr::Op {
+                name,
+                keys,
+                args,
+                imms,
+            }) = n
+            else {
+                return;
+            };
+            let memory =
+                (name.contains(".load") || name.contains(".store")) && !name.contains("lane");
+            if !memory || keys.iter().any(|(k, _)| k == "offset") || !imms.is_empty() {
+                return;
+            }
+            let Some(Expr::Binary(BinOp::Add, a, b)) = args.first() else {
+                return;
+            };
+            let (x, c) = match (&**a, &**b) {
+                (Expr::Lit(LitVal::Int(c), _), x) | (x, Expr::Lit(LitVal::Int(c), _)) => (x, *c),
+                _ => return,
+            };
+            if !(1..=u32::MAX as i128).contains(&c) || matches!(x, Expr::Lit(..)) {
+                return;
+            }
+            // the const (opcode and number) and the add go; the offset grows from 1 byte to its unsigned size
+            let unsigned = (128 - (c as u128).leading_zeros() as usize)
+                .div_ceil(7)
+                .max(1);
+            let saved = (1 + leb_bytes(c) + 1).saturating_sub(unsigned - 1);
+            let rest: Vec<String> = args[1..].iter().map(crate::print::expr_text).collect();
+            let with = |addr: String, key: &str| {
+                let mut all = vec![addr];
+                all.extend(rest.iter().cloned());
+                format!("{name}{key}({})", all.join(", "))
+            };
+            sites.push((
+                with(crate::print::expr_text(&args[0]), ""),
+                with(crate::print::expr_text(x), &format!("[offset={c}]")),
+                saved,
+            ));
+        });
+    }
+    if sites.is_empty() {
+        return vec![];
+    }
+    let saved: usize = sites.iter().map(|s| s.2).sum();
+    let short = |t: &str| {
+        if t.chars().count() > 60 {
+            format!("{}...", t.chars().take(57).collect::<String>())
+        } else {
+            t.to_string()
+        }
+    };
+    vec![format!(
+        "suggestion: {} load(s) and store(s) add a number to the address, as in `{}`. Written \
+         `{}`, the number rides in the instruction: about {saved} bytes smaller in all, and one add fewer \
+         each time. Not done for you: with the add, an address past 4 GiB wraps around to a small one, and with \
+         offset= it traps",
+        sites.len(),
+        short(&sites[0].0),
+        short(&sites[0].1),
+    )]
 }
 
 /// The bytes `m` would compile to once optimizing is finished, leaving out custom sections such as names (the
@@ -1050,9 +1175,13 @@ fn int_range(t: Ty) -> (i128, i128) {
 /// One side of a range check: `x >= 3`, `x < 10`, `3 <= x` and the like, as (x, its type, whether it is the lower
 /// bound, the bound counted inclusively).
 fn range_bound(e: &Expr) -> Option<(&Expr, Ty, bool, i128)> {
-    let Expr::Binary(op, l, r) = e else { return None };
+    let Expr::Binary(op, l, r) = e else {
+        return None;
+    };
     let lit = |e: &Expr| match e {
-        Expr::Lit(LitVal::Int(v), s) if LitVal::Int(0).ty(*s).is_integer() => Some((*v, LitVal::Int(0).ty(*s))),
+        Expr::Lit(LitVal::Int(v), s) if LitVal::Int(0).ty(*s).is_integer() => {
+            Some((*v, LitVal::Int(0).ty(*s)))
+        }
         _ => None,
     };
     // (x, bound, type, lower, strict)
@@ -1090,9 +1219,17 @@ fn reads_only(e: &Expr) -> bool {
         Expr::Unary(_, x) | Expr::Cast(x, _) => reads_only(x),
         Expr::Binary(_, a, b) => reads_only(a) && reads_only(b),
         Expr::Op { name, args, .. } => {
-            !["store", "call", "memory.", "table.", "global.set", "grow", "atomic"]
-                .iter()
-                .any(|w| name.contains(w))
+            ![
+                "store",
+                "call",
+                "memory.",
+                "table.",
+                "global.set",
+                "grow",
+                "atomic",
+            ]
+            .iter()
+            .any(|w| name.contains(w))
                 && args.iter().all(reads_only)
         }
         _ => false,
@@ -1130,7 +1267,9 @@ fn range_check(a: &Expr, b: &Expr) -> Option<Expr> {
 /// to the left, so the two halves of `x > 6 && x < 19` in a longer chain are not one node's two sides. Only
 /// neighbors join: moving a test past another could skip one that traps.
 fn fold_range_chain(e: &Expr) -> Option<Expr> {
-    let Expr::Binary(op @ (BinOp::AndAlso | BinOp::And), ..) = e else { return None };
+    let Expr::Binary(op @ (BinOp::AndAlso | BinOp::And), ..) = e else {
+        return None;
+    };
     fn terms<'a>(e: &'a Expr, op: BinOp, out: &mut Vec<&'a Expr>) {
         match e {
             Expr::Binary(o, a, b) if *o == op => {
@@ -1162,7 +1301,9 @@ fn fold_range_chain(e: &Expr) -> Option<Expr> {
     }
     let mut it = out.into_iter();
     let first = it.next()?;
-    Some(it.fold(first, |acc, t| Expr::Binary(*op, Box::new(acc), Box::new(t))))
+    Some(it.fold(first, |acc, t| {
+        Expr::Binary(*op, Box::new(acc), Box::new(t))
+    }))
 }
 
 fn try_fold(e: &Expr) -> Option<Expr> {
@@ -1463,8 +1604,13 @@ fn inline(
             .iter()
             .filter(|(n, f)| {
                 !size_kept.contains_key(*n)
-                    && inline_refusal(f, recursive(n), count.get(n.as_str()).copied().unwrap_or(0), goal)
-                        .is_none()
+                    && inline_refusal(
+                        f,
+                        recursive(n),
+                        count.get(n.as_str()).copied().unwrap_or(0),
+                        goal,
+                    )
+                    .is_none()
             })
             .map(|(n, f)| (n.clone(), (f.clone(), global_uses(f))))
             .collect();
@@ -1480,8 +1626,11 @@ fn inline(
             // Try each one alone against the module as it is: inline it only when the bytes do not grow.
             let before = finished_size(m);
             // (a function nothing calls has nothing to inline)
-            let mut names: Vec<String> =
-                cands.keys().filter(|n| count.contains_key(n.as_str())).cloned().collect();
+            let mut names: Vec<String> = cands
+                .keys()
+                .filter(|n| count.contains_key(n.as_str()))
+                .cloned()
+                .collect();
             names.sort();
             for n in names {
                 let one: HashMap<String, (Func, HashSet<String>)> =
@@ -1495,11 +1644,15 @@ fn inline(
                     }
                     (Some(b), Some(a)) => {
                         trials.insert(n.clone(), a as i64 - b as i64);
-                        size_kept.insert(n.clone(), format!("kept as a call: inlining it would add {} bytes", a - b));
+                        size_kept.insert(
+                            n.clone(),
+                            format!("kept as a call: inlining it would add {} bytes", a - b),
+                        );
                         cands.remove(&n);
                     }
                     _ => {
-                        size_kept.insert(n.clone(), "kept as a call: its trial build failed".into());
+                        size_kept
+                            .insert(n.clone(), "kept as a call: its trial build failed".into());
                         cands.remove(&n);
                     }
                 }

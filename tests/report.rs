@@ -288,14 +288,12 @@ fn number_written_often() {
                (i32.load(p) & MASK) + (i32.load(p + 4) & MASK) + (i32.load(p + 8) & MASK) + (i32.load(p + 12) & MASK) \
                + (i32.load(p + 16) & MASK) + (i32.load(p + 20) & MASK)\n}\n";
     let r = wasmveneer::report(src, wasmveneer::Goal::Size).unwrap();
+    // measured in a trial build: smaller raw, but gzip already shrinks the repeats, so it is not suggested
     has(
         &r,
-        "suggestion: 16777215 (const MASK) is written 6 times, 5 bytes each",
+        "1 number(s) written many times were measured as immutable globals",
     );
-    has(&r, "`global int MASK = 16777215;` in place of the const");
-    // the change is measured in a trial build, raw and gzipped
-    has(&r, "Measured: raw ");
-    has(&r, ", gzipped ");
+    lacks(&r, "global int MASK");
     // only suggested: the module still has the literals
     let wasm = wasmveneer::compile_for(src, wasmveneer::Goal::Size).unwrap();
     assert!(
@@ -355,11 +353,53 @@ fn scan_with_end_test() {
 /// The size part gives the gzipped size, and what the debug names cost gzipped.
 #[test]
 fn gzipped_size() {
-    let r = report("export memory 1;
+    let r = report(
+        "export memory 1;
 export fn f(int x) : int { x * 3 + 1 }
-");
-    has(&r, " bytes gzipped (deflate at its highest level): code alone ");
+",
+    );
+    has(
+        &r,
+        " bytes gzipped (deflate at its highest level): code alone ",
+    );
     has(&r, "bytes of debug names (");
     // repeats compress: a kilobyte of zeros gzips to a few dozen bytes
     assert!(wasmveneer::sizes::gzipped(&[0u8; 1024]) < 40);
+}
+
+#[test]
+fn constant_added_to_address() {
+    let r = report(
+        "export memory 1;\nexport fn f(int p) : int { i32.load(p * 4 + 1024) + i32.load[offset=8](p) }\n",
+    );
+    has(
+        &r,
+        "suggestion: 1 load(s) and store(s) add a number to the address, as in `i32.load(p * 4 + 1024)`",
+    );
+    has(&r, "Written `i32.load[offset=1024](p * 4)`");
+}
+
+/// All-zero and all-one vectors cost one instruction from a register: no hint for them.
+#[test]
+fn cheap_vectors_are_no_hint() {
+    let r = report(
+        "export memory 1;\nexport fn f(int n) : int {\n  int i = 0;\n  v128 s = i8x16.splat(0);\n  while i < n {\n    \
+         s = v128.or(s, v128.and(v128.load(i), i8x16.splat(0)));\n    s = v128.or(s, i8x16.splat(-1));\n    i = i + 16;\n  }\n  \
+         i8x16.bitmask(s)\n}\n",
+    );
+    lacks(&r, "is a vector constant made on every pass");
+}
+
+/// A built module (here wat text) is decompiled and reported on as it is, measured by its own bytes.
+#[test]
+fn report_on_built_module() {
+    let wat = r#"(module (memory (export "memory") 1)
+      (func (export "f") (param i32) (result i32) (i32.load (i32.add (local.get 0) (i32.const 4096)))))"#;
+    let r = wasmveneer::report_wasm(wat.as_bytes(), wasmveneer::Goal::Balanced).unwrap();
+    has(
+        &r,
+        "(a built module: decompiled and looked at as it is, not optimized again)",
+    );
+    has(&r, "Written `i32.load[offset=4096](");
+    has(&r, " bytes gzipped");
 }
