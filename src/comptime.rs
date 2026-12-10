@@ -67,7 +67,18 @@ pub fn resolve_keeping(m: &mut Module) -> Result<Vec<(String, Ty, i128)>, String
                 {
                     kept.push((c.name.clone(), c.ty, *v));
                 }
-                values.insert(c.name, lit);
+                values.insert(c.name.clone(), lit);
+                if let Some((mut cond, message)) = c.check {
+                    substitute_expr(&mut cond, &values);
+                    crate::opt::fold_expr(&mut cond);
+                    let cond = match cond {
+                        lit @ Expr::Lit(..) => lit,
+                        other => eval_const(&done, &c.name, Ty::Bool, other)?,
+                    };
+                    if matches!(cond, Expr::Lit(LitVal::Int(0), _)) {
+                        return Err(message);
+                    }
+                }
             }
             Item::Build(mut body) => {
                 substitute_block(&mut body, &values);

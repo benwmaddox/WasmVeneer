@@ -229,6 +229,36 @@ Consts and builds see only what is written above them (functions, data, earlier 
 builds), and may not use imports. A const is a number or a bool. A run that traps, or that
 goes on for more than two billion steps, is a compile error.
 
+**Layouts** place regions of memory so their addresses need not be worked out by hand. Each
+region becomes an `int` const holding where it starts. A region follows the one before it (the
+first starts at 0), `align N` moves it up to a multiple of N, and `at` places it, which is an
+error if that is inside the region before it:
+
+```
+layout {
+  MONTHS: 16 * Month.size;     // 0
+  WEEKDAYS: 8 * Weekday.size;  // 128
+  VECTORS align 16: 64;        // 288, after 8 * 20 bytes, moved up to 16
+  INPUT at 1024: 65536;
+}
+```
+
+**Records** name the fields of something kept in memory. Fields follow one another with no
+padding, so a record is exactly as written. `Weekday[p].rest` reads a field and
+`Weekday[p].rest = r;` writes it: each is one load or store with the field's offset in
+`offset=`, the same code as `i64.load[offset=8](p)` written by hand. `Weekday.size` is the
+record's size in bytes. Besides the number types, a field can be a narrow `int8`, `uint8`,
+`int16` or `uint16`, read as an `int`:
+
+```
+record Weekday { int name; uint8 weekday; uint8 full_length; uint16 unused; long rest; }
+
+if Weekday[slot].name == name { weekday = Weekday[slot].weekday; }
+```
+
+A record or layout must come before its first use, as consts do. `record` and `layout` are only
+words where one starts, so they still work as names elsewhere.
+
 **Exceptions**: a tag lists the values a throw carries. `throw[oops](x)` throws, and
 `throw_ref(e)` throws an `exnref` again. A `try_table` is a block with catch clauses, written
 before its body; each jumps to an outer label with what it carries:

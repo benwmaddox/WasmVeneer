@@ -28,6 +28,8 @@ pub struct Token {
 const PUNCTS: &[&str] = &[
     ":=", "&&", "||", "==", "!=", "<=", ">=", "<<", ">>", "+", "-", "*", "/", "%", "&", "|", "^",
     "<", ">", "=", "!", "(", ")", "{", "}", "[", "]", ",", ";", ":",
+    // a record field: `Weekday[p].rest` (a dot inside a name, as in `i32.load`, stays part of the name)
+    ".",
 ];
 
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {

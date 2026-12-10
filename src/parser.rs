@@ -2,6 +2,7 @@
 
 use crate::ast::*;
 use crate::lexer::{Tok, Token, lex};
+use std::collections::HashMap;
 
 pub fn parse(src: &str) -> Result<Module, String> {
     let toks = lex(src)?;
@@ -11,6 +12,7 @@ pub fn parse(src: &str) -> Result<Module, String> {
         memories: 0,
         datas: 0,
         elems: 0,
+        records: HashMap::new(),
     };
     p.module()
 }
@@ -22,6 +24,41 @@ struct Parser {
     memories: u32,
     datas: u32,
     elems: u32,
+    /// The `record`s declared so far, by name: their fields in order.
+    records: HashMap<String, Vec<RecordField>>,
+}
+
+/// A field of a `record`: where it sits from the record's start, and how it is read and written.
+#[derive(Clone)]
+struct RecordField {
+    name: String,
+    offset: u32,
+    size: u32,
+    load: &'static str,
+    store: &'static str,
+    /// The type a read gives, and the type the store instruction takes (they differ for `uint` and `ulong`,
+    /// which share the instructions of `int` and `long`).
+    ty: Ty,
+    stored: Ty,
+}
+
+/// A field type: what it reads as, its bytes, and its load and store. `int8` to `uint16` are narrow fields,
+/// read as `int`.
+fn field_kind(name: &str) -> Option<(Ty, u32, &'static str, &'static str)> {
+    Some(match name {
+        "int" => (Ty::Int, 4, "i32.load", "i32.store"),
+        "uint" => (Ty::UInt, 4, "i32.load", "i32.store"),
+        "long" => (Ty::Long, 8, "i64.load", "i64.store"),
+        "ulong" => (Ty::ULong, 8, "i64.load", "i64.store"),
+        "float" => (Ty::Float, 4, "f32.load", "f32.store"),
+        "double" => (Ty::Double, 8, "f64.load", "f64.store"),
+        "v128" => (Ty::V128, 16, "v128.load", "v128.store"),
+        "int8" => (Ty::Int, 1, "i32.load8_s", "i32.store8"),
+        "uint8" => (Ty::Int, 1, "i32.load8_u", "i32.store8"),
+        "int16" => (Ty::Int, 2, "i32.load16_s", "i32.store16"),
+        "uint16" => (Ty::Int, 2, "i32.load16_u", "i32.store16"),
+        _ => return None,
+    })
 }
 
 /// The name an unnamed item gets: `mem`, `mem1`, ... or `d0`, `d1`, ...
@@ -265,9 +302,182 @@ impl Parser {
     fn module(&mut self) -> R<Module> {
         let mut items = Vec::new();
         while *self.peek() != Tok::Eof {
+            // `record` and `layout` are words only here, so programs may still use them as names
+            if self.is_kw("record")
+                && matches!(self.peek_at(1), Tok::Ident(_))
+                && matches!(self.peek_at(2), Tok::Punct("{"))
+            {
+                self.record()?;
+                continue;
+            }
+            if self.is_kw("layout") && matches!(self.peek_at(1), Tok::Punct("{")) {
+                items.extend(self.layout()?);
+                continue;
+            }
             items.push(self.item()?);
         }
         Ok(Module { items })
+    }
+
+    /// `record Weekday { int name; uint8 weekday; long rest; }`: names for the fields of something kept in
+    /// memory. Fields follow one another with no padding, so the record is exactly as written;
+    /// `Weekday[p].rest` is then `i64.load[offset=5](p)`, and `Weekday.size` is 13. It makes no item of its own.
+    fn record(&mut self) -> R<()> {
+        self.next();
+        let name = self.ident()?;
+        if self.records.contains_key(&name) {
+            return self.err(format!("record {name} is declared twice"));
+        }
+        self.expect_punct("{")?;
+        let mut fields: Vec<RecordField> = vec![];
+        let mut offset = 0u32;
+        while !self.eat_punct("}") {
+            // (the type is a type word such as `int`, which `ident` refuses as a name)
+            let ty_name = match self.peek().clone() {
+                Tok::Ident(w) => {
+                    self.next();
+                    w
+                }
+                t => return self.err(format!("expected a field type, found {}", describe(&t))),
+            };
+            let Some((ty, size, load, store)) = field_kind(&ty_name) else {
+                return self.err(format!(
+                    "a record field is int, uint, long, ulong, float, double, v128, or a narrow int8, uint8, int16 \
+                     or uint16, not {ty_name}"
+                ));
+            };
+            let field = self.ident()?;
+            self.expect_punct(";")?;
+            if field == "size" {
+                return self.err(format!(
+                    "{name}.size is the record's size in bytes, so no field may be called size"
+                ));
+            }
+            if fields.iter().any(|f| f.name == field) {
+                return self.err(format!("record {name} has two fields called {field}"));
+            }
+            let stored = match ty {
+                Ty::UInt => Ty::Int,
+                Ty::ULong => Ty::Long,
+                t => t,
+            };
+            fields.push(RecordField {
+                name: field,
+                offset,
+                size,
+                load,
+                store,
+                ty,
+                stored,
+            });
+            offset += size;
+        }
+        if fields.is_empty() {
+            return self.err(format!("record {name} has no fields"));
+        }
+        self.records.insert(name, fields);
+        Ok(())
+    }
+
+    /// `layout { MONTHS: 128; INPUT at 1024: 65536; VECTORS align 16: 64; }`: regions of memory, each a const
+    /// `int` holding where it starts. A region follows the one before it (the first starts at 0), moved up to a
+    /// multiple of `align`, or starts `at` an address, which must not fall inside the region before it.
+    fn layout(&mut self) -> R<Vec<Item>> {
+        self.next();
+        self.expect_punct("{")?;
+        let mut items = vec![];
+        // the region before: its name and size
+        let mut before: Option<(String, Expr)> = None;
+        while !self.eat_punct("}") {
+            let name = self.ident()?;
+            let mut at = None;
+            let mut align = None;
+            if self.is_kw("at") {
+                self.next();
+                at = Some(self.expr()?);
+            } else if self.is_kw("align") {
+                self.next();
+                let a = self.uint()?;
+                if !a.is_power_of_two() {
+                    return self.err(format!("align takes a power of two, not {a}"));
+                }
+                align = Some(a as i128);
+            }
+            self.expect_punct(":")?;
+            let size = self.expr()?;
+            self.expect_punct(";")?;
+            let int = |v: i128| Expr::Lit(LitVal::Int(v), None);
+            let bin = |op, a: Expr, b: Expr| Expr::Binary(op, Box::new(a), Box::new(b));
+            let end = match &before {
+                Some((prev, prev_size)) => {
+                    bin(BinOp::Add, Expr::Var(prev.clone()), prev_size.clone())
+                }
+                None => int(0),
+            };
+            let (value, check) = match (at, align) {
+                (Some(at), _) => {
+                    let check = before.as_ref().map(|(prev, _)| {
+                        (
+                            bin(BinOp::Ge, Expr::Var(name.clone()), end.clone()),
+                            format!("layout: {name} is placed at an address inside {prev}, which comes before it"),
+                        )
+                    });
+                    (at, check)
+                }
+                (None, Some(a)) => (
+                    bin(BinOp::And, bin(BinOp::Add, end, int(a - 1)), int(-a)),
+                    None,
+                ),
+                (None, None) => (end, None),
+            };
+            items.push(Item::Const(Const {
+                name: name.clone(),
+                ty: Ty::Int,
+                value,
+                check,
+            }));
+            before = Some((name, size));
+        }
+        Ok(items)
+    }
+
+    /// `Weekday[p].rest` after the record's name: the field, and the address expression.
+    fn record_place(&mut self) -> R<(RecordField, Expr)> {
+        let Tok::Ident(record) = self.peek().clone() else {
+            return self.err("expected a record");
+        };
+        let fields = self.records.get(&record).cloned().unwrap_or_default();
+        self.next();
+        self.expect_punct("[")?;
+        let at = self.expr()?;
+        self.expect_punct("]")?;
+        self.expect_punct(".")?;
+        let field = self.ident()?;
+        match fields.into_iter().find(|f| f.name == field) {
+            Some(f) => Ok((f, at)),
+            None => self.err(format!("record {record} has no field {field}")),
+        }
+    }
+
+    /// Whether a record's name starts here, followed by `[`.
+    fn at_record_place(&self) -> bool {
+        matches!(self.peek(), Tok::Ident(n) if self.records.contains_key(n))
+            && matches!(self.peek_at(1), Tok::Punct("["))
+    }
+
+    /// The load or store of a field: offset 0 is left out, as written by hand.
+    fn field_op(name: &str, field: &RecordField, args: Vec<Expr>) -> Expr {
+        let keys = if field.offset == 0 {
+            vec![]
+        } else {
+            vec![("offset".to_string(), Imm::Num(field.offset as i128))]
+        };
+        Expr::Op {
+            name: name.to_string(),
+            imms: vec![],
+            keys,
+            args,
+        }
     }
 
     fn item(&mut self) -> R<Item> {
@@ -322,7 +532,12 @@ impl Parser {
             self.expect_punct("=")?;
             let value = self.expr()?;
             self.expect_punct(";")?;
-            return Ok(Item::Const(Const { name, ty, value }));
+            return Ok(Item::Const(Const {
+                name,
+                ty,
+                value,
+                check: None,
+            }));
         }
         if self.eat_kw("build") {
             // `build { ... }`: code run while compiling; what it writes to memory becomes data.
@@ -830,6 +1045,21 @@ impl Parser {
                 stmts.push(self.keyword_stmt()?);
                 continue;
             }
+            // `Weekday[p].rest = r;`: a store into a record field
+            if self.at_record_place() {
+                let save = self.pos;
+                let (field, at) = self.record_place()?;
+                if self.eat_punct("=") {
+                    let mut v = self.expr()?;
+                    self.expect_punct(";")?;
+                    if field.stored != field.ty {
+                        v = Expr::Cast(Box::new(v), field.stored);
+                    }
+                    stmts.push(Stmt::Expr(Self::field_op(field.store, &field, vec![at, v])));
+                    continue;
+                }
+                self.pos = save;
+            }
             if matches!(self.peek(), Tok::Ident(_)) && matches!(self.peek_at(1), Tok::Punct("=")) {
                 let name = self.ident()?;
                 self.next();
@@ -1233,6 +1463,25 @@ impl Parser {
                     body,
                 }
             });
+        }
+        // `Weekday[p].rest`: a field read
+        if self.at_record_place() {
+            let (field, at) = self.record_place()?;
+            let load = Self::field_op(field.load, &field, vec![at]);
+            return Ok(if field.stored != field.ty {
+                Expr::Cast(Box::new(load), field.ty)
+            } else {
+                load
+            });
+        }
+        // `Weekday.size`: a record's size in bytes
+        if let Tok::Ident(name) = self.peek().clone()
+            && let Some((record, "size")) = name.split_once('.')
+            && let Some(fields) = self.records.get(record)
+        {
+            let size: u32 = fields.iter().map(|f| f.size).sum();
+            self.next();
+            return Ok(Expr::Lit(LitVal::Int(size as i128), None));
         }
         match self.peek().clone() {
             Tok::Ident(name)

@@ -347,6 +347,9 @@ pub struct Const {
     pub name: String,
     pub ty: Ty,
     pub value: Expr,
+    /// A `bool` that must hold once the value is known, and the error when it does not. A `layout` uses it to
+    /// refuse a region placed `at` an address inside the one before it.
+    pub check: Option<(Expr, String)>,
 }
 
 /// Where an imported item comes from: `import "env" "memory" memory 1;`
