@@ -251,12 +251,23 @@ carries nothing, and `catch_all_ref 'h` carries just the exception. The older `t
 `build` and `wat` optimize by default; add `--exact` to compile every function and
 instruction as written. The optimizer:
 
-- inlines small functions, and functions called from only one place, at their call sites;
+- inlines functions at their call sites: with no goal given, small functions (16 syntax-tree
+  nodes or fewer) and functions called from only one place;
 - folds constants: `2 * 3 + 1` becomes `7`, `if true { a } else { b }` becomes `a`
   (it never folds anything that traps at run time, such as `7 / 0`);
 - removes functions, imports, globals and memory that nothing exported can reach;
 - joins data segments that sit within 8 bytes of each other, when none overlap (each segment
   costs a few bytes of its own).
+
+`--goal speed` or `--goal size` (on `build`, `wat` and `report`) says what to favor when the two
+pull apart, which for now means inlining:
+
+- **speed** inlines every function that can be, whatever its size or number of callers: a call
+  costs time, a copy only bytes.
+- **size** inlines a function only when a trial build shows the module does not get bigger.
+
+Functions that call themselves, use `let`, make a tail call or give several results stay calls
+under every goal. With no goal the output is the same as before goals existed.
 
 Small functions are inlined from the inside out: a function that calls another small one is
 judged by its size once that call is in place, so a tiny helper never makes its caller look small.
@@ -268,27 +279,37 @@ Errors never depend on the mode: the whole program is type-checked as written fi
 
 ### `report`: where to look when code is slow
 
-`report` says what the optimizer left undone, and why, and what each loop does on one pass. It
-points at places to measure; a benchmark decides. For example:
+`report` says what the optimizer left undone, and why, in two parts: **speed** (calls kept, and
+what each loop does on one pass) and **size** (what inlining did to the bytes, and where they go).
+`--goal speed` shows the speed part, `--goal size` the size part, no goal both. It points at
+places to measure; a benchmark decides. For example:
 
 ```
-optimizer:
-  days_of stays a call, from render (2 calls): it is 146 syntax-tree nodes (more than 16) and is called from 2 places
-  10 data segments joined into 3 (those within 8 bytes of each other)
+goal: balanced
 
-loops (after optimizing; one pass, loops inside it counted on their own):
+speed:
+  days_of stays a call, from render (2 calls): kept to avoid copying 146 syntax-tree nodes into 2 places (with no goal, a function is inlined when it has 16 nodes or fewer, or one caller; --goal speed inlines it)
+
+speed: loops (after optimizing; one pass, loops inside it counted on their own):
 fn render
   loop 2: while line < input_end && times < 655360
     each pass (every branch counted): 573 expressions, 33 loads, 2 stores, 27 branches
     vector-to-number moves: i16x8.extract_lane_u, i32x4.extract_lane x3, i8x16.bitmask x2, v128.any_true
     hint: `line` is carried to the next pass, and its new value can wait on a load and a vector-to-number move made from the old one (through feed_bits): passes cannot overlap there
+
+size:
+  11 data segments joined into 4 (those within 8 bytes of each other)
+  4039 bytes as shipped: 2203 in function bodies, 1703 in data, the rest in types, imports, exports and the like
+  largest function bodies (bytes): render 1891, days_of 252, month_of 43
 ```
 
-- **Optimizer notes**: each function still called, from where, and why it was not inlined (too
-  big for its number of callers, calls itself, uses `let`, a tail call, several results, or a
-  caller local with the name of a global it uses). Then the functions removed, and what happened to
-  the data segments.
-- **Loops**, counted after inlining, so inlined code counts where it now runs:
+- **Speed, calls**: each function still called, from where, and why it was not inlined (copying
+  it would cost too many bytes for the goal, it calls itself, uses `let`, a tail call, several
+  results, or a caller local with the name of a global it uses).
+- **Size**: for `--goal size`, which functions were inlined and the bytes each saved, and which
+  were kept and the bytes inlining would have added. Then the functions removed, the data
+  segments, the shipped size split into code and data, the debug names, and the largest functions.
+- **Speed, loops**, counted after inlining, so inlined code counts where it now runs:
   - loads, stores, branches and calls on one pass;
   - moves from a vector to a plain number (`extract_lane`, `bitmask`, `any_true`), which cost more
     on some processors than others;

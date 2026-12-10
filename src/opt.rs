@@ -1,7 +1,8 @@
 //! Optimizations on the syntax tree, run before compiling:
 //!
-//! - inlining: a call to a small function (or to one called from only one
-//!   place) is replaced by the function's body.
+//! - inlining: a call is replaced by the function's body. Which calls depends on the goal (`Goal`): with no
+//!   goal, small functions and functions called from one place; for speed, every function that can be; for
+//!   size, those whose inlining does not make the module bigger.
 //! - constant folding: `2 * 3 + 1` becomes `7`; `if true { a } else { b }` becomes `a`.
 //! - tree shaking: functions, imports, globals and memory that nothing
 //!   exported can reach are removed.
@@ -12,17 +13,45 @@
 use crate::ast::*;
 use std::collections::{HashMap, HashSet};
 
-/// Functions up to this many syntax-tree nodes are inlined at every call.
+/// Functions up to this many syntax-tree nodes are inlined at every call (with no goal given).
 const INLINE_SIZE: usize = 16;
 
-pub fn optimize(m: &mut Module) {
-    optimize_explained(m);
+/// What the optimizer aims for. Only inlining differs; folding, tree shaking and data joining help both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Goal {
+    /// No goal given: inline functions of up to `INLINE_SIZE` nodes, and functions with one caller.
+    Balanced,
+    /// Inline every function that can be, whatever its size and number of callers: a call costs time, a copy
+    /// only bytes.
+    Speed,
+    /// Inline a function only where a trial build shows the module does not get bigger.
+    Size,
 }
 
-/// Optimizes `m` like `optimize`, and says what the optimizer left undone and why: each function still called
-/// (with the reason it was not inlined), the functions removed, and what happened to the data segments. When
-/// code is slower than expected, this shows where a call or a separate segment stayed.
-pub fn optimize_explained(m: &mut Module) -> Vec<String> {
+impl Goal {
+    pub fn name(self) -> &'static str {
+        match self {
+            Goal::Balanced => "balanced",
+            Goal::Speed => "speed",
+            Goal::Size => "size",
+        }
+    }
+}
+
+/// What the optimizer left undone and why, in two parts: what bears on speed (calls that stayed) and what bears
+/// on size (what inlining did to the bytes, functions removed, data segments).
+#[derive(Default)]
+pub struct Notes {
+    pub speed: Vec<String>,
+    pub size: Vec<String>,
+}
+
+pub fn optimize(m: &mut Module) {
+    optimize_for(m, Goal::Balanced);
+}
+
+/// Optimizes `m` for `goal`, and says what the optimizer left undone and why (see `Notes`).
+pub fn optimize_for(m: &mut Module, goal: Goal) -> Notes {
     let funcs_before: Vec<String> = m
         .items
         .iter()
@@ -31,20 +60,23 @@ pub fn optimize_explained(m: &mut Module) -> Vec<String> {
             _ => None,
         })
         .collect();
-    inline(m);
-    for item in &mut m.items {
-        if let Item::Func(f) = item {
-            for l in &mut f.locals {
-                if let Some(e) = &mut l.init {
-                    fold_expr(e);
-                }
-            }
-            fold_block(&mut f.body);
-        }
+    let mut notes = Notes::default();
+    // what each size trial did to the bytes (after minus before), by function
+    let mut trials: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    let size_kept = inline(m, goal, &mut trials);
+    let saved: Vec<String> = trials.iter().filter(|t| *t.1 < 0).map(|(n, d)| format!("{n} ({})", -d)).collect();
+    let same: Vec<&str> = trials.iter().filter(|t| *t.1 == 0).map(|t| t.0.as_str()).collect();
+    if !saved.is_empty() {
+        notes.size.push(format!("inlined, saving bytes: {}", saved.join(", ")));
     }
-    shake(m);
-    let data_note = join_data(m);
-    let mut notes = kept_calls(m);
+    if !same.is_empty() {
+        notes.size.push(format!("inlined, same size: {}", same.join(", ")));
+    }
+    for (n, d) in trials.iter().filter(|t| *t.1 > 0) {
+        notes.size.push(format!("{n} kept as a call: inlining it would add {d} bytes"));
+    }
+    let data_note = finish(m);
+    notes.speed = kept_calls(m, goal, &size_kept);
     let after: HashSet<String> = m
         .items
         .iter()
@@ -58,17 +90,43 @@ pub fn optimize_explained(m: &mut Module) -> Vec<String> {
         .filter(|n| !after.contains(n))
         .collect();
     if !gone.is_empty() {
-        notes.push(format!(
+        notes.size.push(format!(
             "removed (inlined everywhere, or never called from anything exported): {}",
             gone.join(", ")
         ));
     }
-    notes.extend(data_note);
+    notes.size.extend(data_note);
     notes
 }
 
+/// The passes after inlining: folding, tree shaking, joining data. Says what happened to the data segments.
+fn finish(m: &mut Module) -> Option<String> {
+    for item in &mut m.items {
+        if let Item::Func(f) = item {
+            for l in &mut f.locals {
+                if let Some(e) = &mut l.init {
+                    fold_expr(e);
+                }
+            }
+            fold_block(&mut f.body);
+        }
+    }
+    shake(m);
+    join_data(m)
+}
+
+/// The bytes `m` would compile to once optimizing is finished, leaving out custom sections such as names (the
+/// shipped size). None if it does not compile, which a trial then treats as "no".
+fn finished_size(m: &Module) -> Option<usize> {
+    let mut t = m.clone();
+    finish(&mut t);
+    let wasm = crate::compile::compile_with(&t, true).ok()?;
+    crate::without_custom_sections(&wasm).ok().map(|w| w.len())
+}
+
 /// One note for each function still called after inlining: who calls it, how often, and why it stayed.
-fn kept_calls(m: &Module) -> Vec<String> {
+/// `size_kept`: the reason for functions a size trial kept.
+fn kept_calls(m: &Module, goal: Goal, size_kept: &HashMap<String, String>) -> Vec<String> {
     let funcs: Vec<&Func> = m
         .items
         .iter()
@@ -111,7 +169,11 @@ fn kept_calls(m: &Module) -> Vec<String> {
             continue;
         }
         let sites: usize = callers.iter().map(|c| c.1).sum();
-        let reason = inline_refusal(callee, reaches_itself(&callee.name), sites).unwrap_or_else(|| {
+        let refusal = match size_kept.get(&callee.name) {
+            Some(r) => Some(r.clone()),
+            None => inline_refusal(callee, reaches_itself(&callee.name), sites, goal),
+        };
+        let reason = refusal.unwrap_or_else(|| {
             // It could be inlined; what stopped it is in the caller.
             let globals = global_uses(callee);
             let clash = funcs.iter().filter(|f| callers.iter().any(|c| c.0 == f.name)).find_map(|f| {
@@ -821,9 +883,10 @@ fn fold_stmt(s: &mut Stmt) {
 const INLINE_ROUNDS: usize = 4;
 
 /// Why `f` is not inlined where it is called, or None when it can be. `recursive`: it reaches itself through
-/// calls. `call_sites`: how many calls to it the module has. The inliner and the report (`explain`) both ask
-/// this, so the report says exactly what the inliner decided.
-fn inline_refusal(f: &Func, recursive: bool, call_sites: usize) -> Option<String> {
+/// calls. `call_sites`: how many calls to it the module has. The inliner and the report (`kept_calls`) both
+/// ask this, so the report says exactly what the inliner decided. For the size goal a trial build decides
+/// after this (see `inline`).
+fn inline_refusal(f: &Func, recursive: bool, call_sites: usize, goal: Goal) -> Option<String> {
     if recursive {
         return Some("it calls itself (directly or through other functions)".into());
     }
@@ -836,23 +899,39 @@ fn inline_refusal(f: &Func, recursive: bool, call_sites: usize) -> Option<String
     if f.results.len() > 1 {
         return Some("it gives several results".into());
     }
+    if goal != Goal::Balanced {
+        return None;
+    }
+    // The balanced rule weighs bytes against calls: a small body costs about what the call did, and a body with
+    // one caller moves rather than copies.
     let n = size(f);
     if n > INLINE_SIZE {
         if call_sites != 1 {
             return Some(format!(
-                "it is {n} syntax-tree nodes (more than {INLINE_SIZE}) and is called from {call_sites} places"
+                "kept to avoid copying {n} syntax-tree nodes into {call_sites} places (with no goal, a function \
+                 is inlined when it has {INLINE_SIZE} nodes or fewer, or one caller; --goal speed inlines it)"
             ));
         }
         if f.export.is_some() {
             return Some(format!(
-                "it is {n} syntax-tree nodes (more than {INLINE_SIZE}) and exported, so it stays anyway"
+                "kept because it is exported, so inlining its {n} nodes would copy rather than move them \
+                 (--goal speed inlines it)"
             ));
         }
     }
     None
 }
 
-fn inline(m: &mut Module) {
+/// Inlines for `goal`. For the size goal, records what each trial did to the bytes in `trials` (the last trial
+/// of a function wins), and gives the reason for each function a trial kept (by name).
+fn inline(
+    m: &mut Module,
+    goal: Goal,
+    trials: &mut std::collections::BTreeMap<String, i64>,
+) -> HashMap<String, String> {
+    // Functions a size trial kept as calls. They stay kept: they are leaves when tried, so their bodies do not
+    // change later, and their callers must be able to become leaves in turn.
+    let mut size_kept: HashMap<String, String> = HashMap::new();
     for _round in 0..INLINE_ROUNDS {
         let funcs: HashMap<String, Func> = m
             .items
@@ -900,24 +979,67 @@ fn inline(m: &mut Module) {
         let cands: HashMap<String, (Func, HashSet<String>)> = funcs
             .iter()
             .filter(|(n, f)| {
-                inline_refusal(f, recursive(n), count.get(n.as_str()).copied().unwrap_or(0))
-                    .is_none()
+                !size_kept.contains_key(*n)
+                    && inline_refusal(f, recursive(n), count.get(n.as_str()).copied().unwrap_or(0), goal)
+                        .is_none()
             })
             .map(|(n, f)| (n.clone(), (f.clone(), global_uses(f))))
             .collect();
         // Leaves first: a function that calls another candidate waits for a later round, so its size is
         // judged with those calls already in place. Otherwise a small helper would make its caller look
         // small too, and the caller would be copied into every call site.
-        let cands: HashMap<String, (Func, HashSet<String>)> = cands
+        let mut cands: HashMap<String, (Func, HashSet<String>)> = cands
             .iter()
             .filter(|(n, _)| graph[n].iter().all(|c| !cands.contains_key(c)))
             .map(|(n, v)| (n.clone(), v.clone()))
             .collect();
-        if cands.is_empty() {
-            return;
+        if goal == Goal::Size && !cands.is_empty() {
+            // Try each one alone against the module as it is: inline it only when the bytes do not grow.
+            let before = finished_size(m);
+            // (a function nothing calls has nothing to inline)
+            let mut names: Vec<String> =
+                cands.keys().filter(|n| count.contains_key(n.as_str())).cloned().collect();
+            names.sort();
+            for n in names {
+                let one: HashMap<String, (Func, HashSet<String>)> =
+                    [(n.clone(), cands[&n].clone())].into_iter().collect();
+                let mut trial = m.clone();
+                inline_round(&mut trial, &one, &globals);
+                let after = finished_size(&trial);
+                match (before, after) {
+                    (Some(b), Some(a)) if a <= b => {
+                        trials.insert(n.clone(), a as i64 - b as i64);
+                    }
+                    (Some(b), Some(a)) => {
+                        trials.insert(n.clone(), a as i64 - b as i64);
+                        size_kept.insert(n.clone(), format!("kept as a call: inlining it would add {} bytes", a - b));
+                        cands.remove(&n);
+                    }
+                    _ => {
+                        size_kept.insert(n.clone(), "kept as a call: its trial build failed".into());
+                        cands.remove(&n);
+                    }
+                }
+            }
         }
+        if cands.is_empty() {
+            return size_kept;
+        }
+        if !inline_round(m, &cands, &globals) {
+            return size_kept;
+        }
+    }
+    size_kept
+}
 
-        let mut changed = false;
+/// Inlines every call to `cands` in `m` (one round). True when something changed.
+fn inline_round(
+    m: &mut Module,
+    cands: &HashMap<String, (Func, HashSet<String>)>,
+    globals: &HashSet<String>,
+) -> bool {
+    let mut changed = false;
+    {
         for item in &mut m.items {
             let Item::Func(f) = item else { continue };
             let own: HashSet<String> = f
@@ -927,7 +1049,7 @@ fn inline(m: &mut Module) {
                 .chain(all_locals(f).into_iter().map(|l| l.name.clone()))
                 .collect();
             let mut cx = Inliner {
-                cands: &cands,
+                cands,
                 caller: f.name.clone(),
                 names: own.iter().cloned().chain(globals.iter().cloned()).collect(),
                 labels: labels(f),
@@ -944,10 +1066,8 @@ fn inline(m: &mut Module) {
             f.locals.extend(cx.new_locals);
             changed |= cx.changed;
         }
-        if !changed {
-            return;
-        }
     }
+    changed
 }
 
 struct Inliner<'a> {

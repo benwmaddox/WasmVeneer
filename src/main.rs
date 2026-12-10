@@ -2,11 +2,18 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "usage:
-  wasmveneer build <file.vn> [-o out.wasm] [--exact] [--strip-names]   compile to a wasm binary
-                                             (--strip-names leaves out the debug names section)
-  wasmveneer wat <file.vn|file.wasm> [--exact] [--offsets]   compile (or read) and print wat text
-  wasmveneer report <file.vn>                say which calls the optimizer kept (and why) and what each loop
-                                             does per pass, with hints on what may slow it down
+  wasmveneer build <file.vn> [-o out.wasm] [--exact] [--goal speed|size] [--strip-names]
+                                             compile to a wasm binary (--strip-names leaves out the
+                                             debug names section)
+  wasmveneer wat <file.vn|file.wasm> [--exact] [--goal speed|size] [--offsets]
+                                             compile (or read) and print wat text
+  wasmveneer report <file.vn> [--goal speed|size]
+                                             say what the optimizer left undone and why: for speed, the
+                                             calls kept and what each loop does per pass; for size, what
+                                             inlining did to the bytes and where they go
+
+  --goal speed inlines every function it can; --goal size inlines only where the module does not grow.
+  With no goal, small functions and functions with one caller are inlined.
   wasmveneer decompile <file.wasm|file.wat>  print source for a wasm module
   wasmveneer roundtrip <file>                check source -> wasm -> source -> wasm gives the same bytes";
 
@@ -35,13 +42,39 @@ fn run(args: &[String]) -> Result<(), String> {
     } else {
         wasmveneer::Mode::Optimize
     };
-    let args: Vec<String> = args.iter().filter(|a| *a != "--exact").cloned().collect();
+    let mut args: Vec<String> = args.iter().filter(|a| *a != "--exact").cloned().collect();
+    // --goal speed|size: what the optimizer aims for; none means balanced
+    let goal = match args.iter().position(|a| a == "--goal") {
+        None => None,
+        Some(i) => {
+            let g = match args.get(i + 1).map(|s| s.as_str()) {
+                Some("speed") => wasmveneer::Goal::Speed,
+                Some("size") => wasmveneer::Goal::Size,
+                other => {
+                    return Err(format!(
+                        "--goal needs speed or size, not {}",
+                        other.unwrap_or("nothing")
+                    ));
+                }
+            };
+            args.drain(i..i + 2);
+            Some(g)
+        }
+    };
+    if goal.is_some() && mode == wasmveneer::Mode::Exact {
+        return Err("--goal steers the optimizer, which --exact turns off: use one or the other".into());
+    }
+    let goal = goal.unwrap_or(wasmveneer::Goal::Balanced);
+    // an optimized build for the goal, or an exact one
+    let compile = |src: &str| match mode {
+        wasmveneer::Mode::Exact => wasmveneer::compile_source(src, mode),
+        wasmveneer::Mode::Optimize => wasmveneer::compile_for(src, goal),
+    };
     let (cmd, rest) = args.split_first().ok_or(USAGE)?;
     let file = rest.first().ok_or(USAGE)?;
     match cmd.as_str() {
         "build" => {
-            let mut wasm = wasmveneer::compile_source(&text(file)?, mode)
-                .map_err(|e| format!("{file}: {e}"))?;
+            let mut wasm = compile(&text(file)?).map_err(|e| format!("{file}: {e}"))?;
             if rest.iter().any(|a| a == "--strip-names") {
                 wasm = wasmveneer::without_names(&wasm)?;
             }
@@ -54,8 +87,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "wat" => {
             let wasm = if file.ends_with(".vn") {
-                wasmveneer::compile_source(&text(file)?, mode)
-                    .map_err(|e| format!("{file}: {e}"))?
+                compile(&text(file)?).map_err(|e| format!("{file}: {e}"))?
             } else {
                 read(file)?
             };
@@ -68,7 +100,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "report" => {
             print!(
                 "{}",
-                wasmveneer::report(&text(file)?).map_err(|e| format!("{file}: {e}"))?
+                wasmveneer::report(&text(file)?, goal).map_err(|e| format!("{file}: {e}"))?
             );
         }
         "decompile" => {

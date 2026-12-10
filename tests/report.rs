@@ -2,7 +2,7 @@
 //! Each test pins one reason or hint to the code that should (or should not) produce it.
 
 fn report(src: &str) -> String {
-    wasmveneer::report(src).unwrap()
+    wasmveneer::report(src, wasmveneer::Goal::Balanced).unwrap()
 }
 
 fn has(text: &str, part: &str) {
@@ -24,7 +24,8 @@ fn big_function_called_twice() {
          export fn f(int x) : int { big(x) + big(x + 1) }\n",
     );
     has(&r, "big stays a call, from f (2 calls)");
-    has(&r, "more than 16) and is called from 2 places");
+    has(&r, "kept to avoid copying");
+    has(&r, "into 2 places");
 }
 
 /// A function that calls itself is never inlined.
