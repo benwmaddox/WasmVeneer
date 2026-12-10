@@ -43,6 +43,13 @@ const int MONTH_GROUPS = 496;
 // Weights for the IMF-fixdate numbers (century, year in century, hour, minute, second, day): one dot product
 // pairs them up into the year (century * 100 + year), the minute of the day (hour * 60 + minute) and the second.
 const int TIME_WEIGHTS = 720;  // eight 16-bit numbers
+// More vectors for the loops (see ZEROS): sixteen zero bytes (nothing writes there), four 32-bit 5243s and 100s,
+// eight 16-bit 103s, and sixteen line feeds.
+const int NO_BYTES = 736;
+const int HUNDREDTHS = 752;
+const int HUNDREDS = 768;
+const int TENTHS = 784;
+const int LINE_FEEDS = 800;
 // The input, the output, and the times of up to 8000 lines between the two passes.
 const int INPUT = 1024;
 const int OUTPUT = 66560;
@@ -193,6 +200,10 @@ build {
   i32.store16[offset=8](TIME_WEIGHTS, 1);
   v128.store(TENS, i16x8.splat(10));
   v128.store(LOW_BYTES, i16x8.splat(255));
+  v128.store(HUNDREDTHS, i32x4.splat(5243));
+  v128.store(HUNDREDS, i32x4.splat(100));
+  v128.store(TENTHS, i16x8.splat(103));
+  v128.store(LINE_FEEDS, i8x16.splat("\n"));
   int lane = 0;
   while lane < 16 {
     i32.store8[offset=LANE_NUMBERS](lane, lane);
@@ -357,7 +368,7 @@ export fn render(int len) : long {
       }
       if !fast {
         // otherwise find the line feed: the first in the next 32 bytes, else the first after them
-        v128 feeds = i8x16.splat("\n");
+        v128 feeds = v128.load(LINE_FEEDS);
         int feed_bits = i8x16.bitmask(i8x16.eq(v128.load(line), feeds))
           | i8x16.bitmask(i8x16.eq(v128.load[offset=16](line), feeds)) << 16;
         int line_end = line + i32.ctz(feed_bits);
@@ -451,16 +462,16 @@ export fn render(int len) : long {
         long top = i64.div_u(time_value, 100000000L);
         int low = (time_value - top * 100000000L) as int;
         int middle = i32.div_u(low, 10000);
-        v128 groups = i32x4.replace_lane[2](i32x4.replace_lane[1](i32x4.replace_lane[0](v128.const[i32x4, 0, 0, 0, 0](), top as int), middle), low - middle * 10000);
+        v128 groups = i32x4.replace_lane[2](i32x4.replace_lane[1](i32x4.replace_lane[0](v128.load(NO_BYTES), top as int), middle), low - middle * 10000);
         // each group into two numbers below 100 (16-bit lanes), then each of those into two digits (bytes);
         // x * 5243 >> 19 is x / 100 for x below 10000, and x * 103 >> 10 is x / 10 for x below 100
-        v128 hundreds = i32x4.shr_u(i32x4.mul(groups, i32x4.splat(5243)), 19);
-        v128 digit_pairs = v128.or(hundreds, i32x4.shl(i32x4.sub(groups, i32x4.mul(hundreds, i32x4.splat(100))), 16));
-        v128 tens = i16x8.shr_u(i16x8.mul(digit_pairs, i16x8.splat(103)), 10);
-        v128 digits = v128.or(tens, i16x8.shl(i16x8.sub(digit_pairs, i16x8.mul(tens, i16x8.splat(10))), 8));
+        v128 hundreds = i32x4.shr_u(i32x4.mul(groups, v128.load(HUNDREDTHS)), 19);
+        v128 digit_pairs = v128.or(hundreds, i32x4.shl(i32x4.sub(groups, i32x4.mul(hundreds, v128.load(HUNDREDS))), 16));
+        v128 tens = i16x8.shr_u(i16x8.mul(digit_pairs, v128.load(TENTHS)), 10);
+        v128 digits = v128.or(tens, i16x8.shl(i16x8.sub(digit_pairs, i16x8.mul(tens, v128.load(TENS))), 8));
         // skip the leading zeros (keeping the last digit: 2048 is lane 11), then write the digits and a line feed
         // at once
-        int zeros = i32.ctz(i8x16.bitmask(i8x16.eq(digits, i8x16.splat(0))) ^ 4095 | 2048);
+        int zeros = i32.ctz(i8x16.bitmask(i8x16.eq(digits, v128.load(NO_BYTES))) ^ 4095 | 2048);
         v128 text = i8x16.add(digits, v128.load(TEXT_ZEROS));
         v128.store(out, i8x16.relaxed_swizzle(text, i8x16.add(v128.load(LANE_NUMBERS), i8x16.splat(zeros))));
         out = out + 13 - zeros;
