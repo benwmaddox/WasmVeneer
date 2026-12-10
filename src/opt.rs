@@ -401,11 +401,7 @@ pub fn number_hints(m: &Module, consts: &[(String, Ty, i128)]) -> Vec<String> {
         .collect();
     found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     // (raw, gzipped) bytes of a module as shipped
-    let measure = |m: &Module| -> Option<(i64, i64)> {
-        let wasm = crate::compile::compile_with(m, true).ok()?;
-        let w = crate::without_custom_sections(&wasm).ok()?;
-        Some((w.len() as i64, crate::sizes::gzipped(&w) as i64))
-    };
+    let measure = shipped_sizes;
     let before = measure(m);
     // a name no function, param, local or global uses
     let mut taken: HashSet<String> = HashSet::new();
@@ -573,7 +569,60 @@ pub fn offset_hints(m: &Module) -> Vec<String> {
     if sites.is_empty() {
         return vec![];
     }
-    let saved: usize = sites.iter().map(|s| s.2).sum();
+    // measured: the module with every one of them moved into offset=
+    let mut trial = m.clone();
+    for item in &mut trial.items {
+        if let Item::Func(f) = item {
+            each_func_expr_mut(f, &mut |e| {
+                let Expr::Op {
+                    name,
+                    keys,
+                    args,
+                    imms,
+                } = e
+                else {
+                    return;
+                };
+                let memory =
+                    (name.contains(".load") || name.contains(".store")) && !name.contains("lane");
+                if !memory || keys.iter().any(|(k, _)| k == "offset") || !imms.is_empty() {
+                    return;
+                }
+                let Some(Expr::Binary(BinOp::Add, a, b)) = args.first() else {
+                    return;
+                };
+                let (x, c) = match (&**a, &**b) {
+                    (Expr::Lit(LitVal::Int(c), _), x) | (x, Expr::Lit(LitVal::Int(c), _)) => {
+                        (x.clone(), *c)
+                    }
+                    _ => return,
+                };
+                if !(1..=u32::MAX as i128).contains(&c) || matches!(x, Expr::Lit(..)) {
+                    return;
+                }
+                keys.push(("offset".to_string(), Imm::Num(c)));
+                args[0] = x;
+            });
+        }
+    }
+    let measured = match (shipped_sizes(m), shipped_sizes(&trial)) {
+        (Some((raw0, gz0)), Some((raw1, gz1))) => {
+            let side = |d: i64| match d {
+                d if d > 0 => format!("{d} bytes smaller"),
+                0 => "no different".to_string(),
+                d => format!("{} bytes bigger", -d),
+            };
+            format!(
+                "measured, {} raw and {} gzipped",
+                side(raw0 - raw1),
+                side(gz0 - gz1)
+            )
+        }
+        _ => {
+            let saved: usize = sites.iter().map(|s| s.2).sum();
+            format!("about {saved} bytes smaller raw")
+        }
+    };
     let short = |t: &str| {
         if t.chars().count() > 60 {
             format!("{}...", t.chars().take(57).collect::<String>())
@@ -583,13 +632,19 @@ pub fn offset_hints(m: &Module) -> Vec<String> {
     };
     vec![format!(
         "suggestion: {} load(s) and store(s) add a number to the address, as in `{}`. Written \
-         `{}`, the number rides in the instruction: about {saved} bytes smaller in all, and one add fewer \
-         each time. Not done for you: with the add, an address past 4 GiB wraps around to a small one, and with \
+         `{}`, the number rides in the instruction: {measured}, and one add fewer each time. Not done for you: with the add, an address past 4 GiB wraps around to a small one, and with \
          offset= it traps",
         sites.len(),
         short(&sites[0].0),
         short(&sites[0].1),
     )]
+}
+
+/// The (raw, gzipped) bytes of `m` compiled as it is, without custom sections. None if it does not compile.
+fn shipped_sizes(m: &Module) -> Option<(i64, i64)> {
+    let wasm = crate::compile::compile_with(m, true).ok()?;
+    let w = crate::without_custom_sections(&wasm).ok()?;
+    Some((w.len() as i64, crate::sizes::gzipped(&w) as i64))
 }
 
 /// The bytes `m` would compile to once optimizing is finished, leaving out custom sections such as names (the

@@ -90,13 +90,37 @@ fn is_to_scalar(name: &str) -> bool {
         || name.ends_with("all_true")
 }
 
+thread_local! {
+    /// The float and double params and locals of the function being reported on, set by `report`. A float
+    /// divide gets no divide hint: it is a few times slower than a multiply, not tens, and a divide by a
+    /// constant stays a divide unless the constant is a power of two.
+    static FLOAT_NAMES: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
+}
+
+/// Whether `e` gives a float or double, as far as its parts show.
+fn is_float(e: &Expr) -> bool {
+    match e {
+        Expr::Lit(LitVal::Float(_), _) => true,
+        Expr::Lit(_, Some(t)) | Expr::Cast(_, t) => matches!(t, Ty::Float | Ty::Double),
+        Expr::Var(n) | Expr::Tee(n, _) => FLOAT_NAMES.with(|f| f.borrow().contains(n)),
+        Expr::Op { name, .. } => name.starts_with("f32.") || name.starts_with("f64."),
+        Expr::Unary(_, x) => is_float(x),
+        Expr::Binary(_, a, b) => is_float(a) || is_float(b),
+        Expr::If { then, .. } => then.tail.as_deref().is_some_and(is_float),
+        _ => false,
+    }
+}
+
 /// A divide or remainder by something that is not a literal (after consts are substituted, so a const counts as
 /// a literal). Engines turn a divide by a constant into a multiply and a shift.
 fn is_variable_divide(e: &Expr) -> bool {
     match e {
-        Expr::Binary(BinOp::Div | BinOp::Rem, _, b) => !matches!(**b, Expr::Lit(..)),
+        Expr::Binary(BinOp::Div | BinOp::Rem, a, b) => {
+            !matches!(**b, Expr::Lit(..)) && !is_float(a) && !is_float(b)
+        }
         Expr::Op { name, args, .. } => {
             (name.contains(".div") || name.contains(".rem"))
+                && !name.starts_with('f')
                 && args.get(1).is_some_and(|b| !matches!(b, Expr::Lit(..)))
         }
         _ => false,
@@ -1221,11 +1245,23 @@ fn report_loop(out: &mut String, l: LoopRef, depth: usize, number: &mut usize) {
             kinds.join(" and ")
         ));
     }
-    for v in byte_steps(l) {
-        out.push_str(&format!(
-            "{pad}hint: `{v}` moves on one byte per pass and each pass loads the byte at it: comparing 16 bytes \
-             at once (i8x16.eq, then i8x16.bitmask and i32.ctz for the first match) covers 16 per pass\n"
-        ));
+    // only for a scan: a small pass whose work is the byte. A big pass that happens to step one byte does
+    // its work per byte, which 16-lane compares would not cover
+    let scan = p.exprs <= 40 && p.loads <= 3;
+    for v in byte_steps(l).into_iter().filter(|_| scan) {
+        // a pass that also stores is a copy or a fill, which memory.copy and memory.fill do in one instruction
+        if p.stores > 0 {
+            out.push_str(&format!(
+                "{pad}hint: `{v}` moves on one byte per pass, loading and storing one byte each time: if this \
+                 copies or fills bytes, `memory.copy(to, from, count)` or `memory.fill(to, value, count)` does it \
+                 in one instruction (memory.copy allows overlap)\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "{pad}hint: `{v}` moves on one byte per pass and each pass loads the byte at it: comparing 16 \
+                 bytes at once (i8x16.eq, then i8x16.bitmask and i32.ctz for the first match) covers 16 per pass\n"
+            ));
+        }
     }
     if let Some((d, last)) = load_chain(l) {
         out.push_str(&format!(
@@ -1250,6 +1286,23 @@ pub fn report(m: &Module) -> String {
     let mut out = String::new();
     for item in &m.items {
         let Item::Func(f) = item else { continue };
+        FLOAT_NAMES.with(|n| {
+            let mut n = n.borrow_mut();
+            n.clear();
+            let float = |t: &Ty| matches!(t, Ty::Float | Ty::Double);
+            n.extend(
+                f.params
+                    .iter()
+                    .filter(|p| float(&p.ty))
+                    .map(|p| p.name.clone()),
+            );
+            n.extend(
+                all_locals(f)
+                    .into_iter()
+                    .filter(|l| float(&l.ty))
+                    .map(|l| l.name.clone()),
+            );
+        });
         let mut loops = vec![];
         let mut v = Visit {
             expr: &mut |_| {},

@@ -353,7 +353,8 @@ size:
     on some processors than others;
   - vector constants made inside the loop: V8 builds a `v128.const` or a splat of a literal again
     on every pass, where a load from memory is one instruction;
-  - divides by a value known only at run time (a divide by a constant becomes a multiply);
+  - integer divides by a value known only at run time (a divide by a constant becomes a multiply;
+    float divides are left out, being only a few times slower than a multiply);
   - values carried from one pass to the next. One whose new value waits on a load, a vector move,
     a call or a divide made from its old value keeps passes from overlapping: following a chain of
     addresses through memory is the usual case. Values a pass sets before reading are not carried;
@@ -361,7 +362,8 @@ size:
     one arm of each, so the every-branch total can be far more than a pass does: above, the
     IMF-fixdate path is the 28 every-pass expressions plus its 121;
   - a value that moves on one byte per pass with a byte load at it: a scan that a vector compare
-    does 16 bytes at a time;
+    does 16 bytes at a time. Only for small passes (40 expressions, 3 loads at most); when the
+    pass also stores, it is a copy or fill, and the hint names `memory.copy` and `memory.fill`;
   - work done before an `if` that only one of its arms uses. It runs even when that arm does not,
     which costs time when the arm is often skipped; when the arm nearly always runs, working it
     out early lets it overlap with the test, so the hint names the trade rather than a fix. Only

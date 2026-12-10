@@ -377,6 +377,7 @@ fn constant_added_to_address() {
         "suggestion: 1 load(s) and store(s) add a number to the address, as in `i32.load(p * 4 + 1024)`",
     );
     has(&r, "Written `i32.load[offset=1024](p * 4)`");
+    has(&r, "the number rides in the instruction: measured, ");
 }
 
 /// All-zero and all-one vectors cost one instruction from a register: no hint for them.
@@ -402,4 +403,18 @@ fn report_on_built_module() {
     );
     has(&r, "Written `i32.load[offset=4096](");
     has(&r, " bytes gzipped");
+}
+
+/// A byte loop that stores is a copy: the hint points at memory.copy, not 16-lane compares.
+#[test]
+fn byte_copy_loop() {
+    let r = report(
+        "export memory 1;\nexport fn f(int to, int from, int n) {\n  int i = 0;\n  while i < n {\n    \
+         i32.store8(to + i, i32.load8_u(from + i));\n    i = i + 1;\n  }\n}\n",
+    );
+    has(
+        &r,
+        "loading and storing one byte each time: if this copies or fills bytes, `memory.copy(to, from, count)`",
+    );
+    lacks(&r, "i8x16.eq");
 }
