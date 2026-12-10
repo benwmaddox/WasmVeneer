@@ -19,7 +19,16 @@ const USAGE: &str = "usage:
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match run(&args) {
+    // Parsing, checking and reporting recurse over the syntax tree, and decompiled code from other compilers can
+    // nest thousands of expressions deep (one Stasis game overflowed the main thread's 1 MiB), so the work runs
+    // on a thread with a big stack.
+    let result = std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(move || run(&args))
+        .map_err(|e| e.to_string())
+        .and_then(|t| t.join().map_err(|_| "internal error: the compiler panicked".to_string()))
+        .and_then(|r| r);
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
