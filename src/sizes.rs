@@ -10,13 +10,211 @@
 use crate::ast::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// Where a module's bytes go. `consts`: the module's int consts and their values; `addresses`: which of them
-/// address memory (see `address_consts`).
 /// Bytes `bytes` take gzipped at the highest level: a deflate stream plus gzip's 18 bytes of header and
 /// trailer. Sites and contests that rank gzipped size may use another compressor (zopfli finds a few percent
 /// more), so this is close rather than exact.
 pub fn gzipped(bytes: &[u8]) -> usize {
     miniz_oxide::deflate::compress_to_vec(bytes, 10).len() + 18
+}
+
+/// A module's sizes, for comparing two builds (`report --against`).
+pub struct Measures {
+    pub shipped: usize,
+    pub gzipped: usize,
+    pub code: usize,
+    pub data: usize,
+    /// Each function body's bytes, by debug name, else export name, else `function N`.
+    pub funcs: Vec<(String, usize)>,
+}
+
+/// The sizes `compare` looks at.
+pub fn measure(wasm: &[u8]) -> Result<Measures, String> {
+    let stripped = crate::without_custom_sections(wasm)?;
+    let mut imported_funcs = 0u32;
+    let mut bodies: Vec<(u32, usize)> = vec![];
+    let mut names: HashMap<u32, String> = HashMap::new();
+    let mut exports: HashMap<u32, String> = HashMap::new();
+    let mut data = 0;
+    for p in wasmparser::Parser::new(0).parse_all(wasm) {
+        match p.map_err(|e| e.to_string())? {
+            wasmparser::Payload::ImportSection(r) => {
+                for imp in r.into_imports() {
+                    if let wasmparser::TypeRef::Func(_) = imp.map_err(|e| e.to_string())?.ty {
+                        imported_funcs += 1;
+                    }
+                }
+            }
+            wasmparser::Payload::ExportSection(r) => {
+                for e in r.into_iter().flatten() {
+                    if e.kind == wasmparser::ExternalKind::Func {
+                        exports.entry(e.index).or_insert_with(|| e.name.to_string());
+                    }
+                }
+            }
+            wasmparser::Payload::DataSection(r) => {
+                data += (r.range().end - r.range().start) as usize
+            }
+            wasmparser::Payload::CodeSectionEntry(body) => bodies.push((
+                imported_funcs + bodies.len() as u32,
+                (body.range().end - body.range().start) as usize,
+            )),
+            wasmparser::Payload::CustomSection(c) if c.name() == "name" => {
+                if let wasmparser::KnownCustom::Name(r) = c.as_known() {
+                    for sub in r.into_iter().flatten() {
+                        if let wasmparser::Name::Function(map) = sub {
+                            for n in map.into_iter().flatten() {
+                                names.insert(n.index, n.name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(Measures {
+        shipped: stripped.len(),
+        gzipped: gzipped(&stripped),
+        code: bodies.iter().map(|b| b.1).sum(),
+        data,
+        funcs: bodies
+            .iter()
+            .map(|(i, n)| {
+                let name = names
+                    .get(i)
+                    .or(exports.get(i))
+                    .cloned()
+                    .unwrap_or_else(|| format!("function {i}"));
+                (name, *n)
+            })
+            .collect(),
+    })
+}
+
+/// What changed from `old` to `new`: the totals, then the functions that grew or shrank most, matched by name
+/// (a stripped module names only its exports, so the rest are matched by number, which is a guess).
+pub fn compare(old: &Measures, new: &Measures) -> Vec<String> {
+    let change = |a: usize, b: usize| {
+        let d = b as i64 - a as i64;
+        let pct = if a == 0 {
+            String::new()
+        } else {
+            format!(", {:+.1}%", d as f64 * 100.0 / a as f64)
+        };
+        format!("{a} -> {b} ({d:+}{pct})")
+    };
+    let mut out = vec![
+        format!("shipped bytes: {}", change(old.shipped, new.shipped)),
+        format!("gzipped: {}", change(old.gzipped, new.gzipped)),
+        format!(
+            "function bodies: {}; data: {}",
+            change(old.code, new.code),
+            change(old.data, new.data)
+        ),
+    ];
+    let old_funcs: BTreeMap<&str, usize> =
+        old.funcs.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+    let new_funcs: BTreeMap<&str, usize> =
+        new.funcs.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+    let mut moved: Vec<(i64, String)> = vec![];
+    for (name, &b) in &new_funcs {
+        match old_funcs.get(name) {
+            Some(&a) if a != b => moved.push((b as i64 - a as i64, format!("{name} {a} -> {b}"))),
+            None => moved.push((b as i64, format!("{name} new, {b}"))),
+            _ => {}
+        }
+    }
+    for (name, &a) in &old_funcs {
+        if !new_funcs.contains_key(name) {
+            moved.push((-(a as i64), format!("{name} gone, was {a}")));
+        }
+    }
+    moved.sort_by_key(|m| std::cmp::Reverse(m.0.abs()));
+    if !moved.is_empty() {
+        out.push(format!(
+            "functions that changed most (bytes): {}{}",
+            moved
+                .iter()
+                .take(8)
+                .map(|m| m.1.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            if moved.len() > 8 {
+                format!(", and {} more", moved.len() - 8)
+            } else {
+                String::new()
+            }
+        ));
+    } else {
+        out.push("no function body changed size".to_string());
+    }
+    out
+}
+
+/// The kind of a hint or suggestion line, for counting them across two reports: the text with code in
+/// backticks and numbers left out, so `l3` and `line_end`, or 24 and 25 bytes, count as one kind.
+fn hint_kind(line: &str) -> String {
+    let mut kind = String::new();
+    let mut in_code = false;
+    let mut last_digit = false;
+    for c in line.trim().chars() {
+        if c == '`' {
+            if !in_code {
+                kind.push_str("`…`");
+            }
+            in_code = !in_code;
+        } else if !in_code {
+            if c.is_ascii_digit() {
+                if !last_digit {
+                    kind.push('N');
+                }
+                last_digit = true;
+                continue;
+            }
+            kind.push(c);
+        }
+        last_digit = false;
+    }
+    kind.chars().take(90).collect()
+}
+
+/// How the hints and suggestions of two reports differ, counted by kind.
+pub fn compare_hints(old_report: &str, new_report: &str) -> Vec<String> {
+    let count = |r: &str| {
+        let mut m: BTreeMap<String, (usize, String)> = BTreeMap::new();
+        for l in r.lines().map(str::trim) {
+            if l.starts_with("hint:") || l.starts_with("suggestion:") {
+                let e = m.entry(hint_kind(l)).or_insert((0, l.to_string()));
+                e.0 += 1;
+            }
+        }
+        m
+    };
+    let (old, new) = (count(old_report), count(new_report));
+    let mut out = vec![];
+    let kinds: std::collections::BTreeSet<&String> = old.keys().chain(new.keys()).collect();
+    for k in kinds {
+        let a = old.get(k).map_or(0, |e| e.0);
+        let b = new.get(k).map_or(0, |e| e.0);
+        if a != b {
+            let example = new
+                .get(k)
+                .or(old.get(k))
+                .map(|e| e.1.as_str())
+                .unwrap_or("");
+            let short: String = example.chars().take(110).collect();
+            let more = if example.chars().count() > 110 {
+                "..."
+            } else {
+                ""
+            };
+            out.push(format!("{a} -> {b}: {short}{more}"));
+        }
+    }
+    if out.is_empty() {
+        out.push("the same hints and suggestions, in the same numbers".to_string());
+    }
+    out
 }
 
 pub fn breakdown(

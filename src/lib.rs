@@ -59,7 +59,42 @@ fn compile_checked(src: &str) -> Result<(ast::Module, Vec<u8>), String> {
 /// loop does per pass) and a size part (what inlining did to the bytes, functions removed, data segments, and
 /// where the bytes go). The speed goal shows the speed part, the size goal the size part, no goal both.
 pub fn report(src: &str, goal: Goal) -> Result<String, String> {
-    report_on(src, goal, None)
+    report_on(src, goal, None).map(|r| r.0)
+}
+
+/// A report on `new` and what changed since `old`: sizes, the functions that grew or shrank, and the hints and
+/// suggestions that came or went. Each is a source (`.vn` text) or a built module (wasm bytes or wat text), as
+/// `is_source` says; a source is built for `goal`.
+pub fn report_against(
+    new: (&[u8], bool),
+    old: (&[u8], bool),
+    goal: Goal,
+) -> Result<String, String> {
+    let run = |(bytes, is_source): (&[u8], bool)| -> Result<(String, Vec<u8>), String> {
+        if is_source {
+            let src = std::str::from_utf8(bytes).map_err(|_| "not UTF-8 text".to_string())?;
+            report_on(src, goal, None)
+        } else {
+            let wasm = wat::parse_bytes(bytes)
+                .map_err(|e| e.to_string())?
+                .into_owned();
+            let src = print::print(&decompile::decompile(&wasm)?);
+            report_on(&src, goal, Some(&wasm))
+        }
+    };
+    let (new_report, new_wasm) = run(new)?;
+    let (old_report, old_wasm) =
+        run(old).map_err(|e| format!("the module to compare against: {e}"))?;
+    let mut out = new_report;
+    out.push_str("\nagainst the earlier module:\n");
+    for l in sizes::compare(&sizes::measure(&old_wasm)?, &sizes::measure(&new_wasm)?) {
+        out.push_str(&format!("  {l}\n"));
+    }
+    out.push_str("  hints and suggestions, earlier -> now, by kind:\n");
+    for l in sizes::compare_hints(&old_report, &out) {
+        out.push_str(&format!("    {l}\n"));
+    }
+    Ok(out)
 }
 
 /// The report for a module someone already built (a `.wasm` file, or wat text): its code is decompiled and
@@ -68,11 +103,11 @@ pub fn report(src: &str, goal: Goal) -> Result<String, String> {
 pub fn report_wasm(bytes: &[u8], goal: Goal) -> Result<String, String> {
     let wasm = wat::parse_bytes(bytes).map_err(|e| e.to_string())?;
     let src = print::print(&decompile::decompile(&wasm)?);
-    report_on(&src, goal, Some(&wasm))
+    report_on(&src, goal, Some(&wasm)).map(|r| r.0)
 }
 
 /// The report on `src`; with `built`, the module it was decompiled from (left as it is, and measured).
-fn report_on(src: &str, goal: Goal, built: Option<&[u8]>) -> Result<String, String> {
+fn report_on(src: &str, goal: Goal, built: Option<&[u8]>) -> Result<(String, Vec<u8>), String> {
     let mut m = parser::parse(src)?;
     let addresses = sizes::address_consts(&m);
     let consts = comptime::resolve_keeping(&mut m)?;
@@ -136,7 +171,7 @@ fn report_on(src: &str, goal: Goal, built: Option<&[u8]>) -> Result<String, Stri
             }
         }
     }
-    Ok(out)
+    Ok((out, wasm))
 }
 
 /// A wasm binary, or wat text, to source text.

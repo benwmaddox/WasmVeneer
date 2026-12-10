@@ -418,3 +418,24 @@ fn byte_copy_loop() {
     );
     lacks(&r, "i8x16.eq");
 }
+
+/// `report --against`: sizes, the functions that changed, and the hints that came or went.
+#[test]
+fn report_against_earlier() {
+    let old = "export memory 1;\nexport fn f(int p, int end) : int {\n  while p < end && i32.load8_u(p) != 10 { p = p + 1; }\n  p\n}\n";
+    let new = "export memory 1;\nexport fn f(int p, int end) : int {\n  while i32.load8_u(p) != 10 { p = p + 1; }\n  p\n}\n";
+    let r = wasmveneer::report_against(
+        (new.as_bytes(), true),
+        (old.as_bytes(), true),
+        wasmveneer::Goal::Balanced,
+    )
+    .unwrap();
+    has(&r, "against the earlier module:");
+    has(&r, "shipped bytes: ");
+    has(&r, "functions that changed most (bytes): f ");
+    // the end test is gone, so the stop-byte hint is too
+    has(
+        &r,
+        "1 -> 0: hint: each pass tests `p < end` and then the memory at `p`",
+    );
+}

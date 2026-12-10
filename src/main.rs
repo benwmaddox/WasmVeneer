@@ -7,7 +7,7 @@ const USAGE: &str = "usage:
                                              debug names section)
   wasmveneer wat <file.vn|file.wasm> [--exact] [--goal speed|size] [--offsets]
                                              compile (or read) and print wat text
-  wasmveneer report <file.vn|file.wasm> [--goal speed|size]
+  wasmveneer report <file.vn|file.wasm> [--goal speed|size] [--against earlier.vn|earlier.wasm]
                                              say what the optimizer left undone and why: for speed, the
                                              calls kept and what each loop does per pass; for size, what
                                              inlining did to the bytes and where they go
@@ -26,7 +26,10 @@ fn main() -> ExitCode {
         .stack_size(256 << 20)
         .spawn(move || run(&args))
         .map_err(|e| e.to_string())
-        .and_then(|t| t.join().map_err(|_| "internal error: the compiler panicked".to_string()))
+        .and_then(|t| {
+            t.join()
+                .map_err(|_| "internal error: the compiler panicked".to_string())
+        })
         .and_then(|r| r);
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -107,6 +110,22 @@ fn run(args: &[String]) -> Result<(), String> {
             } else {
                 print!("{}", wasmveneer::to_wat(&wasm)?);
             }
+        }
+        "report" if rest.iter().any(|a| a == "--against") => {
+            let i = rest.iter().position(|a| a == "--against").unwrap_or(0);
+            let old = rest
+                .get(i + 1)
+                .ok_or("--against needs the earlier .vn or .wasm file")?;
+            let is_source = |f: &str| f.ends_with(".vn");
+            print!(
+                "{}",
+                wasmveneer::report_against(
+                    (&read(file)?, is_source(file)),
+                    (&read(old)?, is_source(old)),
+                    goal
+                )
+                .map_err(|e| format!("{file}: {e}"))?
+            );
         }
         "report" => {
             print!(

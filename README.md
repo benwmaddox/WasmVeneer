@@ -268,6 +268,11 @@ instruction as written. The optimizer:
 not optimized again, and the size part measures the file's own bytes. That shows what the hints
 say about another compiler's output.
 
+`report new.vn --against old.wasm` (either side a source or a built module) adds what changed:
+shipped and gzipped bytes, code and data, the functions that grew or shrank most (matched by name),
+and the hints and suggestions that came or went, counted by kind. Keep a build before a change
+to see what the change did.
+
 `--goal speed` or `--goal size` (on `build`, `wat` and `report`) says what to favor when the two
 pull apart, which for now means inlining:
 
