@@ -182,3 +182,99 @@ fn calls_and_nesting() {
 fn no_loops() {
     has(&report("export fn f(int x) : int { x + 1 }\n"), "no loops");
 }
+
+// ---------------------------------------------------------------------------
+// Costs by part, byte scans, work before the `if` that needs it
+
+/// A loop body with a big `if`/`else` gets each arm's cost, since a pass runs only one of them.
+#[test]
+fn costs_by_part() {
+    let r = report(
+        "export memory 1;\nexport fn f(int n) : int {\n  int s = 0;\n  int i = 0;\n  while i < n {\n    \
+         if i & 1 == 0 {\n      s = s + i32.load(i * 4) * 3 + i32.load(i * 8) * 5 + i32.load(i * 12) * 7 + i32.load(i) * 9;\n    \
+         } else {\n      s = s - 1;\n    }\n    i = i + 1;\n  }\n  s\n}\n",
+    );
+    has(&r, "by part (a pass runs only one arm of each `if`):");
+    has(&r, "every pass:");
+    has(&r, "if i & 1 == 0: ");
+    has(&r, "else: ");
+}
+
+/// A small loop gets no breakdown.
+#[test]
+fn no_parts_for_small_arms() {
+    let r = report(
+        "export fn f(int n) : int {\n  int s = 0;\n  while s < n {\n    if s > 3 { s = s + 2; }\n    s = s + 1;\n  }\n  s\n}\n",
+    );
+    lacks(&r, "by part");
+}
+
+#[test]
+fn byte_at_a_time_scan() {
+    let r = report(
+        "export memory 1;\nexport fn f(int p) : int {\n  while i32.load8_u(p) != 10 { p = p + 1; }\n  p\n}\n",
+    );
+    has(&r, "hint: `p` moves on one byte per pass");
+}
+
+/// A step of 4 over 32-bit loads is not a byte scan.
+#[test]
+fn word_steps_are_no_byte_scan() {
+    let r = report(
+        "export memory 1;\nexport fn f(int p) : int {\n  while i32.load(p) != 10 { p = p + 4; }\n  p\n}\n",
+    );
+    lacks(&r, "moves on one byte");
+}
+
+const BEFORE_IF: &str = "export memory 1;\nexport fn f(int n) : int {\n  int s = 0;\n  int i = 0;\n  while i < n {\n    \
+     int x = i32.load(i * 4) * 3 + 1;\n    MIDDLE\n    if i32.load(i) > 5 {\n      s = s + x;\n    }\n    AFTER\n    i = i + 1;\n  }\n  s\n}\n";
+
+fn before_if(middle: &str, after: &str) -> String {
+    report(&BEFORE_IF.replace("MIDDLE", middle).replace("AFTER", after))
+}
+
+#[test]
+fn work_needed_only_in_arm() {
+    let r = before_if("", "");
+    has(&r, "hint: `x` (");
+    has(
+        &r,
+        "is worked out before `if i32.load(i) > 5` but used only inside it",
+    );
+}
+
+/// Not when the value is read after the `if` too, or a store between could change what it loads.
+#[test]
+fn work_needed_elsewhere_stays() {
+    lacks(&before_if("", "s = s + x;"), "worked out before");
+    lacks(&before_if("i32.store(i * 4, 9);", ""), "worked out before");
+}
+
+/// Reading a name after the `if` is fine when that code sets it first: the value from before is not seen.
+#[test]
+fn fresh_value_after_the_if() {
+    has(
+        &before_if("", "x = 2;\n    s = s + x;"),
+        "worked out before",
+    );
+}
+
+/// Data is named by the consts that address it; a const used only as a number is no table.
+#[test]
+fn data_by_table() {
+    let r = wasmveneer::report(
+        "export memory 1;\nconst int SQUARES = 64;\nconst int CUBES = 128;\nconst int NONE = 70;\n\
+         build {\n  int i = 0;\n  while i < 16 {\n    i32.store8[offset=SQUARES](i, i * i);\n    \
+         i32.store(CUBES + i * 4, i * i * i);\n    i = i + 1;\n  }\n}\n\
+         export fn f(int i) : int { i32.load8_u[offset=SQUARES](i) + i32.load(CUBES + i * 4) + NONE }\n",
+        wasmveneer::Goal::Size,
+    )
+    .unwrap();
+    has(
+        &r,
+        "data by table (named by the const at its start; bytes): CUBES ",
+    );
+    has(&r, "SQUARES 15");
+    lacks(&r, "below every named table");
+    lacks(&r, "NONE");
+}

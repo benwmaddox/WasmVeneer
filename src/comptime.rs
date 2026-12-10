@@ -23,12 +23,19 @@ const FUEL: u64 = 2_000_000_000;
 /// Works out every `const` and `build` in the module and removes them: uses of a const
 /// become its value, and each build becomes the data segments it wrote.
 pub fn resolve(m: &mut Module) -> Result<(), String> {
+    resolve_keeping(m).map(|_| ())
+}
+
+/// Like `resolve`, and gives the int consts' values, in the order they are declared (the size report names data
+/// by them).
+pub fn resolve_keeping(m: &mut Module) -> Result<Vec<(String, i128)>, String> {
+    let mut kept = vec![];
     if !m
         .items
         .iter()
         .any(|i| matches!(i, Item::Const(_) | Item::Build(_)))
     {
-        return Ok(());
+        return Ok(kept);
     }
     let names = const_names(m)?;
     let mut values: HashMap<String, Expr> = HashMap::new();
@@ -55,6 +62,11 @@ pub fn resolve(m: &mut Module) -> Result<(), String> {
                     }
                     _ => eval_const(&done, &c.name, c.ty, value)?,
                 };
+                if let Expr::Lit(LitVal::Int(v), _) = &lit
+                    && c.ty == Ty::Int
+                {
+                    kept.push((c.name.clone(), *v));
+                }
                 values.insert(c.name, lit);
             }
             Item::Build(mut body) => {
@@ -84,7 +96,7 @@ pub fn resolve(m: &mut Module) -> Result<(), String> {
             "{n} is used above `const {n}`: a const can be used only below where it is declared"
         ));
     }
-    Ok(())
+    Ok(kept)
 }
 
 /// The names of the consts, checked: each is new, and no other name in the module is the

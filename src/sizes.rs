@@ -1,0 +1,400 @@
+//! The size part of the report: where a module's bytes go. Size contests and size tools (twiggy, Bloaty,
+//! wasm-opt's metrics) start from the same question, which items hold the bytes, so this lists the code and data
+//! split, the largest functions and the data by table.
+//!
+//! The data is named by the program's own consts: a const used to address memory (in a load, a store, an
+//! `offset=`, or a value or function result that ends up there) marks where a table starts, and each data byte
+//! belongs to the nearest such const at or below it. Zero bytes are counted too, since a table that is mostly
+//! zero may be cheaper to fill while running than to ship.
+
+use crate::ast::*;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Where a module's bytes go. `consts`: the module's int consts and their values; `addresses`: which of them
+/// address memory (see `address_consts`).
+pub fn breakdown(
+    wasm: &[u8],
+    consts: &[(String, i128)],
+    addresses: &HashSet<String>,
+) -> Result<Vec<String>, String> {
+    let shipped = crate::without_custom_sections(wasm)?.len();
+    let mut names_bytes = 0;
+    let mut data_bytes = 0;
+    let mut imported_funcs = 0u32;
+    let mut bodies: Vec<(u32, usize)> = vec![];
+    let mut func_names: HashMap<u32, String> = HashMap::new();
+    let mut export_names: HashMap<u32, String> = HashMap::new();
+    // active segments at a fixed address: (address, bytes)
+    let mut segments: Vec<(i128, Vec<u8>)> = vec![];
+    for p in wasmparser::Parser::new(0).parse_all(wasm) {
+        match p.map_err(|e| e.to_string())? {
+            wasmparser::Payload::ImportSection(r) => {
+                for imp in r.into_imports() {
+                    if let wasmparser::TypeRef::Func(_) = imp.map_err(|e| e.to_string())?.ty {
+                        imported_funcs += 1;
+                    }
+                }
+            }
+            // exported functions may have no debug name; their export name will do
+            wasmparser::Payload::ExportSection(r) => {
+                for e in r {
+                    let e = e.map_err(|e| e.to_string())?;
+                    if e.kind == wasmparser::ExternalKind::Func {
+                        export_names
+                            .entry(e.index)
+                            .or_insert_with(|| e.name.to_string());
+                    }
+                }
+            }
+            wasmparser::Payload::DataSection(r) => {
+                data_bytes += (r.range().end - r.range().start) as usize;
+                for d in r {
+                    let d = d.map_err(|e| e.to_string())?;
+                    if let wasmparser::DataKind::Active { offset_expr, .. } = d.kind {
+                        let mut ops = offset_expr.get_operators_reader();
+                        if let Ok(wasmparser::Operator::I32Const { value }) = ops.read() {
+                            segments.push((value as u32 as i128, d.data.to_vec()));
+                        }
+                    }
+                }
+            }
+            wasmparser::Payload::CodeSectionEntry(body) => bodies.push((
+                imported_funcs + bodies.len() as u32,
+                (body.range().end - body.range().start) as usize,
+            )),
+            wasmparser::Payload::CustomSection(c) if c.name() == "name" => {
+                names_bytes += (c.range().end - c.range().start) as usize;
+                if let wasmparser::KnownCustom::Name(r) = c.as_known() {
+                    for sub in r.into_iter().flatten() {
+                        if let wasmparser::Name::Function(map) = sub {
+                            for n in map.into_iter().flatten() {
+                                func_names.insert(n.index, n.name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let code: usize = bodies.iter().map(|b| b.1).sum();
+    let mut out = vec![format!(
+        "{shipped} bytes as shipped: {code} in function bodies, {data_bytes} in data, the rest in types, \
+         imports, exports and the like"
+    )];
+    if names_bytes > 0 {
+        out.push(format!(
+            "plus {names_bytes} bytes of debug names, which build --strip-names leaves out"
+        ));
+    }
+    bodies.sort_by(|a, b| b.1.cmp(&a.1));
+    let largest: Vec<String> = bodies
+        .iter()
+        .take(5)
+        .map(|(i, n)| match func_names.get(i).or(export_names.get(i)) {
+            Some(name) => format!("{name} {n}"),
+            None => format!("function {i} {n}"),
+        })
+        .collect();
+    if !largest.is_empty() {
+        out.push(format!(
+            "largest function bodies (bytes): {}",
+            largest.join(", ")
+        ));
+    }
+    out.extend(data_by_table(&segments, consts, addresses));
+    Ok(out)
+}
+
+/// The data bytes of each table, largest first, with how many are zero.
+fn data_by_table(
+    segments: &[(i128, Vec<u8>)],
+    consts: &[(String, i128)],
+    addresses: &HashSet<String>,
+) -> Vec<String> {
+    let total: usize = segments.iter().map(|s| s.1.len()).sum();
+    if total == 0 {
+        return vec![];
+    }
+    // A const names a table when it lies in a segment, or a little below one: a segment leaves out the zero
+    // bytes at its start, so a table beginning with zeros starts its segment after its const.
+    let names_data = |v: i128| {
+        segments
+            .iter()
+            .any(|(at, b)| v >= at - 16 && v < at + b.len() as i128)
+    };
+    // table starts in address order; where two consts share an address, the first declared names it
+    let mut starts: BTreeMap<i128, &str> = BTreeMap::new();
+    for (name, v) in consts {
+        if addresses.contains(name) && names_data(*v) {
+            starts.entry(*v).or_insert(name);
+        }
+    }
+    if starts.is_empty() {
+        return vec![];
+    }
+    // name -> (bytes, zero bytes), in first-seen order for ties
+    let mut tables: Vec<(String, usize, usize)> = vec![];
+    let mut zeros = 0;
+    for (at, bytes) in segments {
+        for (i, b) in bytes.iter().enumerate() {
+            let addr = at + i as i128;
+            let name = starts
+                .range(..=addr)
+                .next_back()
+                .map(|(_, n)| *n)
+                .unwrap_or("(below every named table)");
+            let row = match tables.iter().position(|t| t.0 == name) {
+                Some(r) => r,
+                None => {
+                    tables.push((name.to_string(), 0, 0));
+                    tables.len() - 1
+                }
+            };
+            tables[row].1 += 1;
+            if *b == 0 {
+                tables[row].2 += 1;
+                zeros += 1;
+            }
+        }
+    }
+    tables.sort_by(|a, b| b.1.cmp(&a.1));
+    let shown: Vec<String> = tables
+        .iter()
+        .take(8)
+        .map(|(n, k, z)| {
+            if *z == 0 {
+                format!("{n} {k}")
+            } else {
+                format!("{n} {k} ({z} zero)")
+            }
+        })
+        .collect();
+    let mut out = vec![format!(
+        "data by table (named by the const at its start; bytes): {}{}",
+        shown.join(", "),
+        if tables.len() > 8 {
+            format!(", and {} more", tables.len() - 8)
+        } else {
+            String::new()
+        }
+    )];
+    if zeros * 4 >= total {
+        out.push(format!(
+            "{zeros} of the {total} data bytes are zero: a table that is mostly zero, or that a short loop could \
+             fill, may cost fewer bytes made at start-up than shipped"
+        ));
+    }
+    out
+}
+
+/// The consts that address memory: those in the address of a load or store (or a `memory.` op), in an
+/// `offset=`, or in a local or function result that ends up in one. Read from the source before consts are
+/// replaced by their values. Call arguments are not followed, so a const passed to a function that adds it to
+/// an address (a weekday number, say) does not count as a table.
+pub fn address_consts(m: &Module) -> HashSet<String> {
+    let consts: HashSet<&str> = m
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Const(c) => Some(c.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut values: HashMap<&str, Vec<&Expr>> = HashMap::new();
+    let mut results: HashMap<&str, &Expr> = HashMap::new();
+    let mut seeds: Vec<&Expr> = vec![];
+    let mut found: HashSet<String> = HashSet::new();
+    let mut blocks: Vec<&Block> = vec![];
+    for item in &m.items {
+        match item {
+            Item::Func(f) => {
+                for l in &f.locals {
+                    if let Some(e) = &l.init {
+                        values.entry(&l.name).or_default().push(e);
+                    }
+                }
+                if let Some(t) = &f.body.tail {
+                    results.insert(&f.name, t);
+                }
+                blocks.push(&f.body);
+            }
+            Item::Build(b) => blocks.push(b),
+            _ => {}
+        }
+    }
+    // (each closure keeps its own list; they are merged after)
+    let mut set_values: Vec<(&str, &Expr)> = vec![];
+    for b in blocks {
+        walk_block(
+            b,
+            &mut |e| match e {
+                Expr::Tee(x, v) => values.entry(x).or_default().push(v),
+                Expr::Op {
+                    name,
+                    args,
+                    keys,
+                    imms,
+                } => {
+                    let memory = name.contains(".load")
+                        || name.contains(".store")
+                        || name.starts_with("memory.");
+                    if memory {
+                        seeds.extend(args.first());
+                        if name == "memory.copy" {
+                            seeds.extend(args.get(1));
+                        }
+                        for i in imms.iter().chain(keys.iter().map(|k| &k.1)) {
+                            if let Imm::Word(w) = i {
+                                found.insert(w.clone());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            &mut |s| match s {
+                Stmt::Assign(x, v)
+                | Stmt::Local(Local {
+                    name: x,
+                    init: Some(v),
+                    ..
+                }) => set_values.push((x, v)),
+                _ => {}
+            },
+        );
+    }
+    for (x, v) in set_values {
+        values.entry(x).or_default().push(v);
+    }
+    let mut seen_names: HashSet<&str> = HashSet::new();
+    // (expression, whether its local names are followed). Locals are looked up by name across the module, so a
+    // function's result is not followed through its own names: those are its params and locals, and the same
+    // name elsewhere is another value.
+    let mut work: Vec<(&Expr, bool)> = seeds.into_iter().map(|e| (e, true)).collect();
+    while let Some((e, follow)) = work.pop() {
+        let mut names: Vec<&str> = vec![];
+        let mut calls: Vec<&str> = vec![];
+        address_parts(e, &mut names, &mut calls);
+        for n in names {
+            if consts.contains(n) {
+                found.insert(n.to_string());
+            } else if follow
+                && seen_names.insert(n)
+                && let Some(vs) = values.get(n)
+            {
+                work.extend(vs.iter().map(|v| (*v, true)));
+            }
+        }
+        for c in calls {
+            if seen_names.insert(c)
+                && let Some(r) = results.get(c)
+            {
+                work.push((r, false));
+            }
+        }
+    }
+    found
+}
+
+/// The names an address expression is made from, and the functions whose results it uses (not their arguments).
+fn address_parts<'a>(e: &'a Expr, names: &mut Vec<&'a str>, calls: &mut Vec<&'a str>) {
+    match e {
+        Expr::Var(n) => names.push(n),
+        Expr::Call(f, _) => calls.push(f),
+        Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Tee(_, x) => address_parts(x, names, calls),
+        Expr::Binary(_, a, b) => {
+            address_parts(a, names, calls);
+            address_parts(b, names, calls);
+        }
+        Expr::Op { name, args, .. } if !name.starts_with("call") => {
+            args.iter().for_each(|a| address_parts(a, names, calls))
+        }
+        Expr::If { then, els, .. } => {
+            if let Some(t) = &then.tail {
+                address_parts(t, names, calls);
+            }
+            if let Some(t) = els.as_ref().and_then(|b| b.tail.as_ref()) {
+                address_parts(t, names, calls);
+            }
+        }
+        Expr::Block { body, .. } => {
+            if let Some(t) = &body.tail {
+                address_parts(t, names, calls);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Calls `f` on every expression and `s` on every statement in `b`, loops included.
+fn walk_block<'a>(b: &'a Block, f: &mut dyn FnMut(&'a Expr), s: &mut dyn FnMut(&'a Stmt)) {
+    for st in &b.stmts {
+        walk_stmt(st, f, s);
+    }
+    if let Some(t) = &b.tail {
+        walk_expr(t, f, s);
+    }
+}
+
+fn walk_stmt<'a>(st: &'a Stmt, f: &mut dyn FnMut(&'a Expr), s: &mut dyn FnMut(&'a Stmt)) {
+    s(st);
+    match st {
+        Stmt::Expr(e)
+        | Stmt::Assign(_, e)
+        | Stmt::Local(Local { init: Some(e), .. })
+        | Stmt::Let(_, e)
+        | Stmt::BrIf(_, e)
+        | Stmt::Return(Some(e))
+        | Stmt::Br(_, Some(e)) => walk_expr(e, f, s),
+        Stmt::BrTable(_, _, v, e) => {
+            if let Some(v) = v {
+                walk_expr(v, f, s);
+            }
+            walk_expr(e, f, s);
+        }
+        Stmt::While { cond, body, .. } => {
+            walk_expr(cond, f, s);
+            walk_block(body, f, s);
+        }
+        _ => {}
+    }
+}
+
+fn walk_expr<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr), s: &mut dyn FnMut(&'a Stmt)) {
+    f(e);
+    match e {
+        Expr::Lit(..) | Expr::Var(_) => {}
+        Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Tee(_, x) => walk_expr(x, f, s),
+        Expr::Binary(_, a, b) => {
+            walk_expr(a, f, s);
+            walk_expr(b, f, s);
+        }
+        Expr::Call(_, args) | Expr::Op { args, .. } | Expr::Tuple(args) => {
+            args.iter().for_each(|a| walk_expr(a, f, s))
+        }
+        Expr::BrIf { value, cond, .. } => {
+            walk_expr(value, f, s);
+            walk_expr(cond, f, s);
+        }
+        Expr::BrOn { value, .. } => walk_expr(value, f, s),
+        Expr::If {
+            params,
+            cond,
+            then,
+            els,
+            ..
+        } => {
+            params.iter().for_each(|p| walk_expr(&p.init, f, s));
+            walk_expr(cond, f, s);
+            walk_block(then, f, s);
+            if let Some(b) = els {
+                walk_block(b, f, s);
+            }
+        }
+        Expr::Block { params, body, .. } | Expr::Loop { params, body, .. } => {
+            params.iter().for_each(|p| walk_expr(&p.init, f, s));
+            walk_block(body, f, s);
+        }
+    }
+}

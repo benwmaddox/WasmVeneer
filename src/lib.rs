@@ -10,6 +10,7 @@ pub mod decompile;
 pub mod instr;
 pub mod lexer;
 pub mod loops;
+pub mod sizes;
 pub mod op_table;
 pub mod opt;
 pub mod parser;
@@ -58,14 +59,18 @@ fn compile_checked(src: &str) -> Result<(ast::Module, Vec<u8>), String> {
 /// loop does per pass) and a size part (what inlining did to the bytes, functions removed, data segments, and
 /// where the bytes go). The speed goal shows the speed part, the size goal the size part, no goal both.
 pub fn report(src: &str, goal: Goal) -> Result<String, String> {
-    let (mut m, _) = compile_checked(src)?;
+    let mut m = parser::parse(src)?;
+    let addresses = sizes::address_consts(&m);
+    let consts = comptime::resolve_keeping(&mut m)?;
+    // the same checks as a build, so a report is only made for code that compiles
+    compile::compile(&m)?;
     let notes = opt::optimize_for(&mut m, goal);
     let wasm = compile::compile_with(&m, true).map_err(|e| format!("internal error in the optimizer: {e}"))?;
     let mut out = format!("goal: {}\n", goal.name());
     let line = |out: &mut String, text: &str| {
         out.push_str("  ");
         out.push_str(text);
-        out.push_str("\n");
+        out.push('\n');
     };
     if goal != Goal::Size {
         out.push_str("\nspeed:\n");
@@ -83,79 +88,9 @@ pub fn report(src: &str, goal: Goal) -> Result<String, String> {
         for n in &notes.size {
             line(&mut out, n);
         }
-        for n in size_breakdown(&wasm)? {
+        for n in sizes::breakdown(&wasm, &consts, &addresses)? {
             line(&mut out, &n);
         }
-    }
-    Ok(out)
-}
-
-/// Where a module's bytes go: the total as shipped (no custom sections), the names section, the data, and the
-/// largest function bodies.
-fn size_breakdown(wasm: &[u8]) -> Result<Vec<String>, String> {
-    let shipped = without_custom_sections(wasm)?.len();
-    let mut names_bytes = 0;
-    let mut data_bytes = 0;
-    let mut imported_funcs = 0u32;
-    let mut bodies: Vec<(u32, usize)> = vec![];
-    let mut func_names: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
-    let mut export_names: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
-    for p in wasmparser::Parser::new(0).parse_all(wasm) {
-        match p.map_err(|e| e.to_string())? {
-            wasmparser::Payload::ImportSection(r) => {
-                for imp in r.into_imports() {
-                    if let wasmparser::TypeRef::Func(_) = imp.map_err(|e| e.to_string())?.ty {
-                        imported_funcs += 1;
-                    }
-                }
-            }
-            // exported functions may have no debug name; their export name will do
-            wasmparser::Payload::ExportSection(r) => {
-                for e in r {
-                    let e = e.map_err(|e| e.to_string())?;
-                    if e.kind == wasmparser::ExternalKind::Func {
-                        export_names.entry(e.index).or_insert_with(|| e.name.to_string());
-                    }
-                }
-            }
-            wasmparser::Payload::DataSection(r) => data_bytes += r.range().end - r.range().start,
-            wasmparser::Payload::CodeSectionEntry(body) => {
-                bodies.push((imported_funcs + bodies.len() as u32, (body.range().end - body.range().start) as usize))
-            }
-            wasmparser::Payload::CustomSection(c) if c.name() == "name" => {
-                names_bytes += (c.range().end - c.range().start) as usize;
-                if let wasmparser::KnownCustom::Name(r) = c.as_known() {
-                    for sub in r.into_iter().flatten() {
-                        if let wasmparser::Name::Function(map) = sub {
-                            for n in map.into_iter().flatten() {
-                                func_names.insert(n.index, n.name.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    let code: usize = bodies.iter().map(|b| b.1).sum();
-    let mut out = vec![format!(
-        "{shipped} bytes as shipped: {code} in function bodies, {data_bytes} in data, the rest in types, \
-         imports, exports and the like"
-    )];
-    if names_bytes > 0 {
-        out.push(format!("plus {names_bytes} bytes of debug names, which build --strip-names leaves out"));
-    }
-    bodies.sort_by(|a, b| b.1.cmp(&a.1));
-    let largest: Vec<String> = bodies
-        .iter()
-        .take(5)
-        .map(|(i, n)| match func_names.get(i).or(export_names.get(i)) {
-            Some(name) => format!("{name} {n}"),
-            None => format!("function {i} {n}"),
-        })
-        .collect();
-    if !largest.is_empty() {
-        out.push(format!("largest function bodies (bytes): {}", largest.join(", ")));
     }
     Ok(out)
 }

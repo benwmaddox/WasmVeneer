@@ -293,14 +293,22 @@ speed:
 speed: loops (after optimizing; one pass, loops inside it counted on their own):
 fn render
   loop 2: while line < input_end && times < 655360
-    each pass (every branch counted): 573 expressions, 33 loads, 2 stores, 27 branches
+    each pass (every branch counted): 573 expressions, 34 loads, 2 stores, 27 branches
+    by part (a pass runs only one arm of each `if`):
+      every pass: 28 expressions, 1 loads, 0 stores, 4 branches
+      if (i32.load8_u[offset=29](line) == 10) & (line + 30 <= input_end) | (...: 121 expressions, 16 loads, 1 stores, 3 branches; calls days_of, month_of
+      if !fast: 424 expressions, 17 loads, 1 stores, 20 branches; calls days_of, month_of
     vector-to-number moves: i16x8.extract_lane_u, i32x4.extract_lane x3, i8x16.bitmask x2, v128.any_true
     hint: `line` is carried to the next pass, and its new value can wait on a load and a vector-to-number move made from the old one (through feed_bits): passes cannot overlap there
+    hint: `pairs`, `numbers`, `sums`, `imf_year`, `imf_minute`, `imf_time` and 4 more (68 expressions, 10 loads, 0 stores, 1 branches; calls days_of, month_of) are worked out before `if !v128.any_true(outside)` but used only inside it, so they run even when that arm does not. ...
+    loop 3: while line_end < input_end && i32.load8_u(line_end) != 10
+      hint: `line_end` moves on one byte per pass and each pass loads the byte at it: comparing 16 bytes at once (i8x16.eq, then i8x16.bitmask and i32.ctz for the first match) covers 16 per pass
 
 size:
   11 data segments joined into 4 (those within 8 bytes of each other)
   4039 bytes as shipped: 2203 in function bodies, 1703 in data, the rest in types, imports, exports and the like
   largest function bodies (bytes): render 1891, days_of 252, month_of 43
+  data by table (named by the const at its start; bytes): DAY_MASKS 892 (129 zero), MONTH_GROUPS 224 (1 zero), MONTHS 128 (48 zero), ...
 ```
 
 - **Speed, calls**: each function still called, from where, and why it was not inlined (copying
@@ -309,6 +317,10 @@ size:
 - **Size**: for `--goal size`, which functions were inlined and the bytes each saved, and which
   were kept and the bytes inlining would have added. Then the functions removed, the data
   segments, the shipped size split into code and data, the debug names, and the largest functions.
+  Then the data by table: each const used to address memory (in a load, a store, an `offset=`,
+  or a local or function result that ends up in one) names the bytes from its address up to the
+  next one, with how many are zero. A table that is mostly zero, or that a short loop could fill,
+  may cost fewer bytes made at start-up than shipped.
 - **Speed, loops**, counted after inlining, so inlined code counts where it now runs:
   - loads, stores, branches and calls on one pass;
   - moves from a vector to a plain number (`extract_lane`, `bitmask`, `any_true`), which cost more
@@ -318,7 +330,17 @@ size:
   - divides by a value known only at run time (a divide by a constant becomes a multiply);
   - values carried from one pass to the next. One whose new value waits on a load, a vector move,
     a call or a divide made from its old value keeps passes from overlapping: following a chain of
-    addresses through memory is the usual case. Values a pass sets before reading are not carried.
+    addresses through memory is the usual case. Values a pass sets before reading are not carried;
+  - the cost of each arm of the `if`s at the top of the loop body, when an arm is big. A pass runs
+    one arm of each, so the every-branch total can be far more than a pass does: above, the
+    IMF-fixdate path is the 28 every-pass expressions plus its 121;
+  - a value that moves on one byte per pass with a byte load at it: a scan that a vector compare
+    does 16 bytes at a time;
+  - work done before an `if` that only one of its arms uses. It runs even when that arm does not,
+    which costs time when the arm is often skipped; when the arm nearly always runs, working it
+    out early lets it overlap with the test, so the hint names the trade rather than a fix. Only
+    work that could move without changing what the program does is named: nothing between it and
+    the `if` changes what it reads, and nothing after the `if` needs it.
 
 The checks err towards reporting: an assignment in any branch counts.
 

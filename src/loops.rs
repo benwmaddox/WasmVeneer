@@ -11,17 +11,22 @@
 //! - calls that stayed calls;
 //! - values carried from one pass to the next whose new value waits on a load, a vector move, a call or a divide
 //!   made from the old one. A pass then cannot start before the last one's slow step is done, so passes run one
-//!   after another instead of overlapping.
+//!   after another instead of overlapping;
+//! - what each arm of the loop's top-level `if`s costs, since a pass runs only one arm and the every-branch
+//!   total overstates it;
+//! - a value that moves on one byte per pass with a byte load at it: a scan a vector compare does 16 at a time;
+//! - work done before an `if` but used only inside it, which runs even when the `if` does not.
 //!
 //! The counts come from the source, not from the engine's machine code, so they point at places to measure; a
 //! benchmark decides.
 
 use crate::ast::*;
 use crate::print::expr_text;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// What a pass of one loop holds, not counting loops inside it.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Pass {
     exprs: usize,
     loads: usize,
@@ -251,53 +256,440 @@ fn visit_all<'a>(l: LoopRef<'a>, expr: &mut dyn FnMut(&'a Expr), stmt: &mut dyn 
     }
 }
 
+/// Adds one expression node to the counts.
+fn count_expr(p: &mut Pass, e: &Expr) {
+    p.exprs += 1;
+    match e {
+        Expr::Op { name, .. } => {
+            if name.contains(".load") {
+                p.loads += 1;
+            }
+            if name.contains(".store") {
+                p.stores += 1;
+            }
+            if is_to_scalar(name) {
+                *p.to_scalar.entry(name.clone()).or_default() += 1;
+            }
+            if name.starts_with("call") {
+                *p.calls.entry(name.clone()).or_default() += 1;
+            }
+        }
+        Expr::Call(n, _) => *p.calls.entry(n.clone()).or_default() += 1,
+        Expr::If { .. } | Expr::BrIf { .. } | Expr::BrOn { .. } => p.branches += 1,
+        Expr::Binary(BinOp::AndAlso | BinOp::OrElse, ..) => p.branches += 1,
+        _ => {}
+    }
+    if is_vector_const(e) {
+        p.vector_consts.push(short(e));
+    }
+    if is_variable_divide(e) {
+        p.divides.push(short(e));
+    }
+}
+
+fn count_stmt(p: &mut Pass, s: &Stmt) {
+    if matches!(s, Stmt::BrIf(..) | Stmt::BrTable(..)) {
+        p.branches += 1;
+    }
+}
+
+/// The counts for what `walk` visits (loops inside are left out).
+fn count<'a>(walk: impl FnOnce(&mut Visit<'a, '_>)) -> Pass {
+    let p = RefCell::new(Pass::default());
+    let mut v = Visit {
+        expr: &mut |e| count_expr(&mut p.borrow_mut(), e),
+        stmt: &mut |s| count_stmt(&mut p.borrow_mut(), s),
+        inner: &mut |_| {},
+    };
+    walk(&mut v);
+    p.into_inner()
+}
+
 fn pass_of(l: LoopRef) -> Pass {
-    let mut p = Pass::default();
+    let (cond, body) = parts(l);
+    let mut p = count(|v| {
+        if let Some(c) = cond {
+            v.expr(c);
+        }
+        v.block(body);
+    });
     // the loop's own test, each pass
     if matches!(l, LoopRef::While(_)) {
         p.branches += 1;
     }
-    let mut stmt_branches = 0;
+    p
+}
+
+impl Pass {
+    /// These counts less `o`'s (a part of them).
+    fn minus(&self, o: &Pass) -> Pass {
+        let mut calls = self.calls.clone();
+        for (n, k) in &o.calls {
+            if let Some(c) = calls.get_mut(n) {
+                *c = c.saturating_sub(*k);
+            }
+        }
+        calls.retain(|_, k| *k > 0);
+        Pass {
+            exprs: self.exprs.saturating_sub(o.exprs),
+            loads: self.loads.saturating_sub(o.loads),
+            stores: self.stores.saturating_sub(o.stores),
+            branches: self.branches.saturating_sub(o.branches),
+            calls,
+            ..Pass::default()
+        }
+    }
+
+    fn summary(&self) -> String {
+        let mut t = format!(
+            "{} expressions, {} loads, {} stores, {} branches",
+            self.exprs, self.loads, self.stores, self.branches
+        );
+        if !self.calls.is_empty() {
+            t.push_str(&format!("; calls {}", counted(&self.calls)));
+        }
+        t
+    }
+
+    /// Holds a step that costs more than plain arithmetic.
+    fn has_slow_step(&self) -> bool {
+        self.loads > 0
+            || !self.calls.is_empty()
+            || !self.to_scalar.is_empty()
+            || !self.divides.is_empty()
+    }
+}
+
+/// What each arm of the `if`s at the top of a loop's body costs, when an arm is big enough to matter. A pass runs
+/// one arm of each, so the every-branch total can be far more than any pass does.
+fn report_parts(out: &mut String, l: LoopRef, pad: &str, total: &Pass) {
+    let (_, body) = parts(l);
+    let mut arms: Vec<(String, Pass)> = vec![];
+    let tail = body.tail.as_deref();
+    for e in body
+        .stmts
+        .iter()
+        .filter_map(|st| match st {
+            Stmt::Expr(e) => Some(e),
+            _ => None,
+        })
+        .chain(tail)
+    {
+        if let Expr::If {
+            cond, then, els, ..
+        } = e
+        {
+            arms.push((format!("if {}", short(cond)), count(|v| v.block(then))));
+            if let Some(b) = els {
+                arms.push(("else".into(), count(|v| v.block(b))));
+            }
+        }
+    }
+    if !arms.iter().any(|a| a.1.exprs >= 20) {
+        return;
+    }
+    let rest = arms.iter().fold(total.clone(), |r, a| r.minus(&a.1));
+    out.push_str(&format!(
+        "{pad}by part (a pass runs only one arm of each `if`):\n"
+    ));
+    out.push_str(&format!("{pad}  every pass: {}\n", rest.summary()));
+    for (head, p) in arms {
+        out.push_str(&format!("{pad}  {head}: {}\n", p.summary()));
+    }
+}
+
+/// `v` is `x + 1` or `1 + x`.
+fn is_plus_one(x: &str, v: &Expr) -> bool {
+    let var = |e: &Expr| matches!(e, Expr::Var(n) if n == x);
+    let one = |e: &Expr| matches!(e, Expr::Lit(LitVal::Int(1), _));
+    matches!(v, Expr::Binary(BinOp::Add, a, b) if (var(a) && one(b)) || (one(a) && var(b)))
+}
+
+/// Values the loop moves on by one each pass that a byte load in the loop reads at: a byte-at-a-time scan.
+fn byte_steps(l: LoopRef) -> BTreeSet<String> {
+    let mut tee_steps = BTreeSet::new();
+    let mut set_steps = BTreeSet::new();
+    let mut byte_addresses = BTreeSet::new();
     visit_own(
         l,
-        &mut |e| {
-            p.exprs += 1;
-            match e {
-                Expr::Op { name, .. } => {
-                    if name.contains(".load") {
-                        p.loads += 1;
-                    }
-                    if name.contains(".store") {
-                        p.stores += 1;
-                    }
-                    if is_to_scalar(name) {
-                        *p.to_scalar.entry(name.clone()).or_default() += 1;
-                    }
-                    if name.starts_with("call") {
-                        *p.calls.entry(name.clone()).or_default() += 1;
-                    }
+        &mut |e| match e {
+            Expr::Tee(x, v) if is_plus_one(x, v) => {
+                tee_steps.insert(x.clone());
+            }
+            Expr::Op { name, args, .. }
+                if name.ends_with(".load8_u") || name.ends_with(".load8_s") =>
+            {
+                if let Some(a) = args.first() {
+                    byte_addresses.extend(names_read(a));
                 }
-                Expr::Call(n, _) => *p.calls.entry(n.clone()).or_default() += 1,
-                Expr::If { .. } | Expr::BrIf { .. } | Expr::BrOn { .. } => p.branches += 1,
-                Expr::Binary(BinOp::AndAlso | BinOp::OrElse, ..) => p.branches += 1,
-                _ => {}
             }
-            if is_vector_const(e) {
-                p.vector_consts.push(short(e));
-            }
-            if is_variable_divide(e) {
-                p.divides.push(short(e));
-            }
+            _ => {}
         },
-        &mut |s| {
-            if matches!(s, Stmt::BrIf(..) | Stmt::BrTable(..)) {
-                stmt_branches += 1;
+        &mut |st| {
+            if let Stmt::Assign(x, v) = st
+                && is_plus_one(x, v)
+            {
+                set_steps.insert(x.clone());
             }
         },
         &mut |_| {},
     );
-    p.branches += stmt_branches;
-    p
+    set_steps.extend(tee_steps);
+    set_steps.intersection(&byte_addresses).cloned().collect()
+}
+
+// ---------------------------------------------------------------------------
+// Work done before the `if` that uses it
+
+/// What a statement, block or expression does: the names it sets and reads, and how it touches memory.
+#[derive(Default)]
+struct Effects {
+    writes: BTreeSet<String>,
+    reads: BTreeSet<String>,
+    loads: bool,
+    writes_memory: bool,
+    /// It can leave early (`break`, `return`, a branch to a label) or holds a loop.
+    exits: bool,
+}
+
+impl Effects {
+    fn merge(&mut self, o: Effects) {
+        self.writes.extend(o.writes);
+        self.reads.extend(o.reads);
+        self.loads |= o.loads;
+        self.writes_memory |= o.writes_memory;
+        self.exits |= o.exits;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Root<'a> {
+    Stmt(&'a Stmt),
+    Block(&'a Block),
+    Expr(&'a Expr),
+}
+
+/// The effects of `root`, loops inside included.
+fn effects_of(root: Root) -> Effects {
+    let f = RefCell::new(Effects::default());
+    let mut loops: Vec<LoopRef> = vec![];
+    {
+        let mut v = Visit {
+            expr: &mut |e| {
+                let mut f = f.borrow_mut();
+                match e {
+                    Expr::Var(n) => {
+                        f.reads.insert(n.clone());
+                    }
+                    Expr::Tee(x, _) => {
+                        f.writes.insert(x.clone());
+                    }
+                    // a call can read and write any memory
+                    Expr::Call(..) => {
+                        f.loads = true;
+                        f.writes_memory = true;
+                    }
+                    Expr::Op { name, .. } => {
+                        if name.contains(".load") || name.starts_with("call") {
+                            f.loads = true;
+                        }
+                        if name.contains(".store")
+                            || name.starts_with("memory.")
+                            || name.starts_with("table.")
+                            || name.starts_with("global.set")
+                            || name.starts_with("call")
+                        {
+                            f.writes_memory = true;
+                        }
+                    }
+                    Expr::BrIf { .. } | Expr::BrOn { .. } => f.exits = true,
+                    _ => {}
+                }
+            },
+            stmt: &mut |st| {
+                let mut f = f.borrow_mut();
+                match st {
+                    Stmt::Assign(x, _) | Stmt::Local(Local { name: x, .. }) => {
+                        f.writes.insert(x.clone());
+                    }
+                    Stmt::Let(xs, _) => f.writes.extend(xs.iter().cloned()),
+                    Stmt::Break(_)
+                    | Stmt::Continue(_)
+                    | Stmt::Return(_)
+                    | Stmt::Br(..)
+                    | Stmt::BrIf(..)
+                    | Stmt::BrTable(..)
+                    | Stmt::Unreachable => f.exits = true,
+                    _ => {}
+                }
+            },
+            inner: &mut |l| loops.push(l),
+        };
+        match root {
+            Root::Stmt(st) => v.stmt(st),
+            Root::Block(b) => v.block(b),
+            Root::Expr(e) => v.expr(e),
+        }
+    }
+    let mut f = f.into_inner();
+    for l in loops {
+        f.exits = true;
+        let (c, b) = parts(l);
+        if let Some(c) = c {
+            f.merge(effects_of(Root::Expr(c)));
+        }
+        f.merge(effects_of(Root::Block(b)));
+    }
+    f
+}
+
+/// For each `if` statement in `b` and each of its arms: the statements before it (by index) that only that arm
+/// needs, and that could move into it without changing what the program does. Each set is the largest one where
+/// every statement sets values read only in that arm or by another statement of the set after it, and nothing
+/// left in place between it and the `if` changes what it reads (or the memory it loads, or loads or writes the
+/// memory it writes).
+fn needed_only_in_arm(b: &Block) -> Vec<(usize, bool, Vec<usize>)> {
+    let fx: Vec<Effects> = b
+        .stmts
+        .iter()
+        .map(|st| effects_of(Root::Stmt(st)))
+        .collect();
+    let mut found = vec![];
+    // each `if` with its place: a statement's index, or the number of statements for the tail
+    let ifs = b
+        .stmts
+        .iter()
+        .enumerate()
+        .filter_map(|(j, st)| match st {
+            Stmt::Expr(e) => Some((j, e)),
+            _ => None,
+        })
+        .chain(b.tail.as_deref().map(|t| (b.stmts.len(), t)));
+    for (j, e) in ifs {
+        let Expr::If {
+            cond, then, els, ..
+        } = e
+        else {
+            continue;
+        };
+        let arms = [Some(then), els.as_ref()];
+        for which in 0..2 {
+            let Some(arm) = arms[which] else { continue };
+            let inside = effects_of(Root::Block(arm)).reads;
+            // what runs where the arm does not: the test, the other arm, and everything after the `if` (only reads
+            // before a fresh value is set count)
+            let mut outside = early_reads(&[Root::Expr(cond)]);
+            if let Some(other) = arms[1 - which] {
+                outside.extend(early_reads(&[Root::Block(other)]));
+            }
+            let mut after: Vec<Root> = b.stmts.iter().skip(j + 1).map(Root::Stmt).collect();
+            if j < b.stmts.len() {
+                after.extend(b.tail.as_deref().map(Root::Expr));
+            }
+            outside.extend(early_reads(&after));
+            let mut set: BTreeSet<usize> = (0..j)
+                .filter(|&k| {
+                    matches!(
+                        b.stmts[k],
+                        Stmt::Local(Local { init: Some(_), .. })
+                            | Stmt::Assign(..)
+                            | Stmt::Expr(Expr::If { .. })
+                    ) && !fx[k].exits
+                        && !fx[k].writes.is_empty()
+                })
+                .collect();
+            loop {
+                let fits = |k: usize| {
+                    let f = &fx[k];
+                    let used = f.writes.iter().any(|w| {
+                        inside.contains(w) || set.iter().any(|&r| r > k && fx[r].reads.contains(w))
+                    });
+                    let only_here = f.writes.iter().all(|w| {
+                        !outside.contains(w)
+                            && (k + 1..j).all(|r| {
+                                set.contains(&r)
+                                    || (!fx[r].writes.contains(w) && !fx[r].reads.contains(w))
+                            })
+                    });
+                    let undisturbed = (k + 1..j).filter(|r| !set.contains(r)).all(|r| {
+                        fx[r].writes.is_disjoint(&f.reads)
+                            && !(f.loads && fx[r].writes_memory)
+                            && !(f.writes_memory && (fx[r].loads || fx[r].writes_memory))
+                    });
+                    used && only_here && undisturbed
+                };
+                let keep: BTreeSet<usize> = set.iter().copied().filter(|&k| fits(k)).collect();
+                if keep == set {
+                    break;
+                }
+                set = keep;
+            }
+            if !set.is_empty() {
+                found.push((j, which == 1, set.into_iter().collect()));
+            }
+        }
+    }
+    found
+}
+
+/// The hints for work a loop does before an `if` that only one arm needs.
+fn report_needed_in_arm(out: &mut String, l: LoopRef, pad: &str) {
+    // the loop's body and every block in its own code
+    let (_, body) = parts(l);
+    let mut blocks: Vec<&Block> = vec![body];
+    visit_own(
+        l,
+        &mut |e| match e {
+            Expr::If { then, els, .. } => {
+                blocks.push(then);
+                blocks.extend(els.iter());
+            }
+            Expr::Block { body, .. } => blocks.push(body),
+            _ => {}
+        },
+        &mut |_| {},
+        &mut |_| {},
+    );
+    for b in blocks {
+        for (j, in_else, moved) in needed_only_in_arm(b) {
+            let stmts: Vec<&Stmt> = moved.iter().map(|&k| &b.stmts[k]).collect();
+            let cost = count(|v| stmts.iter().for_each(|st| v.stmt(st)));
+            if !cost.has_slow_step() && cost.exprs < 12 {
+                continue;
+            }
+            let mut names: Vec<String> = vec![];
+            for st in &stmts {
+                if let Stmt::Local(Local { name, .. }) | Stmt::Assign(name, _) = st
+                    && !names.contains(name)
+                {
+                    names.push(name.clone());
+                }
+            }
+            let shown: Vec<String> = names.iter().take(6).map(|n| format!("`{n}`")).collect();
+            let more = if names.len() > 6 {
+                format!(" and {} more", names.len() - 6)
+            } else {
+                String::new()
+            };
+            let the_if = b.stmts.get(j).and_then(|st| match st {
+                Stmt::Expr(e) => Some(e),
+                _ => None,
+            });
+            let Some(Expr::If { cond, .. }) = the_if.or(b.tail.as_deref()) else {
+                unreachable!()
+            };
+            let arm = if in_else { " (its else)" } else { "" };
+            let verb = if names.len() == 1 { "is" } else { "are" };
+            out.push_str(&format!(
+                "{pad}hint: {}{more} ({}) {verb} worked out before `if {}` but used only inside it{arm}, so they \
+                 run even when that arm does not. Moving them in saves that work when the arm is often skipped; \
+                 when it nearly always runs, working them out early lets them overlap with the test\n",
+                shown.join(", "),
+                cost.summary(),
+                short(cond),
+            ));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -448,6 +840,14 @@ fn carried(l: LoopRef) -> Vec<(String, BTreeSet<Slow>, BTreeSet<String>)> {
 /// the loop in the order it runs. A value set in a branch (an `if` arm, the right side of `&&`, a loop inside)
 /// counts as set only within that branch, so the answer errs towards "may see the old value".
 fn reads_of_old_values(l: LoopRef) -> BTreeSet<String> {
+    let (cond, body) = parts(l);
+    let mut roots: Vec<Root> = cond.map(Root::Expr).into_iter().collect();
+    roots.push(Root::Block(body));
+    early_reads(&roots)
+}
+
+/// The names `roots`, run in order, may read before setting them themselves (see `reads_of_old_values`).
+fn early_reads(roots: &[Root]) -> BTreeSet<String> {
     struct Order {
         set: Vec<String>,
         early: BTreeSet<String>,
@@ -556,11 +956,13 @@ fn reads_of_old_values(l: LoopRef) -> BTreeSet<String> {
         set: vec![],
         early: BTreeSet::new(),
     };
-    let (cond, body) = parts(l);
-    if let Some(c) = cond {
-        o.expr(c);
+    for r in roots {
+        match *r {
+            Root::Stmt(st) => o.stmt(st),
+            Root::Block(b) => o.block(b),
+            Root::Expr(e) => o.expr(e),
+        }
     }
-    o.block(body);
     o.early
 }
 
@@ -590,6 +992,7 @@ fn report_loop(out: &mut String, l: LoopRef, depth: usize, number: &mut usize) {
         "{pad}each pass (every branch counted): {} expressions, {} loads, {} stores, {} branches\n",
         p.exprs, p.loads, p.stores, p.branches
     ));
+    report_parts(out, l, &pad, &p);
     if !p.calls.is_empty() {
         out.push_str(&format!("{pad}calls: {}\n", counted(&p.calls)));
     }
@@ -636,6 +1039,13 @@ fn report_loop(out: &mut String, l: LoopRef, depth: usize, number: &mut usize) {
             kinds.join(" and ")
         ));
     }
+    for v in byte_steps(l) {
+        out.push_str(&format!(
+            "{pad}hint: `{v}` moves on one byte per pass and each pass loads the byte at it: comparing 16 bytes \
+             at once (i8x16.eq, then i8x16.bitmask and i32.ctz for the first match) covers 16 per pass\n"
+        ));
+    }
+    report_needed_in_arm(out, l, &pad);
     let mut inners = vec![];
     visit_own(l, &mut |_| {}, &mut |_| {}, &mut |i| inners.push(i));
     for i in inners {
