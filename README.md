@@ -202,6 +202,10 @@ data mem[0] =
 the number a load of those bytes gives, first byte lowest. So `i32.load(p) == " GMT"` checks four
 bytes of text at once.
 
+**Characters.** `'0'` is 48, the byte of an ASCII character: `b - '0'` is a digit's value, and
+`s.last(2) != ':'` tests a byte. `'\n'`, `'\t'`, `'\r'`, `'\0'`, `'\\'`, `'\''` and `'\x41'` are
+escapes. (A label is a `'` and a name, with no closing quote.)
+
 **Consts** name a value worked out while compiling. Each use becomes the value itself, so a
 const costs nothing and fits anywhere a literal does, including `[offset=...]` and data addresses.
 A const can call functions; they run while compiling:

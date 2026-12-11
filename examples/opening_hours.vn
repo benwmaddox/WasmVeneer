@@ -12,7 +12,7 @@ export memory 1;
 // The digit a byte stands for, 0 to 9; -1 when it is not one. (These two functions come first because Clock's
 // `from` uses them while compiling, and that sees only what is above it.)
 fn digit(int b) : int(-1 to 9) {
-  int d = b - 48;
+  int d = b - '0';
   if d < 0 || d > 9 { return -1; }
   d
 }
@@ -22,7 +22,7 @@ fn digit(int b) : int(-1 to 9) {
 // load. The range on the result is checked against every value it returns, and tells each caller what it can get.
 fn read_clock(text s) : int(-1 to 1440) {
   if s.len < 4 || s.len > 5 { return -1; }
-  if s.last(2) != 58 { return -1; }                           // ':'
+  if s.last(2) != ':' { return -1; }
   int first = if s.len == 5 { digit(s.byte(0)) } else { 0 };
   int last = digit(s.last(3));
   int tens = digit(s.last(1));

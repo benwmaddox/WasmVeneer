@@ -760,3 +760,15 @@ fn text_param_errors() {
     .unwrap_err();
     assert!(e.contains("text has no field width"), "{e}");
 }
+
+/// `'0'` is 48: one ASCII byte, or an escape. Labels, which also start with `'`, still read as labels.
+#[test]
+fn character_literals() {
+    let wasm = compile_source(
+        "export fn f(int x) : int { block 'b : int { if x == 1 { br 'b 'x'; } 'a' + '0' * 1000 + '\\n' * 1000000 + '\\x41' * 0 } }",
+        Mode::Optimize,
+    )
+    .unwrap();
+    assert_eq!(run_i32(&wasm, "f", 1), Ok(120));
+    assert_eq!(run_i32(&wasm, "f", 0), Ok(97 + 48 * 1000 + 10 * 1000000));
+}

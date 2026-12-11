@@ -202,6 +202,18 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                 }
             }
             Tok::Str(s)
+        } else if c == '\''
+            && let Some((value, width)) = char_literal(&chars[i + 1..])
+        {
+            // `'0'` is 48: one byte, written as its character (a label has no quote after its name)
+            for _ in 0..width + 2 {
+                bump!();
+            }
+            Tok::Num {
+                text: value.to_string(),
+                float: false,
+                suffix: None,
+            }
         } else if c == '\'' {
             bump!();
             let ls = i;
@@ -234,4 +246,26 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
         col,
     });
     Ok(out)
+}
+
+/// After a `'`: a character literal's byte and how many characters it takes before its closing `'` (`a'` is
+/// one, `\n'` two), when this is one: an ASCII character, or an escape `\n`, `\t`, `\r`, `\0`, `\\`, `\'`, or
+/// `\x41`.
+fn char_literal(rest: &[char]) -> Option<(u8, usize)> {
+    match rest {
+        ['\\', 'x', h, l, '\'', ..] => Some(((h.to_digit(16)? * 16 + l.to_digit(16)?) as u8, 4)),
+        ['\\', e, '\'', ..] => Some((
+            match e {
+                'n' => b'\n',
+                't' => b'\t',
+                'r' => b'\r',
+                '0' => 0,
+                '\\' | '\'' | '"' => *e as u8,
+                _ => return None,
+            },
+            2,
+        )),
+        [c, '\'', ..] if c.is_ascii() && *c != '\'' && *c != '\\' => Some((*c as u8, 1)),
+        _ => None,
+    }
 }
