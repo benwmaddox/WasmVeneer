@@ -7,6 +7,7 @@ pub mod ast;
 pub mod compile;
 pub mod comptime;
 pub mod decompile;
+pub mod glue;
 pub mod instr;
 pub mod lexer;
 pub mod loops;

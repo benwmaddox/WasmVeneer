@@ -15,6 +15,7 @@ fn multiply(int a, int b) : int {
 cargo run -- build file.vn [-o out.wasm]
 cargo run -- wat file.vn
 cargo run -- test file.vn          (run its `test` blocks, exact and optimized)
+cargo run -- glue file.vn --text-at INPUT   (TypeScript wrappers for the exports)
 cargo run -- report file.vn        (what the optimizer kept, and what each loop does per pass)
 cargo run -- report file.vn --wasm-opt   (compared with Binaryen's wasm-opt -Oz and -O3)
 cargo run -- build file.vn --count       (counters on each loop, for report --counts)
@@ -476,6 +477,24 @@ let code, e = block 'h : (int, exnref) {
 `catch oops 'h` carries the tag's values, `catch_ref oops 'h` adds the exception, `catch_all 'h`
 carries nothing, and `catch_all_ref 'h` carries just the exception. The older `try`/`catch`/
 `delegate` form is refused.
+
+**Glue for the host.** `wasmveneer glue file.vn` writes a TypeScript file with a `load()` that
+instantiates the module and gives each export a wrapper typed from the source:
+
+```ts
+import { load, Weekday } from "./opening_hours.ts";
+const shop = await load(fetch("opening_hours.wasm"));
+shop.is_open_at(Weekday.Thu, "19:30");   // 1
+shop.staff_needed(Weekday.Sat);          // 4
+```
+
+A type whose names cover every value its check allows (an `Enum`) becomes a const object and a
+union of its values; another type's consts become a const object, and the type a `number`. A `text`
+param takes a string: the wrapper writes its UTF-8 bytes into the layout region named with
+`--text-at INPUT`, and throws when they do not fit (an export with a text and no region named is an
+error, so where the bytes go is never a guess). A text an import is given arrives as a string.
+`long` is a `bigint`, `bool` a `boolean`, `uint` an unsigned number. Each wrapper's doc comment
+says what the source says of its params: a type's check, a number's range.
 
 **Tests** are written next to the code and run with `wasmveneer test file.vn`:
 

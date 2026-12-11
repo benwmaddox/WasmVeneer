@@ -2145,7 +2145,8 @@ fn forget(facts: &mut HashMap<String, Span>, names: &HashSet<String>) {
 
 /// The range a check's comparisons allow, and whether they are all it tests. `v >= 0 && v <= 64` is 0 to 64,
 /// whole; `v >= 0 && v % 4 == 0` is 0 and up, not whole (the rest is tried value by value).
-fn check_range(f: &Func) -> (Option<Span>, bool) {
+/// (Also used by glue.rs, to tell when a type's names cover every value it allows.)
+pub fn check_range(f: &Func) -> (Option<Span>, bool) {
     let Some(w) = Width::of(f.params[0].ty) else {
         return (None, false);
     };

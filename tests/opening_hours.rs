@@ -99,10 +99,13 @@ fn answers() {
             .inst
             .get_typed_func::<i32, i32>(&shop.store, "staff_needed")
             .unwrap();
-        let staff: Vec<i32> = (-1..8)
+        let staff: Vec<i32> = (0..7)
             .map(|d| f.call(&mut shop.store, d).unwrap())
             .collect();
-        assert_eq!(staff, [0, 2, 2, 2, 3, 3, 4, 0, 0]);
+        assert_eq!(staff, [2, 2, 2, 3, 3, 4, 0]);
+        // a number that is not a Weekday: the entry check traps
+        assert!(f.call(&mut shop.store, 7).is_err());
+        assert!(f.call(&mut shop.store, -1).is_err());
     }
 }
 

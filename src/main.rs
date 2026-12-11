@@ -11,6 +11,10 @@ const USAGE: &str = "usage:
                                              benchmark to read and write out as lines `name value`
   wasmveneer test <file.vn>                  run the file's `test \"name\" { assert(...); }` blocks, both
                                              exact and optimized
+  wasmveneer glue <file.vn> [-o out.ts] [--text-at REGION]
+                                             TypeScript that loads the module and wraps each export with
+                                             the source's types; a text param is written into the layout
+                                             region REGION
   wasmveneer wat <file.vn|file.wasm> [--exact] [--goal speed|size] [--offsets]
                                              compile (or read) and print wat text
   wasmveneer report <file.vn|file.wasm> [--goal speed|size] [--against earlier.vn|earlier.wasm]
@@ -120,6 +124,28 @@ fn run(args: &[String]) -> Result<(), String> {
             };
             std::fs::write(&out, &wasm).map_err(|e| format!("{}: {e}", out.display()))?;
             println!("wrote {} ({} bytes)", out.display(), wasm.len());
+        }
+        "glue" => {
+            let text_at = match rest.iter().position(|a| a == "--text-at") {
+                Some(i) => Some(
+                    rest.get(i + 1)
+                        .ok_or("--text-at needs a layout region's name")?
+                        .as_str(),
+                ),
+                None => None,
+            };
+            let name = Path::new(file)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let ts = wasmveneer::glue::glue(&text(file)?, &name, text_at)
+                .map_err(|e| format!("{file}: {e}"))?;
+            let out = match rest.iter().position(|a| a == "-o") {
+                Some(i) => PathBuf::from(rest.get(i + 1).ok_or("-o needs a path")?),
+                None => Path::new(file).with_extension("ts"),
+            };
+            std::fs::write(&out, &ts).map_err(|e| format!("{}: {e}", out.display()))?;
+            println!("wrote {}", out.display());
         }
         "test" => {
             let results =

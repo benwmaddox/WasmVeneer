@@ -56,9 +56,13 @@ type Weekday = Enum(uint8, "Mon Tue Wed Thu Fri Sat Sun") {
 // One day's hours. A day that opens and closes at the same time is closed.
 record DayHours { Clock opens; Clock closes; }
 
-// Where the week is kept: seven days, from address 0. The compiler checks the table fits in the memory, and that
-// nothing the build block below writes runs past it.
-layout { HOURS: 7 * DayHours.size; }
+// Where the week is kept: seven days, from address 0; and where a host writes the text it passes in (the glue,
+// `wasmveneer glue opening_hours.vn --text-at INPUT`, writes there). The compiler checks both fit in the memory,
+// and that nothing the build block below writes runs past the table.
+layout {
+  HOURS: 7 * DayHours.size;
+  INPUT at 4096: 64;
+}
 
 fn set_hours(Weekday day, Clock opens, Clock closes) {
   int p = HOURS + (day as int) * DayHours.size;
@@ -141,11 +145,10 @@ export fn minutes_per_week() : int {
 
 // Staff needed on a day. The match names every weekday, so leaving one out (or adding a day to Weekday) is a
 // compile error, not a day that quietly gets nothing; and because the names cover them all, the last arm needs
-// no test.
-export fn staff_needed(int day) : int {
-  if day < 0 || day > 6 { return 0; }
-  Weekday d = day;
-  match d {
+// no test. An export can take a Weekday: the module checks it on entry and traps on any other number (and the
+// glue gives the host a `Weekday` type to call it with).
+export fn staff_needed(Weekday day) : int {
+  match day {
     Mon, Tue, Wed => 2;
     Thu, Fri => 3;      // late opening Thursday, payday Friday
     Sat => 4;
@@ -165,7 +168,7 @@ test "the week's table" {
 
 test "times read from text" {
   // a string in code is its bytes as a number, so it is stored first, as a host writes text into memory
-  int at = HOURS.end;
+  int at = INPUT;
   i32.store(at, "9:05");
   assert(read_clock(text(at, 4)) == 545);
   i64.store(at, "23:59");
