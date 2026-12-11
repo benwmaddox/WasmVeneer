@@ -120,7 +120,12 @@ fn spec_suite_round_trips() {
                 std::fs::write(format!("target/spec-wasm/{stem}.{n}.wasm"), &wasm).ok();
             }
             let result = std::panic::catch_unwind(|| -> Result<Option<bool>, String> {
-                let src = wasmveneer::decompile_bytes(&wasm)?;
+                // (SPEC_TYPED=1: the typed decompile, which must round-trip the same)
+                let src = if std::env::var("SPEC_TYPED").is_ok() {
+                    wasmveneer::typed::decompile_typed(&wasm)?
+                } else {
+                    wasmveneer::decompile_bytes(&wasm)?
+                };
                 let back =
                     wasmveneer::compile_source(&src, wasmveneer::Mode::Exact).map_err(|e| {
                         if std::env::var("SPEC_DUMP").is_ok() {

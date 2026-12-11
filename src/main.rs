@@ -28,7 +28,9 @@ const USAGE: &str = "usage:
 
   --goal speed inlines every function it can; --goal size inlines only where the module does not grow.
   With no goal, small functions and functions with one caller are inlined.
-  wasmveneer decompile <file.wasm|file.wat>  print source for a wasm module
+  wasmveneer decompile <file.wasm|file.wat> [--plain]
+                                             print source for a wasm module, typed where the code shows
+                                             it (--plain: as it is)
   wasmveneer roundtrip <file>                check source -> wasm -> source -> wasm gives the same bytes";
 
 fn main() -> ExitCode {
@@ -232,10 +234,13 @@ fn run(args: &[String]) -> Result<(), String> {
             );
         }
         "decompile" => {
-            print!(
-                "{}",
-                wasmveneer::decompile_bytes(&read(file)?).map_err(|e| format!("{file}: {e}"))?
-            );
+            // typed unless asked for the plain form (both compile back to the same code)
+            let src = if rest.iter().any(|a| a == "--plain") {
+                wasmveneer::decompile_bytes(&read(file)?)
+            } else {
+                wasmveneer::typed::decompile_typed(&read(file)?)
+            };
+            print!("{}", src.map_err(|e| format!("{file}: {e}"))?);
         }
         "roundtrip" => {
             let bytes = read(file)?;

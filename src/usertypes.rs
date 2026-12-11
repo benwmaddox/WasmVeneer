@@ -128,12 +128,40 @@ fn guard(f: &mut Func, types: &HashMap<&'static str, Info>) {
         let Ty::User(t) = p.ty else { continue };
         let v = || Expr::Var(p.name.clone());
         let bad = match ranged(t) {
+            // `v < lo || v > hi` as one unsigned compare, `!le_u(v - lo, hi - lo)` (a v below lo wraps around to
+            // a large number): one test instead of two, in exact builds too, and the form the decompiler reads
+            // back as a ranged param
             Some((base, (lo, hi))) => {
-                let lit = |n: i128| Expr::Lit(LitVal::Int(n), Some(base));
-                Expr::Binary(
-                    BinOp::OrElse,
-                    Box::new(Expr::Binary(BinOp::Lt, Box::new(v()), Box::new(lit(lo)))),
-                    Box::new(Expr::Binary(BinOp::Gt, Box::new(v()), Box::new(lit(hi)))),
+                let long = matches!(base, Ty::Long | Ty::ULong);
+                let bits = if long { 64 } else { 32 };
+                // (as the number type holds it: a span wider than the signed range is written as its bits)
+                let wrap = |n: i128| {
+                    let m = n.rem_euclid(1i128 << bits);
+                    if m >= 1i128 << (bits - 1) {
+                        m - (1i128 << bits)
+                    } else {
+                        m
+                    }
+                };
+                let lit = |n: i128| {
+                    Expr::Lit(
+                        LitVal::Int(wrap(n)),
+                        Some(if long { Ty::Long } else { Ty::Int }),
+                    )
+                };
+                let shifted = if lo == 0 {
+                    v()
+                } else {
+                    Expr::Binary(BinOp::Sub, Box::new(v()), Box::new(lit(lo)))
+                };
+                Expr::Unary(
+                    UnOp::Not,
+                    Box::new(Expr::Op {
+                        name: if long { "i64.le_u" } else { "i32.le_u" }.into(),
+                        imms: vec![],
+                        keys: vec![],
+                        args: vec![shifted, lit(hi - lo)],
+                    }),
                 )
             }
             None if types[t].has_check => Expr::Unary(
@@ -177,17 +205,27 @@ fn text_byte(e: &mut Expr, proved: bool) {
     let [at, len, k, from_end] = std::mem::take(args).try_into().expect("four args");
     let bin = |op, a: Expr, b: Expr| Expr::Binary(op, Box::new(a), Box::new(b));
     let one = || Expr::Lit(LitVal::Int(1), None);
+    // (with no `+ 0` or `- 0` for the first or last byte: the code an optimized build has, in exact builds too,
+    // and what the typed decompiler reads back as `s.byte(0)` and `s.last(0)`)
+    let zero = matches!(k, Expr::Lit(LitVal::Int(0), _));
     let place = match from_end {
-        Expr::Lit(LitVal::Int(1), _) => {
-            bin(BinOp::Sub, bin(BinOp::Sub, len.clone(), one()), k.clone())
-        }
-        _ => k.clone(),
+        Expr::Lit(LitVal::Int(1), _) if zero => Some(bin(BinOp::Sub, len.clone(), one())),
+        Expr::Lit(LitVal::Int(1), _) => Some(bin(
+            BinOp::Sub,
+            bin(BinOp::Sub, len.clone(), one()),
+            k.clone(),
+        )),
+        _ if zero => None,
+        _ => Some(k.clone()),
     };
     let load = Expr::Op {
         name: "i32.load8_u".into(),
         imms: vec![],
         keys: vec![],
-        args: vec![bin(BinOp::Add, at, place)],
+        args: vec![match place {
+            Some(p) => bin(BinOp::Add, at, p),
+            None => at,
+        }],
     };
     *e = if proved {
         load

@@ -18,6 +18,7 @@ mod place;
 pub mod print;
 pub mod sizes;
 pub mod tidy;
+pub mod typed;
 pub mod types;
 pub mod usertypes;
 

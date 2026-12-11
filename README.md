@@ -721,6 +721,32 @@ how many instructions were dropped and where.
 Anything else that would not compile back to the same instructions is an error that
 names what is missing, never a guess.
 
+**Typed output.** `decompile` then puts back the types wasm erased, where the code's shape shows
+them, names or no names (`decompile --plain` leaves them out):
+
+- an address and a length used only to read bytes is a `text` param: `p.byte(0)`, `p.last(2)`,
+  `p.len`; a call passing them passes the text;
+- an exported function that starts by trapping when a param is outside 0 to 6 takes an
+  `int(0 to 6)`: that is the check the compiler adds for one;
+- an exported function whose results are comparisons gives a `bool`;
+- a byte compared with, or less, a printable character's number shows the character: `l2 - '0'`;
+- loads and stores at fixed offsets from `i * 4` are fields of a record 4 bytes long, typed by
+  the loads: `record R4 { uint16 at0; uint16 at2; }` and `R4[l0].at2`.
+
+From the opening-hours module built with `--strip-names`:
+
+```
+export fn is_open_at(int p0, text p1) : int {
+  ...
+    if p1.last(2) != ':' {
+export fn staff_needed(int(0 to 6) p0) : int {
+```
+
+Each typed function is compiled and must come out as the same code as its plain form; one that
+would not (a byte read the compiler cannot prove inside the text gains a test) stays plain, and a
+last comment says how many were typed and which were left. Code from other compilers rarely has
+these shapes, so it mostly comes back plain.
+
 ## Not supported yet
 
 - Legacy exceptions (`try`/`catch`/`delegate`), stack switching, custom descriptors and exact types
