@@ -1934,8 +1934,7 @@ impl Parser {
                 || self.is_kw("block")
                 || self.is_kw("loop")
                 || self.is_kw("try_table")
-                || (self.is_kw("match")
-                    && matches!(self.peek_at(1), Tok::Ident(_) | Tok::Punct("(")));
+                || self.at_match();
             let e = if blocklike {
                 self.primary()?
             } else {
@@ -2239,8 +2238,7 @@ impl Parser {
         if self.eat_kw("if") {
             return self.if_rest();
         }
-        // `match d { ... }`: only a word where a value follows it (`match + 1` is a variable named match)
-        if self.is_kw("match") && matches!(self.peek_at(1), Tok::Ident(_) | Tok::Punct("(")) {
+        if self.at_match() {
             return self.match_rest();
         }
         for (w, kind) in [
@@ -2464,6 +2462,37 @@ impl Parser {
                 }
             }
             t => self.err(format!("expected an expression, found {}", describe(&t))),
+        }
+    }
+
+    /// `match d { ... }`, or `match (e) { ... }`: `match` is a word only there, so `match + 1` is a variable and
+    /// `match(1)` a call to a function named match.
+    fn at_match(&self) -> bool {
+        if !self.is_kw("match") {
+            return false;
+        }
+        match self.peek_at(1) {
+            Tok::Ident(_) => true,
+            Tok::Punct("(") => {
+                // the `)` that closes it, then `{`
+                let mut depth = 0;
+                let mut k = 1;
+                loop {
+                    match self.peek_at(k) {
+                        Tok::Punct("(") => depth += 1,
+                        Tok::Punct(")") => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return matches!(self.peek_at(k + 1), Tok::Punct("{"));
+                            }
+                        }
+                        Tok::Eof => return false,
+                        _ => {}
+                    }
+                    k += 1;
+                }
+            }
+            _ => false,
         }
     }
 

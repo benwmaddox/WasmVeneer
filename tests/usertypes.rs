@@ -865,3 +865,14 @@ fn guard_hints_and_proof_report() {
     // a literal proves itself, so it gets no line
     assert!(!proofs.contains("`-1`"), "{proofs}");
 }
+
+/// `match` is a word only before a value and `{`: a function named match is still called as one.
+#[test]
+fn match_still_a_name() {
+    let wasm = compile_source(
+        "fn match(int x) : int { x * 2 }\nexport fn f(int x) : int { match(x) + match (1) }\n",
+        Mode::Exact,
+    )
+    .unwrap();
+    assert_eq!(run_i32(&wasm, "f", 5), Ok(12));
+}

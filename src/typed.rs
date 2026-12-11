@@ -44,16 +44,33 @@ pub fn decompile_typed(bytes: &[u8]) -> Result<String, String> {
         .collect();
     let called = called_names(&plain);
     let exported = exported_names(&plain);
-    let records = find_records(&funcs);
+    let mut records = find_records(&funcs);
+    // a record's name is R and its size, unless the module already has that name: then R4_, R4__, ...
+    let taken: HashSet<String> = plain
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Func(f) => Some(f.name.clone()),
+            Item::Global(g) => Some(g.name.clone()),
+            Item::Import(i) => Some(i.name.clone()),
+            _ => None,
+        })
+        .collect();
+    for r in &mut records {
+        while taken.contains(&r.name) {
+            r.name.push('_');
+        }
+    }
     // (declared at the top, used or not: a record is only names, no code)
     let declared: String = records
         .iter()
-        .map(|(size, fields)| {
-            let fs: Vec<String> = fields
+        .map(|r| {
+            let fs: Vec<String> = r
+                .fields
                 .iter()
                 .map(|f| format!("{} at{};", f.kind, f.offset))
                 .collect();
-            format!("record R{size} {{ {} }}\n", fs.join(" "))
+            format!("record {} {{ {} }}\n", r.name, fs.join(" "))
         })
         .collect();
     let declared = if declared.is_empty() {
@@ -92,7 +109,12 @@ pub fn decompile_typed(bytes: &[u8]) -> Result<String, String> {
                     None => vec![],
                 };
                 if back.is_empty() {
-                    // (no one function to blame: none is typed)
+                    if on.is_empty() {
+                        // nothing typed, and still an error: the record declarations themselves (a name already
+                        // taken, say), so the plain decompile, as it is
+                        return Ok(plain_text);
+                    }
+                    // (no one function to blame: none stays typed)
                     left.extend(on.drain());
                     continue;
                 }
@@ -103,13 +125,26 @@ pub fn decompile_typed(bytes: &[u8]) -> Result<String, String> {
             }
             Ok(wasm) => {
                 let got = bodies(&wasm)?;
-                let changed: Vec<String> = funcs
-                    .iter()
-                    .zip(base_bodies.iter().zip(&got))
-                    .filter(|(f, (a, b))| on.contains(&f.name) && a != b)
-                    .map(|(f, _)| f.name.clone())
-                    .collect();
+                // (a different number of functions would pair the wrong ones: then every typed one counts as
+                // changed)
+                let changed: Vec<String> =
+                    if got.len() != base_bodies.len() || got.len() != funcs.len() {
+                        on.iter().cloned().collect()
+                    } else {
+                        funcs
+                            .iter()
+                            .zip(base_bodies.iter().zip(&got))
+                            .filter(|(f, (a, b))| on.contains(&f.name) && a != b)
+                            .map(|(f, _)| f.name.clone())
+                            .collect()
+                    };
                 if changed.is_empty() {
+                    // the whole module once more, every section: anything else that changed means the plain form
+                    if crate::without_custom_sections(&wasm)?
+                        != crate::without_custom_sections(&base)?
+                    {
+                        return Ok(plain_text);
+                    }
                     let mut out = text;
                     if tried > 0 {
                         out.push_str(&format!(
@@ -807,8 +842,14 @@ struct Field {
     size: i128,
 }
 
-/// The records found, by size (the stride the addresses step by): their fields in order, filling it.
-type Records = Vec<(i128, Vec<Field>)>;
+/// A record found: its name, size (the stride the addresses step by), and fields in order, filling it.
+struct Record {
+    name: String,
+    size: i128,
+    fields: Vec<Field>,
+}
+
+type Records = Vec<Record>;
 
 /// A load or store's field kind and size: what a record field of that kind compiles to. A store of 8 or 16 bits
 /// does not say whether it is signed: None, for a load at the same place to tell.
@@ -963,9 +1004,13 @@ fn find_records(funcs: &[&Func]) -> Records {
             });
             at += 1;
         }
-        out.push((stride, fields));
+        out.push(Record {
+            name: format!("R{stride}"),
+            size: stride,
+            fields,
+        });
     }
-    out.sort_by_key(|r| r.0);
+    out.sort_by_key(|r| r.size);
     out
 }
 
@@ -975,9 +1020,11 @@ fn use_records(f: &mut Func, records: &Records) -> bool {
         return false;
     }
     let strides = stride_locals(f);
-    let known: HashSet<i128> = records.iter().map(|r| r.0).collect();
-    let place =
-        |s: i128, o: i128, addr: &Expr| format!("R{s}[{}].at{o}", crate::print::expr_text(addr));
+    let known: HashSet<i128> = records.iter().map(|r| r.size).collect();
+    let names: HashMap<i128, &str> = records.iter().map(|r| (r.size, r.name.as_str())).collect();
+    let place = |s: i128, o: i128, addr: &Expr| {
+        format!("{}[{}].at{o}", names[&s], crate::print::expr_text(addr))
+    };
     let mut changed = false;
     // stores first: a statement `R4[p].at2 = v;` (the walk below would see only the expression)
     fn stores(

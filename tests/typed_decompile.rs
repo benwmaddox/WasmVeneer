@@ -56,3 +56,20 @@ fn types_that_change_code_are_left_out() {
     // only 0s and 1s is not taken for a bool
     assert!(typed.contains("export fn g() : int {"), "{typed}");
 }
+
+/// A record's name steps aside for a name the module already has.
+#[test]
+fn record_names_do_not_clash() {
+    let wasm = compile_source(
+        "export memory 1;\nexport fn R4() : int { 7 }\n\
+         export fn f(int i) : int { int p = i * 4; i32.load16_u[offset=2](p) }\n",
+        Mode::Optimize,
+    )
+    .unwrap();
+    let typed = decompile_typed(&wasm).unwrap();
+    assert!(
+        typed.contains("record R4_ { uint8 at0; uint8 at1; uint16 at2; }"),
+        "{typed}"
+    );
+    assert!(typed.contains("R4_[p].at2"), "{typed}");
+}

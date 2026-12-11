@@ -357,7 +357,7 @@ assignment to a param.
 A caller the compiler cannot see is not held to anything: the host, or a `call_indirect` or
 `call_ref`. So a function that is exported, in a table, or taken with `ref.func` tests each param of
 a type or with a range when it starts, and traps on a wrong one. `export fn pick(int(0 to 6) d)`
-begins with `if d < 0 || d > 6 { unreachable; }`, and `export fn f(Weekday d)` with Weekday's check.
+begins with `if !i32.le_u(d, 6) { unreachable; }` (`d < 0 || d > 6` as one unsigned compare), and `export fn f(Weekday d)` with Weekday's check.
 A function only this module calls has no such test: its callers were checked. An import's params
 and result have no range, since the host gives any number.
 
