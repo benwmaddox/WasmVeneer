@@ -705,6 +705,36 @@ proofs: what the types left a test for, and what was proved
 When a value cannot be proved, the error says which test would: `x` can be any number from 0 to
 2147483647, and a Weekday is from 0 to 6: ... or prove it with `if x > 6 { return ...; }` above it.
 
+A kept test that sits in a loop says so (`...; inside \`while i < 10\`, so it runs on every pass`):
+that is the one to prove away first.
+
+The same facts give four more kinds of line. None changes the code; each says what the facts
+show, and the writer decides:
+
+- **tests that cannot fail**: an `if` or `while` test written in the source, or one part of its
+  `&&` and `||`, that comes out the same way every time, with the ranges that decide it:
+  ```
+  tests that cannot fail: what is known there (the same facts the proofs use) decides them
+    fn g: `d > 9` is always false here (d is from 0 to 6): the test and what it guards can go
+    fn g: in `d >= 0 && d < 3`, `d >= 0` is always true here (d is from 0 to 6), so that part can go
+  ```
+  Tests the compiler adds itself (the checks where exported functions start) are not listed.
+- **loop passes** (under speed): the most passes a counting loop makes each time it starts, or that
+  it never runs: `fn f: \`while i <= d\` makes at most 3 passes each time it starts (i starts at 2,
+  adds 2, and d is at most 6)`. Only for a counter that goes up by one fixed step on every pass (a
+  statement of the loop body, with no `continue` that could skip it) against a bound the loop does
+  not change.
+- **regions larger than reached** (under size): a layout region that every read and write of it
+  stays well inside: `TABLE is 256 bytes, but every read and write of it reaches only bytes 0 to
+  39 (...), so the last 216 bytes are never used by this module's code`. A read or write whose
+  bytes are not known counts against every region its address is made from (by name, or through
+  locals, params and results it was passed by), and such a region gets no line. The host is not
+  seen: with an exported memory it may use the rest.
+- **fields wider than their range** (under size): a record field of a type with a range kept in
+  more bytes than the range needs. On `fast.vn` this was `record Month: field month is a
+  MonthNumber (1 to 12) kept in 4 bytes, where uint8 would hold it in 1`; storing MonthNumber as
+  `uint8` took the module from 3,995 bytes to 3,947, at the same speed.
+
 ## How the decompiler works
 
 Wasm runs on a value stack. The decompiler replays the instructions with a

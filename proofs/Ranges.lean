@@ -14,8 +14,10 @@ How the model follows the Rust, rule by rule:
   nothing, which is every if this model's expressions can write.
 - `learn` and `narrow` are `learn_into` (which `Lower::learn` calls) and the narrowing inside it. `span` and
   `learn` each use the other, so they are defined together and proved sound together (`both_sound`).
-- A const set to a whole number written out (`const int NONE = 7;`) is that number wherever it is read, so
-  the model writes it as a `lit`.
+- A const worked out from numbers and the consts above it with `+ - * & | ^` (`const int NONE = 7;`, or a
+  layout region's start) is that number wherever it is read, so the model writes it as a `lit`. The Rust
+  keeps the value only when it fits the const's type, where it agrees with comptime's wrapping arithmetic
+  (those operators agree on the low bits); that agreement is a fact about the compiler, not proved here.
 - `Walk` is the walk in `Lower::block` and `Lower::stmt`: what an if learns in each branch, what is forgotten
   after a branch or a loop, what an if learns after it when one branch always exits and the other leaves what
   the condition reads as it was, and the loop-counter rule.
