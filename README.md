@@ -362,7 +362,8 @@ A function only this module calls has no such test: its callers were checked. An
 and result have no range, since the host gives any number.
 
 These rules are checked two ways. [proofs/Ranges.lean](proofs/Ranges.lean) models them (the
-operators, what conditions teach, ifs, exits and loops, on wasm's 32-bit ints) and proves in Lean
+operators, what conditions teach, ifs, an if's value knowing its condition in each branch, exits
+and loops, on wasm's 32-bit ints) and proves in Lean
 that a program they accept never reaches a type's place with a number outside its range: run
 `lean proofs/Ranges.lean` (Lean 4, no other libraries). [tests/proof_fuzz.rs](tests/proof_fuzz.rs)
 compiles random programs with the real compiler, runs each accepted one on edge and random inputs,

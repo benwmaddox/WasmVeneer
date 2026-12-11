@@ -9,7 +9,13 @@ behavior of each instruction are those of wasm.
 How the model follows the Rust, rule by rule:
 
 - `span` is `Known::span`: each operator's rule, ending with `Width::fit` (a span past int's ends says nothing).
-- `learn` and `narrow` are `learn_into` (which `Lower::learn` calls) and the narrowing inside it.
+  An if that gives a value works out each branch with what `learn` takes from its condition coming out that
+  way. The Rust does this only when the branches run no statements before their value and the condition sets
+  nothing, which is every if this model's expressions can write.
+- `learn` and `narrow` are `learn_into` (which `Lower::learn` calls) and the narrowing inside it. `span` and
+  `learn` each use the other, so they are defined together and proved sound together (`both_sound`).
+- A const set to a whole number written out (`const int NONE = 7;`) is that number wherever it is read, so
+  the model writes it as a `lit`.
 - `Walk` is the walk in `Lower::block` and `Lower::stmt`: what an if learns in each branch, what is forgotten
   after a branch or a loop, what an if learns after it when one branch always exits and the other leaves what
   the condition reads as it was, and the loop-counter rule.
@@ -19,10 +25,7 @@ How the model follows the Rust, rule by rule:
 
 Not modeled: `|`, `^`, `<<` and `/`, which the random-program test in tests/proof_fuzz.rs covers against the
 real code; and casts between widths, long, uint, loads, calls, tees and `let`, which only unit tests cover.
-Two rules of `Known::span` are not modeled either, and only unit tests cover them: an if that gives a value,
-whose branches have no statements and whose condition sets nothing, works out each branch's value with what
-`learn_into` takes from the condition coming out that way (the `ite` rule of `Walk` below, for an expression);
-and a const set to a whole number written out has that value. Labeled blocks and `br` to one are not modeled either (the Rust forgets, at a block's end, everything learned
+Labeled blocks and `br` to one are not modeled either (the Rust forgets, at a block's end, everything learned
 inside it). `exit` stands for return and unreachable; `brk` and `cont` for break and continue of the loop
 around them. A check the Rust settles by trying every value (`T:try{k}`) rests on `span` being sound, proved
 here, and on that trial run. Calls are not modeled: a call's span is the range its function's result declares
@@ -131,6 +134,33 @@ def eval (σ : Env) : Expr → Option Word
 /-- What is known of each local: its span, if anything. -/
 def Facts := Nat → Option Span
 
+/-! The facts learned from conditions, used by `span` and `learn` below. -/
+
+def Cmp.negate : Cmp → Cmp
+  | .lt => .ge | .le => .gt | .gt => .le | .ge => .lt | .eq => .ne | .ne => .eq
+
+def Cmp.flip : Cmp → Cmp
+  | .lt => .gt | .le => .ge | .gt => .lt | .ge => .le | .eq => .eq | .ne => .ne
+
+def Facts.get (F : Facts) (n : Nat) : Span := (F n).getD full
+
+def Facts.set (F : Facts) (n : Nat) (s : Option Span) : Facts := fun m => if m = n then s else F m
+
+/-- `n op c` holds, for c anywhere in the span given (none: nothing known of it): narrow what n can be. -/
+def narrowBy (F : Facts) (n : Nat) (op : Cmp) : Option Span → Facts
+  | none => F
+  | some c =>
+    let r := F.get n
+    match op with
+    | .lt => F.set n (some (meet r ⟨r.lo, c.hi - 1⟩))
+    | .le => F.set n (some (meet r ⟨r.lo, c.hi⟩))
+    | .gt => F.set n (some (meet r ⟨c.lo + 1, r.hi⟩))
+    | .ge => F.set n (some (meet r ⟨c.lo, r.hi⟩))
+    | .eq => F.set n (some (meet r c))
+    | .ne => F
+
+mutual
+
 /-- `Known::span`: the values an expression can have, by each operator's rule; none says nothing. -/
 def span (F : Facts) : Expr → Option Span
   | .lit v => fit ⟨v, v⟩
@@ -177,9 +207,50 @@ def span (F : Facts) : Expr → Option Span
       | some x => if 0 ≤ x.lo then fit ⟨0, min x.hi (y.hi - 1)⟩ else fit ⟨0, y.hi - 1⟩
       | none => fit ⟨0, y.hi - 1⟩
   | .cmp .. | .ltu .. | .leu .. | .andAlso .. | .orElse .. | .not .. => fit ⟨0, 1⟩
-  | .ite _ a b => do
-      let x ← span F a; let y ← span F b
+  | .ite c a b => do
+      -- each branch knows how the condition came out
+      let x ← span (learn F c true) a; let y ← span (learn F c false) b
       fit ⟨min x.lo y.lo, max x.hi y.hi⟩
+
+/-- `learn_into`: what holds when condition `c` came out `h` (true: not 0). Defined with `span`, as each uses
+the other: a comparison narrows by the span of its other side, and an if's branches know their condition. -/
+def learn (F : Facts) : Expr → Bool → Facts
+  | .not x, h => learn F x (!h)
+  | .andAlso a b, true => learn (learn F a true) b true
+  | .orElse a b, false => learn (learn F a false) b false
+  | .cmp op a b, h =>
+      let op := if h then op else op.negate
+      -- `a op b` holds: narrow a when it is a local, then b (by what is then known of a)
+      let F1 := match a with
+        | .var n => narrowBy F n op (span F b)
+        | _ => F
+      match b with
+        | .var n => narrowBy F1 n op.flip (span F1 a)
+        | _ => F1
+  | .ltu (.var n) e, true =>
+      match span F e with
+      | some c => if 0 ≤ c.lo then F.set n (some (meet (F.get n) ⟨0, c.hi - 1⟩)) else F
+      | none => F
+  | .leu (.var n) e, true =>
+      match span F e with
+      | some c => if 0 ≤ c.lo then F.set n (some (meet (F.get n) ⟨0, c.hi⟩)) else F
+      | none => F
+  | _, _ => F
+end
+
+/-- `n op e` holds: narrow what n can be. -/
+def narrow (F : Facts) (n : Nat) (op : Cmp) (e : Expr) : Facts := narrowBy F n op (span F e)
+
+/-- `a op b` holds: when a is a local, narrow it. -/
+def narrowIf (F : Facts) (a : Expr) (op : Cmp) (b : Expr) : Facts :=
+  match a with
+  | .var n => narrow F n op b
+  | _ => F
+
+theorem learn_cmp (F : Facts) (op : Cmp) (a b : Expr) (h : Bool) :
+    learn F (.cmp op a b) h =
+      narrowIf (narrowIf F a (if h then op else op.negate) b) b (if h then op else op.negate).flip a := by
+  simp only [learn, narrowIf, narrow]
 
 /-- Every fact holds of the locals' values. -/
 def Sound (F : Facts) (σ : Env) : Prop := ∀ n s, F n = some s → s.has (σ n)
@@ -274,264 +345,8 @@ theorem ushr_toInt (x : Word) (k : Nat) (h0 : 0 < k) (h1 : k < 32) :
 theorem flag_has {s : Span} {b : Bool} (h : fit ⟨0, 1⟩ = some s) : s.has (flag b) := by
   obtain ⟨rfl, -, -⟩ := fit_eq h; exact flag_range b
 
-theorem span_sound {F : Facts} {σ : Env} (hF : Sound F σ) :
-    ∀ (e : Expr) (s : Span) (v : Word), span F e = some s → eval σ e = some v → s.has v := by
-  intro e
-  induction e with
-  | lit n =>
-    intro s v hs hv
-    simp only [span] at hs; simp only [eval] at hv
-    obtain ⟨rfl, h1, h2⟩ := fit_eq hs; cases hv
-    simp only [Span.has, BitVec.toInt_ofInt]; rw [bmod_id n h1 h2]; omega
-  | var n =>
-    intro s v hs hv
-    simp only [eval] at hv; cases hv
-    have r := toInt_range (σ n)
-    cases hFn : F n with
-    | none =>
-      simp only [span, hFn] at hs
-      split at hs
-      · cases hs
-      · obtain ⟨rfl, -, -⟩ := fit_eq hs; exact r
-    | some f =>
-      simp only [span, hFn] at hs
-      split at hs
-      · cases hs
-      · obtain ⟨rfl, -, -⟩ := fit_eq hs
-        have := hF n f hFn
-        simp only [Span.has, meet, full, lo32, hi32] at *
-        constructor <;> omega
-  | add a b iha ihb =>
-    intro s v hs hv
-    simp only [span, Option.bind_eq_bind, Option.bind_eq_some_iff] at hs
-    obtain ⟨x, hx, y, hy, hs⟩ := hs
-    simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
-    obtain ⟨xv, hxv, yv, hyv, rfl⟩ := hv
-    obtain ⟨rfl, h1, h2⟩ := fit_eq hs
-    have := iha x xv hx hxv; have := ihb y yv hy hyv
-    simp only [Span.has] at *
-    rw [BitVec.toInt_add, bmod_id _ (by omega) (by omega)]; omega
-  | sub a b iha ihb =>
-    intro s v hs hv
-    simp only [span, Option.bind_eq_bind, Option.bind_eq_some_iff] at hs
-    obtain ⟨x, hx, y, hy, hs⟩ := hs
-    simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
-    obtain ⟨xv, hxv, yv, hyv, rfl⟩ := hv
-    obtain ⟨rfl, h1, h2⟩ := fit_eq hs
-    have := iha x xv hx hxv; have := ihb y yv hy hyv
-    simp only [Span.has] at *
-    rw [BitVec.toInt_sub, bmod_id _ (by omega) (by omega)]; omega
-  | mul a b iha ihb =>
-    intro s v hs hv
-    simp only [span, Option.bind_eq_bind, Option.bind_eq_some_iff] at hs
-    obtain ⟨x, hx, y, hy, hs⟩ := hs
-    simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
-    obtain ⟨xv, hxv, yv, hyv, rfl⟩ := hv
-    obtain ⟨rfl, h1, h2⟩ := fit_eq hs
-    have hx' := iha x xv hx hxv; have hy' := ihb y yv hy hyv
-    simp only [Span.has] at *
-    have m := mul_between xv.toInt yv.toInt x.lo x.hi y.lo y.hi hx' hy'
-    rw [BitVec.toInt_mul, bmod_id _ (by omega) (by omega)]; omega
-  | neg a iha =>
-    intro s v hs hv
-    simp only [span, Option.bind_eq_bind, Option.bind_eq_some_iff] at hs
-    obtain ⟨x, hx, hs⟩ := hs
-    simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
-    obtain ⟨xv, hxv, rfl⟩ := hv
-    obtain ⟨rfl, h1, h2⟩ := fit_eq hs
-    have := iha x xv hx hxv
-    simp only [Span.has] at *
-    rw [BitVec.toInt_neg, bmod_id _ (by omega) (by omega)]; omega
-  | band a b iha ihb =>
-    intro s v hs hv
-    simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
-    obtain ⟨xv, hxv, yv, hyv, rfl⟩ := hv
-    have ax := and_le xv yv; have ay := and_le yv xv
-    rw [BitVec.and_comm] at ay
-    simp only [span] at hs
-    split at hs <;> rename_i hsa hsb
-    · rename_i x y
-      have := iha x xv hsa hxv; have := ihb y yv hsb hyv
-      simp only [Span.has] at *
-      split at hs
-      · obtain ⟨rfl, -, -⟩ := fit_eq hs; simp only [Span.has]
-        have := ax (by omega); have := ay (by omega); omega
-      · split at hs
-        · obtain ⟨rfl, -, -⟩ := fit_eq hs; simp only [Span.has]; have := ay (by omega); omega
-        · split at hs
-          · obtain ⟨rfl, -, -⟩ := fit_eq hs; simp only [Span.has]; have := ax (by omega); omega
-          · cases hs
-    · rename_i x
-      have := iha x xv hsa hxv; simp only [Span.has] at *
-      split at hs
-      · obtain ⟨rfl, -, -⟩ := fit_eq hs; simp only [Span.has]; have := ay (by omega); omega
-      · cases hs
-    · rename_i y
-      have := ihb y yv hsb hyv; simp only [Span.has] at *
-      split at hs
-      · obtain ⟨rfl, -, -⟩ := fit_eq hs; simp only [Span.has]; have := ax (by omega); omega
-      · cases hs
-    · cases hs
-  | rem a b iha ihb =>
-    intro s v hs hv
-    simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def] at hv
-    obtain ⟨xv, hxv, yv, hyv, hv⟩ := hv
-    split at hv
-    · cases hv
-    cases hv
-    simp only [span, Option.bind_eq_bind, Option.bind_eq_some_iff] at hs
-    obtain ⟨y, hy, hs⟩ := hs
-    have hy' := ihb y yv hy hyv
-    split at hs
-    · cases hs
-    rename_i hpos
-    simp only [Span.has] at hy'
-    have pos : 0 < yv.toInt := by omega
-    have l1 := Int.tmod_lt_of_pos xv.toInt pos
-    have l2 := Int.lt_tmod_of_pos xv.toInt pos
-    have r := toInt_range xv
-    simp only [Span.has, BitVec.toInt_srem]
-    split at hs
-    · rename_i x hx
-      have hx' := iha x xv hx hxv
-      simp only [Span.has] at hx'
-      split at hs
-      · obtain ⟨rfl, -, -⟩ := fit_eq hs
-        have := Int.tmod_nonneg yv.toInt (show 0 ≤ xv.toInt by omega)
-        have := tmod_le_self xv.toInt yv.toInt (by omega)
-        simp only [Int.min_def]; split <;> omega
-      · obtain ⟨rfl, -, -⟩ := fit_eq hs; simp only; omega
-    · obtain ⟨rfl, -, -⟩ := fit_eq hs; simp only; omega
-  | shrS a k iha =>
-    intro s v hs hv
-    simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
-    obtain ⟨xv, hxv, rfl⟩ := hv
-    simp only [span, Option.bind_eq_bind, Option.bind_eq_some_iff] at hs
-    obtain ⟨x, hx, hs⟩ := hs
-    split at hs
-    · rename_i hk
-      obtain ⟨rfl, -, -⟩ := fit_eq hs
-      have hx' := iha x xv hx hxv
-      simp only [Span.has, BitVec.toInt_sshiftRight, Nat.mod_eq_of_lt hk]
-      exact ⟨shr_mono _ _ k hx'.1, shr_mono _ _ k hx'.2⟩
-    · cases hs
-  | shrU a k iha =>
-    intro s v hs hv
-    simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
-    obtain ⟨xv, hxv, rfl⟩ := hv
-    simp only [span] at hs
-    split at hs
-    · rename_i hk
-      have pk : (0 : Int) < ((2 ^ k : Nat) : Int) := by have := Nat.two_pow_pos k; omega
-      have lt := BitVec.isLt xv
-      simp only [Span.has]; rw [ushr_toInt xv k hk.1 hk.2]
-      -- every value: from 0 to (2^32 - 1) >>> k
-      have top : ((xv.toNat : Int) / ((2 ^ k : Nat) : Int)) ≤ (2 ^ 32 - 1 : Int) >>> k := by
-        rw [Int.shiftRight_eq_div_pow]
-        exact Int.ediv_le_ediv pk (by have : ((2 : Nat) ^ 32 : Nat) = 4294967296 := by decide
-                                      rw [this] at lt; omega)
-      have bot : (0 : Int) ≤ (xv.toNat : Int) / ((2 ^ k : Nat) : Int) :=
-        Int.ediv_nonneg (by omega) (by omega)
-      split at hs
-      · rename_i x hx
-        have hx' := iha x xv hx hxv
-        simp only [Span.has] at hx'
-        split at hs
-        · obtain ⟨rfl, -, -⟩ := fit_eq hs
-          have e := toNat_of_nonneg xv (by omega)
-          rw [e]
-          constructor
-          · show x.lo >>> k ≤ _; rw [Int.shiftRight_eq_div_pow]; exact Int.ediv_le_ediv pk hx'.1
-          · show _ ≤ x.hi >>> k; rw [Int.shiftRight_eq_div_pow]; exact Int.ediv_le_ediv pk hx'.2
-        · obtain ⟨rfl, -, -⟩ := fit_eq hs; exact ⟨bot, top⟩
-      · obtain ⟨rfl, -, -⟩ := fit_eq hs; exact ⟨bot, top⟩
-    · cases hs
-  | remU a b iha ihb =>
-    intro s v hs hv
-    simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def] at hv
-    obtain ⟨xv, hxv, yv, hyv, hv⟩ := hv
-    split at hv
-    · cases hv
-    cases hv
-    simp only [span, Option.bind_eq_bind, Option.bind_eq_some_iff] at hs
-    obtain ⟨y, hy, hs⟩ := hs
-    have hy' := ihb y yv hy hyv
-    split at hs
-    · cases hs
-    simp only [Span.has] at hy'
-    have ey := toNat_of_nonneg yv (by omega)
-    have r1 := Int.emod_nonneg (xv.toNat : Int) (b := (yv.toNat : Int)) (by omega)
-    have r2 := Int.emod_lt_of_pos (xv.toNat : Int) (b := (yv.toNat : Int)) (by omega)
-    have r3 : ((xv.toNat : Int) % (yv.toNat : Int)) ≤ xv.toNat := by
-      rw [← Int.natCast_emod]; exact Int.ofNat_le.mpr (Nat.mod_le _ _)
-    simp only [Span.has, BitVec.toInt_umod]
-    rw [bmod_id _ (by simp only [lo32]; omega) (by simp only [hi32] at *; have := toInt_range yv; simp only [hi32] at this; omega)]
-    split at hs
-    · rename_i x hx
-      have hx' := iha x xv hx hxv
-      simp only [Span.has] at hx'
-      split at hs
-      · obtain ⟨rfl, -, -⟩ := fit_eq hs
-        have ex := toNat_of_nonneg xv (by omega)
-        simp only [Int.min_def]; split <;> omega
-      · obtain ⟨rfl, -, -⟩ := fit_eq hs; simp only; omega
-    · obtain ⟨rfl, -, -⟩ := fit_eq hs; simp only; omega
-  | cmp op a b =>
-    intro s v hs hv
-    simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
-    obtain ⟨_, _, _, _, rfl⟩ := hv
-    exact flag_has hs
-  | ltu a b =>
-    intro s v hs hv
-    simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
-    obtain ⟨_, _, _, _, rfl⟩ := hv
-    exact flag_has hs
-  | leu a b =>
-    intro s v hs hv
-    simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
-    obtain ⟨_, _, _, _, rfl⟩ := hv
-    exact flag_has hs
-  | not a =>
-    intro s v hs hv
-    simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
-    obtain ⟨_, _, rfl⟩ := hv
-    exact flag_has hs
-  | andAlso a b =>
-    intro s v hs hv
-    simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff] at hv
-    obtain ⟨x, _, hv⟩ := hv
-    split at hv
-    · cases hv; exact flag_has (b := false) hs
-    · simp only [Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
-      obtain ⟨_, _, rfl⟩ := hv; exact flag_has hs
-  | orElse a b =>
-    intro s v hs hv
-    simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff] at hv
-    obtain ⟨x, _, hv⟩ := hv
-    split at hv
-    · cases hv; exact flag_has (b := true) hs
-    · simp only [Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
-      obtain ⟨_, _, rfl⟩ := hv; exact flag_has hs
-  | ite c a b _ iha ihb =>
-    intro s v hs hv
-    simp only [span, Option.bind_eq_bind, Option.bind_eq_some_iff] at hs
-    obtain ⟨x, hx, y, hy, hs⟩ := hs
-    obtain ⟨rfl, -, -⟩ := fit_eq hs
-    simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff] at hv
-    obtain ⟨_, _, hv⟩ := hv
-    split at hv
-    · have := iha x v hx hv; simp only [Span.has] at *
-      simp only [Int.min_def, Int.max_def]; constructor <;> split <;> omega
-    · have := ihb y v hy hv; simp only [Span.has] at *
-      simp only [Int.min_def, Int.max_def]; constructor <;> split <;> omega
-
 /-! ## What a condition teaches (`Lower::learn`, `Lower::narrow`) -/
 
-def Cmp.negate : Cmp → Cmp
-  | .lt => .ge | .le => .gt | .gt => .le | .ge => .lt | .eq => .ne | .ne => .eq
-
-def Cmp.flip : Cmp → Cmp
-  | .lt => .gt | .le => .ge | .gt => .lt | .ge => .le | .eq => .eq | .ne => .ne
 
 /-- What a comparison says about two ints. -/
 def Cmp.rel : Cmp → Int → Int → Prop
@@ -549,47 +364,7 @@ theorem Cmp.test_false (op : Cmp) (x y : Word) : op.test x y = false ↔ op.nega
 theorem Cmp.rel_flip (op : Cmp) (x y : Int) : op.flip.rel y x ↔ op.rel x y := by
   cases op <;> simp only [Cmp.flip, Cmp.rel] <;> omega
 
-def Facts.get (F : Facts) (n : Nat) : Span := (F n).getD full
 
-def Facts.set (F : Facts) (n : Nat) (s : Option Span) : Facts := fun m => if m = n then s else F m
-
-/-- `n op e` holds: narrow what n can be. -/
-def narrow (F : Facts) (n : Nat) (op : Cmp) (e : Expr) : Facts :=
-  match span F e with
-  | none => F
-  | some c =>
-    let r := F.get n
-    match op with
-    | .lt => F.set n (some (meet r ⟨r.lo, c.hi - 1⟩))
-    | .le => F.set n (some (meet r ⟨r.lo, c.hi⟩))
-    | .gt => F.set n (some (meet r ⟨c.lo + 1, r.hi⟩))
-    | .ge => F.set n (some (meet r ⟨c.lo, r.hi⟩))
-    | .eq => F.set n (some (meet r c))
-    | .ne => F
-
-/-- `a op b` holds: when a is a local, narrow it. -/
-def narrowIf (F : Facts) (a : Expr) (op : Cmp) (b : Expr) : Facts :=
-  match a with
-  | .var n => narrow F n op b
-  | _ => F
-
-/-- What holds when condition `c` came out `h` (true: not 0). -/
-def learn (F : Facts) : Expr → Bool → Facts
-  | .not x, h => learn F x (!h)
-  | .andAlso a b, true => learn (learn F a true) b true
-  | .orElse a b, false => learn (learn F a false) b false
-  | .cmp op a b, h =>
-      let op := if h then op else op.negate
-      narrowIf (narrowIf F a op b) b op.flip a
-  | .ltu (.var n) e, true =>
-      match span F e with
-      | some c => if 0 ≤ c.lo then F.set n (some (meet (F.get n) ⟨0, c.hi - 1⟩)) else F
-      | none => F
-  | .leu (.var n) e, true =>
-      match span F e with
-      | some c => if 0 ≤ c.lo then F.set n (some (meet (F.get n) ⟨0, c.hi⟩)) else F
-      | none => F
-  | _, _ => F
 
 def truth (v : Word) : Bool := v != 0#32
 
@@ -608,12 +383,14 @@ theorem set_sound {F : Facts} {σ : Env} {n : Nat} {s : Span} (hF : Sound F σ) 
   · exact hF m t ht
 
 theorem narrow_sound {F : Facts} {σ : Env} (hF : Sound F σ) (n : Nat) (op : Cmp) (e : Expr) (y : Word)
-    (he : eval σ e = some y) (hr : op.rel (σ n).toInt y.toInt) : Sound (narrow F n op e) σ := by
+    (he : eval σ e = some y) (hr : op.rel (σ n).toInt y.toInt)
+    (hsp : ∀ s v, span F e = some s → eval σ e = some v → s.has v) : Sound (narrow F n op e) σ := by
   unfold narrow
   cases hc : span F e with
   | none => exact hF
   | some c =>
-    have hy := span_sound hF e c y hc he
+    simp only [narrowBy]
+    have hy := hsp c y hc he
     have hg := get_has hF n
     simp only [Span.has] at hy hg
     cases op <;> simp only [Cmp.rel] at hr
@@ -622,142 +399,464 @@ theorem narrow_sound {F : Facts} {σ : Env} (hF : Sound F σ) (n : Nat) (op : Cm
       | (apply set_sound hF; simp only [Span.has, meet]; constructor <;> omega)
 
 theorem narrowIf_sound {F : Facts} {σ : Env} (hF : Sound F σ) (a : Expr) (op : Cmp) (b : Expr) (x y : Word)
-    (ha : eval σ a = some x) (hb : eval σ b = some y) (hr : op.rel x.toInt y.toInt) :
+    (ha : eval σ a = some x) (hb : eval σ b = some y) (hr : op.rel x.toInt y.toInt)
+    (hsp : ∀ s v, span F b = some s → eval σ b = some v → s.has v) :
     Sound (narrowIf F a op b) σ := by
   unfold narrowIf
   cases a with
   | var n =>
     simp only [eval, Option.some.injEq] at ha; subst ha
-    exact narrow_sound hF n op b y hb hr
+    exact narrow_sound hF n op b y hb hr hsp
   | _ => exact hF
 
 theorem flag_truth (b : Bool) : truth (flag b) = b := by cases b <;> decide
 
+/-! ## Spans and what conditions teach are sound
+
+`span` and `learn` are defined together, so their soundness is proved together, by induction on the expression.
+-/
+
+theorem both_sound {σ : Env} : ∀ e : Expr,
+    (∀ F, Sound F σ → ∀ s v, span F e = some s → eval σ e = some v → s.has v) ∧
+    (∀ F v, Sound F σ → eval σ e = some v → Sound (learn F e (truth v)) σ) := by
+  intro e
+  induction e with
+  | lit n =>
+    constructor
+    · intro F hF
+      intro s v hs hv
+      simp only [span] at hs; simp only [eval] at hv
+      obtain ⟨rfl, h1, h2⟩ := fit_eq hs; cases hv
+      simp only [Span.has, BitVec.toInt_ofInt]; rw [bmod_id n h1 h2]; omega
+    · intro F v hF _; simp only [learn]; exact hF
+  | var n =>
+    constructor
+    · intro F hF
+      intro s v hs hv
+      simp only [eval] at hv; cases hv
+      have r := toInt_range (σ n)
+      cases hFn : F n with
+      | none =>
+        simp only [span, hFn] at hs
+        split at hs
+        · cases hs
+        · obtain ⟨rfl, -, -⟩ := fit_eq hs; exact r
+      | some f =>
+        simp only [span, hFn] at hs
+        split at hs
+        · cases hs
+        · obtain ⟨rfl, -, -⟩ := fit_eq hs
+          have := hF n f hFn
+          simp only [Span.has, meet, full, lo32, hi32] at *
+          constructor <;> omega
+    · intro F v hF _; simp only [learn]; exact hF
+  | add a b iha' ihb' =>
+    constructor
+    · intro F hF
+      have iha := iha'.1 F hF; have ihb := ihb'.1 F hF
+      intro s v hs hv
+      simp only [span, Option.bind_eq_bind, Option.bind_eq_some_iff] at hs
+      obtain ⟨x, hx, y, hy, hs⟩ := hs
+      simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
+      obtain ⟨xv, hxv, yv, hyv, rfl⟩ := hv
+      obtain ⟨rfl, h1, h2⟩ := fit_eq hs
+      have := iha x xv hx hxv; have := ihb y yv hy hyv
+      simp only [Span.has] at *
+      rw [BitVec.toInt_add, bmod_id _ (by omega) (by omega)]; omega
+    · intro F v hF _; simp only [learn]; exact hF
+  | sub a b iha' ihb' =>
+    constructor
+    · intro F hF
+      have iha := iha'.1 F hF; have ihb := ihb'.1 F hF
+      intro s v hs hv
+      simp only [span, Option.bind_eq_bind, Option.bind_eq_some_iff] at hs
+      obtain ⟨x, hx, y, hy, hs⟩ := hs
+      simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
+      obtain ⟨xv, hxv, yv, hyv, rfl⟩ := hv
+      obtain ⟨rfl, h1, h2⟩ := fit_eq hs
+      have := iha x xv hx hxv; have := ihb y yv hy hyv
+      simp only [Span.has] at *
+      rw [BitVec.toInt_sub, bmod_id _ (by omega) (by omega)]; omega
+    · intro F v hF _; simp only [learn]; exact hF
+  | mul a b iha' ihb' =>
+    constructor
+    · intro F hF
+      have iha := iha'.1 F hF; have ihb := ihb'.1 F hF
+      intro s v hs hv
+      simp only [span, Option.bind_eq_bind, Option.bind_eq_some_iff] at hs
+      obtain ⟨x, hx, y, hy, hs⟩ := hs
+      simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
+      obtain ⟨xv, hxv, yv, hyv, rfl⟩ := hv
+      obtain ⟨rfl, h1, h2⟩ := fit_eq hs
+      have hx' := iha x xv hx hxv; have hy' := ihb y yv hy hyv
+      simp only [Span.has] at *
+      have m := mul_between xv.toInt yv.toInt x.lo x.hi y.lo y.hi hx' hy'
+      rw [BitVec.toInt_mul, bmod_id _ (by omega) (by omega)]; omega
+    · intro F v hF _; simp only [learn]; exact hF
+  | neg a iha' =>
+    constructor
+    · intro F hF
+      have iha := iha'.1 F hF
+      intro s v hs hv
+      simp only [span, Option.bind_eq_bind, Option.bind_eq_some_iff] at hs
+      obtain ⟨x, hx, hs⟩ := hs
+      simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
+      obtain ⟨xv, hxv, rfl⟩ := hv
+      obtain ⟨rfl, h1, h2⟩ := fit_eq hs
+      have := iha x xv hx hxv
+      simp only [Span.has] at *
+      rw [BitVec.toInt_neg, bmod_id _ (by omega) (by omega)]; omega
+    · intro F v hF _; simp only [learn]; exact hF
+  | band a b iha' ihb' =>
+    constructor
+    · intro F hF
+      have iha := iha'.1 F hF; have ihb := ihb'.1 F hF
+      intro s v hs hv
+      simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
+      obtain ⟨xv, hxv, yv, hyv, rfl⟩ := hv
+      have ax := and_le xv yv; have ay := and_le yv xv
+      rw [BitVec.and_comm] at ay
+      simp only [span] at hs
+      split at hs <;> rename_i hsa hsb
+      · rename_i x y
+        have := iha x xv hsa hxv; have := ihb y yv hsb hyv
+        simp only [Span.has] at *
+        split at hs
+        · obtain ⟨rfl, -, -⟩ := fit_eq hs; simp only [Span.has]
+          have := ax (by omega); have := ay (by omega); omega
+        · split at hs
+          · obtain ⟨rfl, -, -⟩ := fit_eq hs; simp only [Span.has]; have := ay (by omega); omega
+          · split at hs
+            · obtain ⟨rfl, -, -⟩ := fit_eq hs; simp only [Span.has]; have := ax (by omega); omega
+            · cases hs
+      · rename_i x
+        have := iha x xv hsa hxv; simp only [Span.has] at *
+        split at hs
+        · obtain ⟨rfl, -, -⟩ := fit_eq hs; simp only [Span.has]; have := ay (by omega); omega
+        · cases hs
+      · rename_i y
+        have := ihb y yv hsb hyv; simp only [Span.has] at *
+        split at hs
+        · obtain ⟨rfl, -, -⟩ := fit_eq hs; simp only [Span.has]; have := ax (by omega); omega
+        · cases hs
+      · cases hs
+    · intro F v hF _; simp only [learn]; exact hF
+  | rem a b iha' ihb' =>
+    constructor
+    · intro F hF
+      have iha := iha'.1 F hF; have ihb := ihb'.1 F hF
+      intro s v hs hv
+      simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def] at hv
+      obtain ⟨xv, hxv, yv, hyv, hv⟩ := hv
+      split at hv
+      · cases hv
+      cases hv
+      simp only [span, Option.bind_eq_bind, Option.bind_eq_some_iff] at hs
+      obtain ⟨y, hy, hs⟩ := hs
+      have hy' := ihb y yv hy hyv
+      split at hs
+      · cases hs
+      rename_i hpos
+      simp only [Span.has] at hy'
+      have pos : 0 < yv.toInt := by omega
+      have l1 := Int.tmod_lt_of_pos xv.toInt pos
+      have l2 := Int.lt_tmod_of_pos xv.toInt pos
+      have r := toInt_range xv
+      simp only [Span.has, BitVec.toInt_srem]
+      split at hs
+      · rename_i x hx
+        have hx' := iha x xv hx hxv
+        simp only [Span.has] at hx'
+        split at hs
+        · obtain ⟨rfl, -, -⟩ := fit_eq hs
+          have := Int.tmod_nonneg yv.toInt (show 0 ≤ xv.toInt by omega)
+          have := tmod_le_self xv.toInt yv.toInt (by omega)
+          simp only [Int.min_def]; split <;> omega
+        · obtain ⟨rfl, -, -⟩ := fit_eq hs; simp only; omega
+      · obtain ⟨rfl, -, -⟩ := fit_eq hs; simp only; omega
+    · intro F v hF _; simp only [learn]; exact hF
+  | shrS a k iha' =>
+    constructor
+    · intro F hF
+      have iha := iha'.1 F hF
+      intro s v hs hv
+      simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
+      obtain ⟨xv, hxv, rfl⟩ := hv
+      simp only [span, Option.bind_eq_bind, Option.bind_eq_some_iff] at hs
+      obtain ⟨x, hx, hs⟩ := hs
+      split at hs
+      · rename_i hk
+        obtain ⟨rfl, -, -⟩ := fit_eq hs
+        have hx' := iha x xv hx hxv
+        simp only [Span.has, BitVec.toInt_sshiftRight, Nat.mod_eq_of_lt hk]
+        exact ⟨shr_mono _ _ k hx'.1, shr_mono _ _ k hx'.2⟩
+      · cases hs
+    · intro F v hF _; simp only [learn]; exact hF
+  | shrU a k iha' =>
+    constructor
+    · intro F hF
+      have iha := iha'.1 F hF
+      intro s v hs hv
+      simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
+      obtain ⟨xv, hxv, rfl⟩ := hv
+      simp only [span] at hs
+      split at hs
+      · rename_i hk
+        have pk : (0 : Int) < ((2 ^ k : Nat) : Int) := by have := Nat.two_pow_pos k; omega
+        have lt := BitVec.isLt xv
+        simp only [Span.has]; rw [ushr_toInt xv k hk.1 hk.2]
+        -- every value: from 0 to (2^32 - 1) >>> k
+        have top : ((xv.toNat : Int) / ((2 ^ k : Nat) : Int)) ≤ (2 ^ 32 - 1 : Int) >>> k := by
+          rw [Int.shiftRight_eq_div_pow]
+          exact Int.ediv_le_ediv pk (by have : ((2 : Nat) ^ 32 : Nat) = 4294967296 := by decide
+                                        rw [this] at lt; omega)
+        have bot : (0 : Int) ≤ (xv.toNat : Int) / ((2 ^ k : Nat) : Int) :=
+          Int.ediv_nonneg (by omega) (by omega)
+        split at hs
+        · rename_i x hx
+          have hx' := iha x xv hx hxv
+          simp only [Span.has] at hx'
+          split at hs
+          · obtain ⟨rfl, -, -⟩ := fit_eq hs
+            have e := toNat_of_nonneg xv (by omega)
+            rw [e]
+            constructor
+            · show x.lo >>> k ≤ _; rw [Int.shiftRight_eq_div_pow]; exact Int.ediv_le_ediv pk hx'.1
+            · show _ ≤ x.hi >>> k; rw [Int.shiftRight_eq_div_pow]; exact Int.ediv_le_ediv pk hx'.2
+          · obtain ⟨rfl, -, -⟩ := fit_eq hs; exact ⟨bot, top⟩
+        · obtain ⟨rfl, -, -⟩ := fit_eq hs; exact ⟨bot, top⟩
+      · cases hs
+    · intro F v hF _; simp only [learn]; exact hF
+  | remU a b iha' ihb' =>
+    constructor
+    · intro F hF
+      have iha := iha'.1 F hF; have ihb := ihb'.1 F hF
+      intro s v hs hv
+      simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def] at hv
+      obtain ⟨xv, hxv, yv, hyv, hv⟩ := hv
+      split at hv
+      · cases hv
+      cases hv
+      simp only [span, Option.bind_eq_bind, Option.bind_eq_some_iff] at hs
+      obtain ⟨y, hy, hs⟩ := hs
+      have hy' := ihb y yv hy hyv
+      split at hs
+      · cases hs
+      simp only [Span.has] at hy'
+      have ey := toNat_of_nonneg yv (by omega)
+      have r1 := Int.emod_nonneg (xv.toNat : Int) (b := (yv.toNat : Int)) (by omega)
+      have r2 := Int.emod_lt_of_pos (xv.toNat : Int) (b := (yv.toNat : Int)) (by omega)
+      have r3 : ((xv.toNat : Int) % (yv.toNat : Int)) ≤ xv.toNat := by
+        rw [← Int.natCast_emod]; exact Int.ofNat_le.mpr (Nat.mod_le _ _)
+      simp only [Span.has, BitVec.toInt_umod]
+      rw [bmod_id _ (by simp only [lo32]; omega) (by simp only [hi32] at *; have := toInt_range yv; simp only [hi32] at this; omega)]
+      split at hs
+      · rename_i x hx
+        have hx' := iha x xv hx hxv
+        simp only [Span.has] at hx'
+        split at hs
+        · obtain ⟨rfl, -, -⟩ := fit_eq hs
+          have ex := toNat_of_nonneg xv (by omega)
+          simp only [Int.min_def]; split <;> omega
+        · obtain ⟨rfl, -, -⟩ := fit_eq hs; simp only; omega
+      · obtain ⟨rfl, -, -⟩ := fit_eq hs; simp only; omega
+    · intro F v hF _; simp only [learn]; exact hF
+  | cmp op a b iha' ihb' =>
+    constructor
+    · intro F hF
+      have iha := iha'.1 F hF; have ihb := ihb'.1 F hF
+      intro s v hs hv
+      simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
+      obtain ⟨_, _, _, _, rfl⟩ := hv
+      exact flag_has hs
+    · intro F v hF hv
+      simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
+      obtain ⟨xv, hxv, yv, hyv, rfl⟩ := hv
+      rw [flag_truth]
+      -- the comparison that holds, as ints
+      have hrel : (if op.test xv yv then op else op.negate).rel xv.toInt yv.toInt := by
+        cases ht : op.test xv yv
+        · simpa using (op.test_false xv yv).mp ht
+        · simpa using (op.test_iff xv yv).mp ht
+      rw [learn_cmp]
+      generalize (if op.test xv yv then op else op.negate) = op' at hrel ⊢
+      have s1 := narrowIf_sound hF a op' b xv yv hxv hyv hrel (ihb'.1 F hF)
+      exact narrowIf_sound s1 b op'.flip a yv xv hyv hxv ((op'.rel_flip _ _).mpr hrel) (iha'.1 _ s1)
+  | ltu a b iha' ihb' =>
+    constructor
+    · intro F hF
+      have iha := iha'.1 F hF; have ihb := ihb'.1 F hF
+      intro s v hs hv
+      simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
+      obtain ⟨_, _, _, _, rfl⟩ := hv
+      exact flag_has hs
+    · intro F v hF hv
+      simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
+      obtain ⟨xv, hxv, yv, hyv, rfl⟩ := hv
+      rw [flag_truth]
+      cases hl : xv.ult yv
+      · cases a <;> simp only [learn] <;> exact hF
+      · cases a with
+        | var n =>
+          simp only [eval, Option.some.injEq] at hxv; subst hxv
+          simp only [learn]
+          cases hc : span F b with
+          | none => exact hF
+          | some c =>
+            simp only
+            split
+            · rename_i h0
+              have hy := ihb'.1 F hF c yv hc hyv
+              simp only [Span.has] at hy
+              have lt : (σ n).toNat < yv.toNat := by simpa [BitVec.ult_iff_lt, BitVec.lt_def] using hl
+              have ey := toNat_of_nonneg yv (by omega)
+              have ry := toInt_range yv
+              simp only [lo32, hi32] at ry
+              have ex : (σ n).toInt = ((σ n).toNat : Int) := by
+                rw [BitVec.toInt_eq_toNat_cond]; split <;> omega
+              apply set_sound hF
+              have hg := get_has hF n
+              simp only [Span.has, meet] at hg ⊢; constructor <;> omega
+            · exact hF
+        | _ => simp only [learn]; exact hF
+  | leu a b iha' ihb' =>
+    constructor
+    · intro F hF
+      have iha := iha'.1 F hF; have ihb := ihb'.1 F hF
+      intro s v hs hv
+      simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
+      obtain ⟨_, _, _, _, rfl⟩ := hv
+      exact flag_has hs
+    · intro F v hF hv
+      simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
+      obtain ⟨xv, hxv, yv, hyv, rfl⟩ := hv
+      rw [flag_truth]
+      cases hl : xv.ule yv
+      · cases a <;> simp only [learn] <;> exact hF
+      · cases a with
+        | var n =>
+          simp only [eval, Option.some.injEq] at hxv; subst hxv
+          simp only [learn]
+          cases hc : span F b with
+          | none => exact hF
+          | some c =>
+            simp only
+            split
+            · rename_i h0
+              have hy := ihb'.1 F hF c yv hc hyv
+              simp only [Span.has] at hy
+              have le : (σ n).toNat ≤ yv.toNat := by simpa [BitVec.ule_iff_le, BitVec.le_def] using hl
+              have ey := toNat_of_nonneg yv (by omega)
+              have ry := toInt_range yv
+              simp only [lo32, hi32] at ry
+              have ex : (σ n).toInt = ((σ n).toNat : Int) := by
+                rw [BitVec.toInt_eq_toNat_cond]; split <;> omega
+              apply set_sound hF
+              have hg := get_has hF n
+              simp only [Span.has, meet] at hg ⊢; constructor <;> omega
+            · exact hF
+        | _ => simp only [learn]; exact hF
+  | not a iha' =>
+    constructor
+    · intro F hF
+      have iha := iha'.1 F hF
+      intro s v hs hv
+      simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
+      obtain ⟨_, _, rfl⟩ := hv
+      exact flag_has hs
+    · intro F v hF hv
+      simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
+      obtain ⟨xv, hxv, rfl⟩ := hv
+      have := iha'.2 F xv hF hxv
+      simp only [learn, flag_truth]
+      have e : (!(truth xv)) = (xv == 0#32) := by simp only [truth, bne, Bool.not_not]
+      rw [← e]; simpa using this
+  | andAlso a b iha' ihb' =>
+    constructor
+    · intro F hF
+      have iha := iha'.1 F hF; have ihb := ihb'.1 F hF
+      intro s v hs hv
+      simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff] at hv
+      obtain ⟨x, _, hv⟩ := hv
+      split at hv
+      · cases hv; exact flag_has (b := false) hs
+      · simp only [Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
+        obtain ⟨_, _, rfl⟩ := hv; exact flag_has hs
+    · intro F v hF hv
+      simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff] at hv
+      obtain ⟨xv, hxv, hv⟩ := hv
+      split at hv
+      · cases hv; simp only [truth]; exact hF
+      · rename_i hx0
+        simp only [Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
+        obtain ⟨yv, hyv, rfl⟩ := hv
+        rw [flag_truth]
+        cases hy : (yv != 0#32)
+        · exact hF
+        · simp only [learn]
+          have hta : truth xv = true := by simp [truth, hx0]
+          have htb : truth yv = true := by simpa [truth] using hy
+          have s1 := iha'.2 F xv hF hxv; rw [hta] at s1
+          have s2 := ihb'.2 _ yv s1 hyv; rw [htb] at s2
+          exact s2
+  | orElse a b iha' ihb' =>
+    constructor
+    · intro F hF
+      have iha := iha'.1 F hF; have ihb := ihb'.1 F hF
+      intro s v hs hv
+      simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff] at hv
+      obtain ⟨x, _, hv⟩ := hv
+      split at hv
+      · cases hv; exact flag_has (b := true) hs
+      · simp only [Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
+        obtain ⟨_, _, rfl⟩ := hv; exact flag_has hs
+    · intro F v hF hv
+      simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff] at hv
+      obtain ⟨xv, hxv, hv⟩ := hv
+      split at hv
+      · cases hv; exact hF
+      · rename_i hx0
+        simp only [Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
+        obtain ⟨yv, hyv, rfl⟩ := hv
+        rw [flag_truth]
+        cases hy : (yv != 0#32)
+        · simp only [learn]
+          have hta : truth xv = false := by simp [truth]; simpa using hx0
+          have htb : truth yv = false := by simpa [truth] using hy
+          have s1 := iha'.2 F xv hF hxv; rw [hta] at s1
+          have s2 := ihb'.2 _ yv s1 hyv; rw [htb] at s2
+          exact s2
+        · exact hF
+  | ite c a b ihc' iha' ihb' =>
+    constructor
+    · intro F hF
+      intro s v hs hv
+      simp only [span, Option.bind_eq_bind, Option.bind_eq_some_iff] at hs
+      obtain ⟨x, hx, y, hy, hs⟩ := hs
+      obtain ⟨rfl, -, -⟩ := fit_eq hs
+      simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff] at hv
+      obtain ⟨cv, hcv, hv⟩ := hv
+      have hl := ihc'.2 F cv hF hcv
+      split at hv
+      · rename_i h0
+        have ht : truth cv = true := by simp [truth, h0]
+        rw [ht] at hl
+        have := iha'.1 _ hl x v hx hv; simp only [Span.has] at *
+        simp only [Int.min_def, Int.max_def]; constructor <;> split <;> omega
+      · rename_i h0
+        have ht : truth cv = false := by simp [truth]; simpa using h0
+        rw [ht] at hl
+        have := ihb'.1 _ hl y v hy hv; simp only [Span.has] at *
+        simp only [Int.min_def, Int.max_def]; constructor <;> split <;> omega
+    · intro F v hF _; simp only [learn]; exact hF
+
+theorem span_sound {F : Facts} {σ : Env} (hF : Sound F σ) :
+    ∀ (e : Expr) (s : Span) (v : Word), span F e = some s → eval σ e = some v → s.has v :=
+  fun e => (both_sound e).1 F hF
+
 theorem learn_sound {σ : Env} :
-    ∀ (c : Expr) (F : Facts) (v : Word), Sound F σ → eval σ c = some v → Sound (learn F c (truth v)) σ := by
-  intro c
-  induction c with
-  | not x ih =>
-    intro F v hF hv
-    simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
-    obtain ⟨xv, hxv, rfl⟩ := hv
-    have := ih F xv hF hxv
-    simp only [learn, flag_truth]
-    have e : (!(truth xv)) = (xv == 0#32) := by simp only [truth, bne, Bool.not_not]
-    rw [← e]; simpa using this
-  | andAlso a b iha ihb =>
-    intro F v hF hv
-    simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff] at hv
-    obtain ⟨xv, hxv, hv⟩ := hv
-    split at hv
-    · cases hv; simp only [truth]; exact hF
-    · rename_i hx0
-      simp only [Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
-      obtain ⟨yv, hyv, rfl⟩ := hv
-      rw [flag_truth]
-      cases hy : (yv != 0#32)
-      · exact hF
-      · simp only [learn]
-        have hta : truth xv = true := by simp [truth, hx0]
-        have htb : truth yv = true := by simpa [truth] using hy
-        have s1 := iha F xv hF hxv; rw [hta] at s1
-        have s2 := ihb _ yv s1 hyv; rw [htb] at s2
-        exact s2
-  | orElse a b iha ihb =>
-    intro F v hF hv
-    simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff] at hv
-    obtain ⟨xv, hxv, hv⟩ := hv
-    split at hv
-    · cases hv; exact hF
-    · rename_i hx0
-      simp only [Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
-      obtain ⟨yv, hyv, rfl⟩ := hv
-      rw [flag_truth]
-      cases hy : (yv != 0#32)
-      · simp only [learn]
-        have hta : truth xv = false := by simp [truth]; simpa using hx0
-        have htb : truth yv = false := by simpa [truth] using hy
-        have s1 := iha F xv hF hxv; rw [hta] at s1
-        have s2 := ihb _ yv s1 hyv; rw [htb] at s2
-        exact s2
-      · exact hF
-  | cmp op a b iha ihb =>
-    intro F v hF hv
-    simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
-    obtain ⟨xv, hxv, yv, hyv, rfl⟩ := hv
-    rw [flag_truth]
-    -- the comparison that holds, as ints
-    have hrel : (if op.test xv yv then op else op.negate).rel xv.toInt yv.toInt := by
-      cases ht : op.test xv yv
-      · simpa using (op.test_false xv yv).mp ht
-      · simpa using (op.test_iff xv yv).mp ht
-    simp only [learn]
-    generalize (if op.test xv yv then op else op.negate) = op' at hrel ⊢
-    have s1 := narrowIf_sound hF a op' b xv yv hxv hyv hrel
-    exact narrowIf_sound s1 b op'.flip a yv xv hyv hxv ((op'.rel_flip _ _).mpr hrel)
-  | ltu a b iha ihb =>
-    intro F v hF hv
-    simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
-    obtain ⟨xv, hxv, yv, hyv, rfl⟩ := hv
-    rw [flag_truth]
-    cases hl : xv.ult yv
-    · cases a <;> simp only [learn] <;> exact hF
-    · cases a with
-      | var n =>
-        simp only [eval, Option.some.injEq] at hxv; subst hxv
-        simp only [learn]
-        cases hc : span F b with
-        | none => exact hF
-        | some c =>
-          simp only
-          split
-          · rename_i h0
-            have hy := span_sound hF b c yv hc hyv
-            simp only [Span.has] at hy
-            have lt : (σ n).toNat < yv.toNat := by simpa [BitVec.ult_iff_lt, BitVec.lt_def] using hl
-            have ey := toNat_of_nonneg yv (by omega)
-            have ry := toInt_range yv
-            simp only [lo32, hi32] at ry
-            have ex : (σ n).toInt = ((σ n).toNat : Int) := by
-              rw [BitVec.toInt_eq_toNat_cond]; split <;> omega
-            apply set_sound hF
-            have hg := get_has hF n
-            simp only [Span.has, meet] at hg ⊢; constructor <;> omega
-          · exact hF
-      | _ => simp only [learn]; exact hF
-  | leu a b iha ihb =>
-    intro F v hF hv
-    simp only [eval, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at hv
-    obtain ⟨xv, hxv, yv, hyv, rfl⟩ := hv
-    rw [flag_truth]
-    cases hl : xv.ule yv
-    · cases a <;> simp only [learn] <;> exact hF
-    · cases a with
-      | var n =>
-        simp only [eval, Option.some.injEq] at hxv; subst hxv
-        simp only [learn]
-        cases hc : span F b with
-        | none => exact hF
-        | some c =>
-          simp only
-          split
-          · rename_i h0
-            have hy := span_sound hF b c yv hc hyv
-            simp only [Span.has] at hy
-            have le : (σ n).toNat ≤ yv.toNat := by simpa [BitVec.ule_iff_le, BitVec.le_def] using hl
-            have ey := toNat_of_nonneg yv (by omega)
-            have ry := toInt_range yv
-            simp only [lo32, hi32] at ry
-            have ex : (σ n).toInt = ((σ n).toNat : Int) := by
-              rw [BitVec.toInt_eq_toNat_cond]; split <;> omega
-            apply set_sound hF
-            have hg := get_has hF n
-            simp only [Span.has, meet] at hg ⊢; constructor <;> omega
-          · exact hF
-      | _ => simp only [learn]; exact hF
-  | _ =>
-    intro F v hF _
-    simp only [learn]; exact hF
+    ∀ (c : Expr) (F : Facts) (v : Word), Sound F σ → eval σ c = some v → Sound (learn F c (truth v)) σ :=
+  fun c => (both_sound c).2
 
 /-! ## Statements, and the walk over them (`Lower::block`, `Lower::stmt`) -/
 

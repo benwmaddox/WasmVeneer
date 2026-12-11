@@ -2720,7 +2720,8 @@ impl Known<'_> {
                 ..
             } if params.is_empty() => {
                 // each branch knows how the condition came out, when nothing in it runs before its value and the
-                // condition sets nothing (as an if statement's branches do: see `learn`)
+                // condition sets nothing (as an if statement's branches do: see `learn`); proofs/Ranges.lean proves
+                // this rule with the others (`span`'s ite case)
                 let plain = then.stmts.is_empty()
                     && els.stmts.is_empty()
                     && assigned_in_expr(cond).is_empty();
