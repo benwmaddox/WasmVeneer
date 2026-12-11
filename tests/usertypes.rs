@@ -824,3 +824,44 @@ fn match_on_names() {
         "match on T: two of its names have the same value, or one is outside 0 to 2",
     );
 }
+
+/// An unproved value's error says which test would prove it; the report lists what was proved, what was
+/// left a test, and the checks added where exported functions start.
+#[test]
+fn guard_hints_and_proof_report() {
+    let e = compile_source(
+        "use \"std/types\";\ntype Weekday = Enum(uint8, \"Mon Tue Wed Thu Fri Sat Sun\");\n\
+         export fn f(int x) : int { if x < 0 { return 0; } Weekday d = x; 0 }",
+        Mode::Optimize,
+    )
+    .unwrap_err();
+    assert!(
+        e.ends_with("or prove it with `if x > 6 { return ...; }` above it"),
+        "{e}"
+    );
+    let e = compile_source("export fn f(int x) : int(0 to 9) { x }", Mode::Optimize).unwrap_err();
+    assert!(
+        e.contains("test it first, with `if x < 0 || x > 9 { return ...; }` above it"),
+        "{e}"
+    );
+    let shop = include_str!("../examples/opening_hours.vn");
+    let report = wasmveneer::report_with(
+        shop.as_bytes(),
+        true,
+        wasmveneer::Goal::Balanced,
+        &Default::default(),
+    )
+    .unwrap();
+    let proofs = &report[report.find("proofs:").expect("a proofs section")..];
+    for part in [
+        "fn read_clock: s.last(2): proved inside the text, one load",
+        "fn is_open: `day` as a Weekday: proved, it is from 0 to 6 here; no test",
+        "fn minutes_per_week: `day` as a Weekday: proved, it is from 0 to 6 here; no test (2 places)",
+        "fn staff_needed: match on Weekday `day`: names every Weekday, so the last arm needs no test",
+        "fn staff_needed: checks day (Weekday) when it starts",
+    ] {
+        assert!(proofs.contains(part), "expected {part:?} in:\n{proofs}");
+    }
+    // a literal proves itself, so it gets no line
+    assert!(!proofs.contains("`-1`"), "{proofs}");
+}

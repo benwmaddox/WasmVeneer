@@ -237,7 +237,7 @@ fn report_on(
     extras: &Extras,
 ) -> Result<(String, Vec<u8>), String> {
     let mut m = parser::parse(src)?;
-    let members = usertypes::lower(&mut m)?;
+    let (members, proofs) = usertypes::lower_noting(&mut m)?;
     let addresses = sizes::address_consts(&m);
     let consts = comptime::resolve_keeping(&mut m)?;
     usertypes::inline_members(&mut m, &members)?;
@@ -322,6 +322,28 @@ fn report_on(
             counts,
             &built_for(goal, built.is_some()),
         )?);
+    }
+    if !proofs.is_empty() {
+        // what the types cost at run time: each test kept, and each place where none was needed
+        out.push_str("\nproofs: what the types left a test for, and what was proved\n");
+        // (the same line from several places in one function is given once, with how many)
+        let mut seen: Vec<(&String, usize)> = vec![];
+        for n in &proofs {
+            match seen.iter_mut().find(|s| s.0 == n) {
+                Some(s) => s.1 += 1,
+                None => seen.push((n, 1)),
+            }
+        }
+        for (n, k) in seen {
+            line(
+                &mut out,
+                &if k > 1 {
+                    format!("{n} ({k} places)")
+                } else {
+                    n.clone()
+                },
+            );
+        }
     }
     if extras.wasm_opt {
         out.push_str("\ncompared with wasm-opt (shipped bytes, names left out):\n");

@@ -688,6 +688,22 @@ size:
 
 The checks err towards reporting: an assignment in any branch counts.
 
+For a source with types, the report ends with **proofs**: what the types cost at run time, one line
+for each place. A value given a type with no test because what is known proves it, a check tried
+on each value while compiling, a text's byte read proved inside the text (or its length test
+kept), a `match` that names every value, each `T.check(x)` and `T.unchecked(x)` as written, and
+the check added where an exported function starts:
+
+```
+proofs: what the types left a test for, and what was proved
+  fn read_clock: s.last(2): proved inside the text, one load
+  fn is_open: `day` as a Weekday: proved, it is from 0 to 6 here; no test
+  fn staff_needed: checks day (Weekday) when it starts, a test that traps (...)
+```
+
+When a value cannot be proved, the error says which test would: `x` can be any number from 0 to
+2147483647, and a Weekday is from 0 to 6: ... or prove it with `if x > 6 { return ...; }` above it.
+
 ## How the decompiler works
 
 Wasm runs on a value stack. The decompiler replays the instructions with a

@@ -74,6 +74,8 @@ fn text_room(m: &Module) -> Result<u64, String> {
 }
 
 struct Lower {
+    /// What was proved and what was left a test, for the report (see `lower_noting`).
+    notes: Vec<String>,
     /// see `text_room`
     text_at: Result<u64, String>,
     /// What is known of each local's value here (see `prove`): from if-guards, early returns and what was
@@ -902,6 +904,11 @@ impl Lower {
                 )),
             }));
         }
+        self.note(if has_else {
+            format!("match on {t} `{text}`: has an else, so each named arm is a test")
+        } else {
+            format!("match on {t} `{text}`: names every {t}, so the last arm needs no test")
+        });
         // each arm, as an if's branch is: knowing what was known before the match
         let mut want = want.filter(|t| user(*t).is_some());
         let saved = self.facts.clone();
@@ -1016,6 +1023,21 @@ impl Lower {
                 (Some(i), Some(n)) => i.0 >= 0 && i.1 < n.0,
                 _ => false,
             };
+            let read = format!(
+                "{}.{}({})",
+                crate::print::expr_text(&args[0]),
+                if matches!(args[3], Expr::Lit(LitVal::Int(1), _)) {
+                    "last"
+                } else {
+                    "byte"
+                },
+                crate::print::expr_text(&args[2])
+            );
+            self.note(if proved {
+                format!("{read}: proved inside the text, one load")
+            } else {
+                format!("{read}: not proved inside the text, so a length test is kept")
+            });
             text_byte(e, proved);
             return Ok(Vt::Plain);
         }
@@ -1079,6 +1101,14 @@ impl Lower {
                         }
                         let mut x = args.pop().unwrap();
                         self.plain(&mut x, env)?;
+                        let shown = crate::print::expr_text(&x);
+                        self.note(if right == "check" {
+                            format!("{t}.check({shown}): a test at run time, as written")
+                        } else {
+                            format!(
+                                "{t}.unchecked({shown}): trusted, as written; nothing proves it"
+                            )
+                        });
                         *e = if right == "check" {
                             Expr::Call(format!("{t}:checked"), vec![x])
                         } else {
@@ -1554,6 +1584,13 @@ fn erase_func(f: &mut Func, types: &HashMap<&'static str, Info>) {
 /// `T:check`, `T:from`, `T:op+`, `T:checked` and `T.method`, for `inline_members` to put in place once consts are
 /// worked out.
 pub fn lower(m: &mut Module) -> R<HashSet<String>> {
+    lower_noting(m).map(|r| r.0)
+}
+
+/// Like `lower`, and says what it proved and what it left a test for, one line each, for the report: each value
+/// given a type with no test, each byte read with or without its length test, each match, and each check added
+/// where a function starts.
+pub fn lower_noting(m: &mut Module) -> R<(HashSet<String>, Vec<String>)> {
     let typed = |f: &Func| {
         f.params
             .iter()
@@ -1574,7 +1611,7 @@ pub fn lower(m: &mut Module) -> R<HashSet<String>> {
 
         _ => false,
     }) {
-        return Ok(HashSet::new());
+        return Ok((HashSet::new(), vec![]));
     }
     // A param of a type, or with a range, is a promise every caller is held to. A caller the compiler cannot see
     // (the host, a call_indirect) is not, so such a function tests those params when it starts (see `guard`).
@@ -1593,6 +1630,7 @@ pub fn lower(m: &mut Module) -> R<HashSet<String>> {
         tries: vec![],
         assume: vec![],
         broken: HashSet::new(),
+        notes: vec![],
     };
     // The members become functions where the type was declared, so consts after it can call them.
     let mut items: Vec<Item> = vec![];
@@ -1852,6 +1890,27 @@ pub fn lower(m: &mut Module) -> R<HashSet<String>> {
             Item::Func(f) if !members.contains(&f.name) => {
                 l.func(f)?;
                 if outside.contains_key(&f.name) {
+                    let checked: Vec<String> = f
+                        .params
+                        .iter()
+                        .filter_map(|p| match p.ty {
+                            Ty::User(t)
+                                if ranged(t).is_some()
+                                    || l.types.get(t).is_some_and(|i| i.has_check) =>
+                            {
+                                Some(format!("{} ({t})", p.name))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if !checked.is_empty() {
+                        l.notes.push(format!(
+                            "fn {}: checks {} when it starts, a test that traps (it can be called from outside, \
+                             where callers are not checked)",
+                            f.name,
+                            checked.join(", ")
+                        ));
+                    }
                     guard(f, &l.types);
                 }
             }
@@ -1998,7 +2057,7 @@ pub fn lower(m: &mut Module) -> R<HashSet<String>> {
     m.items = out;
     let mut members = members;
     members.extend(l.tries);
-    Ok(members)
+    Ok((members, l.notes))
 }
 
 /// Puts every member call in place (operators, methods, `T.check`, and any member a member calls) and removes
@@ -2080,6 +2139,37 @@ impl Width {
 
 fn meet(a: Span, b: Span) -> Span {
     (a.0.max(b.0), a.1.min(b.1))
+}
+
+/// "a Weekday", "an int(0 to 6)".
+fn a_or_an(t: &str) -> String {
+    match t.chars().next() {
+        Some(c) if "aeiouAEIOU".contains(c) => format!("an {t}"),
+        _ => format!("a {t}"),
+    }
+}
+
+/// `if x < 0 || x > 6 { return ...; }`: the test that leaves a local `text` (now `span`) inside `r`, as a hint.
+fn guard_hint(text: &str, span: Span, r: Span) -> Option<String> {
+    let local = text
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !local {
+        return None;
+    }
+    let mut sides = vec![];
+    if span.0 < r.0 {
+        sides.push(format!("{text} < {}", r.0));
+    }
+    if span.1 > r.1 {
+        sides.push(format!("{text} > {}", r.1));
+    }
+    Some(format!(
+        "`if {} {{ return ...; }}` above it",
+        sides.join(" || ")
+    ))
 }
 
 fn show_span(s: Span) -> String {
@@ -2594,6 +2684,16 @@ impl Lower {
 
     /// A plain number where a `t` is expected: taken when every value it can have passes t's check (see the top
     /// of this section), else an error saying how to make one.
+    /// A line for the report, saying which function it is about.
+    fn note(&mut self, what: String) {
+        let at = match self.func.as_str() {
+            "" => String::new(),
+            "build" => "build block: ".into(),
+            f => format!("fn {f}: "),
+        };
+        self.notes.push(format!("{at}{what}"));
+    }
+
     fn prove(&mut self, e: &mut Expr, t: &'static str, env: &HashMap<String, Ty>) -> R<()> {
         let text = crate::print::expr_text(e);
         let info = &self.types[t];
@@ -2625,14 +2725,17 @@ impl Lower {
         if let Some(r) = range
             && (span.0 < r.0 || span.1 > r.1)
         {
+            // a test that would prove it, written out, when the value is a local
+            let hint = guard_hint(&text, span, r);
             if ranged(t).is_some() {
                 return self.err(if span.0 != span.1 {
                     format!(
                         "`{text}` can be any number {}, and only {} to {} can be given here: test it first, with \
-                         an `if` that returns or branches away for the rest",
+                         {}",
                         show_span(span),
                         r.0,
-                        r.1
+                        r.1,
+                        hint.unwrap_or_else(|| "an `if` that returns or branches away for the rest".into())
                     )
                 } else if text == span.0.to_string() {
                     format!("{text} is outside {} to {}, the range given here", r.0, r.1)
@@ -2641,13 +2744,25 @@ impl Lower {
                 });
             }
             return self.err(format!(
-                "`{text}` can be any number {}, and a {t} is {}{}: {how}",
+                "`{text}` can be any number {}, and a {t} is {}{}: {how}{}",
                 show_span(span),
                 if whole { "" } else { "within " },
-                show_span(r)
+                show_span(r),
+                match hint {
+                    Some(h) if whole => format!("; or prove it with {h}"),
+                    _ => String::new(),
+                }
             ));
         }
         if whole {
+            // (a literal proves itself: no line for it)
+            if span.0 != span.1 || text != span.0.to_string() {
+                self.note(format!(
+                    "`{text}` as {}: proved, it is {} here; no test",
+                    a_or_an(t),
+                    show_span(span)
+                ));
+            }
             return Ok(());
         }
         let count = span.1 - span.0 + 1;
@@ -2738,6 +2853,10 @@ impl Lower {
             check: Some((Expr::Var(name), articles(message))),
         }));
         self.tries.push(fname);
+        self.note(format!(
+            "`{text}` as {}: {t}'s check tried on each of its {count} values while compiling; no test",
+            a_or_an(t)
+        ));
         Ok(())
     }
 }
