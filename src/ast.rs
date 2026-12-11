@@ -216,6 +216,9 @@ pub enum Ty {
     V128,
     /// A reference, such as `funcref` or `ref extern`.
     Ref(RefTy),
+    /// A type defined in source (`type Lane { stored int; ... }`): checked while compiling and then replaced by
+    /// its stored type (see usertypes.rs), so the rest of the compiler never sees one.
+    User(&'static str),
 }
 
 impl Ty {
@@ -227,6 +230,8 @@ impl Ty {
             Ty::Double => Val::F64,
             Ty::V128 => Val::V128,
             Ty::Ref(r) => Val::Ref(r),
+            // (lowered to its stored type before anything asks for a wasm type)
+            Ty::User(n) => panic!("internal error: type {n} reached wasm before being lowered"),
         }
     }
 
@@ -253,6 +258,7 @@ impl Ty {
             Ty::Double => "double",
             Ty::V128 => "v128",
             Ty::Ref(r) => r.name(),
+            Ty::User(n) => n,
         }
     }
 
@@ -315,6 +321,8 @@ pub enum Item {
     /// An imported function: `import "env" "log" fn log(int x);`
     Import(Import),
     Func(Func),
+    /// A type defined in source; gone after usertypes::lower.
+    UserType(UserType),
     Data(Data),
     Elem(Elem),
     /// `start init;`
@@ -350,6 +358,32 @@ pub struct Const {
     /// A `bool` that must hold once the value is known, and the error when it does not. A `layout` uses it to
     /// refuse a region placed `at` an address inside the one before it.
     pub check: Option<(Expr, String)>,
+}
+
+/// `type Lane { stored int; check(int v) : bool { v >= 0 && v <= 64 } }`: a type defined in source. Wasm sees
+/// only its stored type; the members say what the type allows, and run while compiling (`check`, `from`) or
+/// are inlined where they are used (operators and methods). See usertypes.rs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserType {
+    pub name: String,
+    pub stored: Ty,
+    pub members: Vec<Member>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Member {
+    /// `check(int v) : bool { ... }`: whether a value is one of this type.
+    Check(Func),
+    /// `from(double d) : int { ... }`: the stored value a literal of that type becomes.
+    From(Func),
+    /// `op + = stored;`: the stored type's operator, on two values of this type.
+    OpStored(String),
+    /// `op *(Fixed16 a, Fixed16 b) : Fixed16 { ... }`, or one param for `-x` and `!x`.
+    Op(String, Func),
+    /// `fn floor(Fixed16 self) : int { ... }`: called `x.floor()` or `Fixed16.floor(x)`.
+    Method(Func),
+    /// `const Lane MAX = 64;`: `Lane.MAX`.
+    Const(Const),
 }
 
 /// Where an imported item comes from: `import "env" "memory" memory 1;`

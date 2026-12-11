@@ -18,6 +18,7 @@ pub mod print;
 pub mod sizes;
 pub mod tidy;
 pub mod types;
+pub mod usertypes;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -48,8 +49,11 @@ pub fn compile_for(src: &str, goal: Goal) -> Result<Vec<u8>, String> {
 /// Parses, works out consts and build blocks, and compiles exactly: the module and its exact binary.
 fn compile_checked(src: &str) -> Result<(ast::Module, Vec<u8>), String> {
     let mut m = parser::parse(src)?;
-    // Consts and build blocks are worked out first, so the rest sees plain literals and data.
+    // Types defined in source are checked and become their stored types; consts and build blocks are worked
+    // out next, so the rest sees plain literals and data; then the types' members are put in place.
+    let members = usertypes::lower(&mut m)?;
     comptime::resolve(&mut m)?;
+    usertypes::inline_members(&mut m, &members)?;
     // The exact compile type-checks everything, including code the optimizer
     // would remove, so errors never depend on the mode.
     let exact = compile::compile(&m)?;
@@ -99,7 +103,9 @@ pub fn counting_build(bytes: &[u8], is_source: bool, goal: Goal) -> Result<Vec<u
     let (mut m, optimize) = if is_source {
         let src = std::str::from_utf8(bytes).map_err(|_| "not UTF-8 text".to_string())?;
         let mut m = parser::parse(src)?;
+        let members = usertypes::lower(&mut m)?;
         comptime::resolve(&mut m)?;
+        usertypes::inline_members(&mut m, &members)?;
         compile::compile(&m)?;
         (m, true)
     } else {
@@ -176,8 +182,10 @@ fn report_on(
     extras: &Extras,
 ) -> Result<(String, Vec<u8>), String> {
     let mut m = parser::parse(src)?;
+    let members = usertypes::lower(&mut m)?;
     let addresses = sizes::address_consts(&m);
     let consts = comptime::resolve_keeping(&mut m)?;
+    usertypes::inline_members(&mut m, &members)?;
     // the same checks as a build, so a report is only made for code that compiles
     compile::compile(&m)?;
     let (notes, wasm) = match built {

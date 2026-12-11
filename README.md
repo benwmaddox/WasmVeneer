@@ -261,6 +261,44 @@ if Weekday[slot].name == name { weekday = Weekday[slot].weekday; }
 A record or layout must come before its first use, as consts do. `record` and `layout` are only
 words where one starts, so they still work as names elsewhere.
 
+**Types** defined in source are checked while compiling and then vanish: wasm sees only what each
+is stored as, and a program written with them compiles to the same bytes as the program written
+with plain numbers (a test checks this, and `fast.vn` builds byte for byte the same with its `Day`).
+
+```
+type Lane {
+  stored int;                                   // what wasm sees (or uint8, long, double, ...)
+  check(int v) : bool { v >= 0 && v <= 64 }     // which values are Lanes
+  op + = stored;                                // int's +, on two Lanes
+  op < = stored;
+  const Lane MAX = 64;                          // Lane.MAX
+}
+
+type Fixed16 {                                  // 16.16 fixed point
+  stored int;
+  from(double d) : int { (d * 65536.0) as int } // what a literal becomes: 1.5 is 98304
+  op *(Fixed16 a, Fixed16 b) : Fixed16 { ((a as long * b as long) >> 16L) as int }
+  fn floor(Fixed16 self) : int { self >> 16 }   // q.floor(), or Fixed16.floor(q)
+}
+
+Lane a = 12;                 // checked while compiling: 70 would be an error
+Lane b = Lane.check(x);      // tested when it runs: traps when x is not a Lane
+Lane c = Lane.unchecked(x);  // not tested: you say it is one
+int n = (a + b) as int;      // back to a plain number, always with `as`
+```
+
+- A value of a type comes only from a literal or const (through `from`, with `check` run while
+  compiling), another value of the type, `T.check(x)` or `T.unchecked(x)`.
+- A type has only the operators it lists, plus `==` and `!=` between two of its values: `a * b`
+  on Lanes is an error until the type has `op * = stored;` or a written `op *`. A written operator
+  can mix types (`op +(Offset a, int b) : Offset`), and one with one param is `-x` or `!x`.
+- Operators and methods are always inlined, in every mode, and `check` and `from` run only while
+  compiling (or inside `T.check`), so no member is left as a function.
+- Inside its members a type is its stored value: they are how it is made.
+- Params, results, locals, consts and record fields can be of a type (a field is stored as the
+  type's stored word); globals and imports cannot yet. Build blocks follow the same rules.
+- `x.method()` works on any expression of a type: `(q * r).floor()`.
+
 **Exceptions**: a tag lists the values a throw carries. `throw[oops](x)` throws, and
 `throw_ref(e)` throws an `exnref` again. A `try_table` is a block with catch clauses, written
 before its body; each jumps to an outer label with what it carries:

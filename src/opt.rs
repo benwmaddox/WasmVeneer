@@ -2421,3 +2421,55 @@ pub fn loop_call_hints(m: &Module) -> Vec<String> {
     }
     out
 }
+
+/// Inlines every call to the functions in `names`, in every function, until none is left: the members of types
+/// defined in source, which are always inlined whatever the mode or goal (see usertypes.rs). An error when one
+/// cannot be.
+pub fn inline_only(m: &mut Module, names: &HashSet<String>) -> Result<(), String> {
+    let globals: HashSet<String> = m
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Global(g) => Some(g.name.clone()),
+            _ => None,
+        })
+        .collect();
+    for _ in 0..16 {
+        let funcs: HashMap<String, Func> = m
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Func(f) if names.contains(&f.name) => Some((f.name.clone(), f.clone())),
+                _ => None,
+            })
+            .collect();
+        let mut cands: HashMap<String, (Func, HashSet<String>)> = HashMap::new();
+        for (n, f) in &funcs {
+            let calls_itself = calls(f).iter().any(|c| c == n);
+            if let Some(why) = inline_refusal(f, calls_itself, 0, Goal::Speed) {
+                return Err(format!("{n} is always inlined, and cannot be: {why}"));
+            }
+            cands.insert(n.clone(), (f.clone(), global_uses(f)));
+        }
+        // leaves first, as `inline` does
+        let leaves: HashMap<String, (Func, HashSet<String>)> = cands
+            .iter()
+            .filter(|(_, (f, _))| calls(f).iter().all(|c| !cands.contains_key(c)))
+            .map(|(n, v)| (n.clone(), v.clone()))
+            .collect();
+        if leaves.is_empty() {
+            return Err(
+                "type members call one another in a circle, so they cannot all be inlined".into(),
+            );
+        }
+        inline_round(m, &leaves, &globals);
+        let left = m.items.iter().any(|i| match i {
+            Item::Func(f) if !names.contains(&f.name) => calls(f).iter().any(|c| names.contains(c)),
+            _ => false,
+        });
+        if !left {
+            return Ok(());
+        }
+    }
+    Err("type members are inlined too deep (16 levels)".into())
+}

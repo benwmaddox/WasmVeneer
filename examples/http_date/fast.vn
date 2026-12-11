@@ -17,9 +17,15 @@ export memory 11, 11;
 
 // A month's slot in the month table: its three-letter name (as loaded, with 0 in the fourth byte) and number.
 record Month { int name; int month; }
+// A weekday, 0 (Monday) to 6, kept in one byte. Checked while compiling: a slot can only be given a Day.
+type Day {
+  stored uint8;
+  check(int v) : bool { v >= 0 && v <= 6 }
+}
+
 // A weekday's slot: its three-letter name, its weekday (0 is Monday), the length of its full name, and the rest of
 // the full name and its comma. RFC 850 spells the weekday out, and this lets one eight-byte compare check the rest.
-record Weekday { int name; uint8 weekday; uint8 full_length; uint16 unused; long rest; }
+record Weekday { int name; Day weekday; uint8 full_length; uint16 unused; long rest; }
 
 layout {
   // Month and weekday tables, found by hashing a three-letter name: one multiply and one compare instead of a
@@ -149,7 +155,7 @@ fn put_month(int name, int month) {
 }
 
 // Fills a weekday's slot (see Weekday).
-fn put_weekday(int name, int weekday, long rest) {
+fn put_weekday(int name, Day weekday, long rest) {
   int slot = weekday_slot(name);
   if i32.load8_u(slot) != EMPTY { unreachable; }
   int rest_len = 8 - (i64.clz(rest) >> 3L) as int;
@@ -362,7 +368,7 @@ export fn render(int len) : long {
         int imf_time = imf_minute * 60 + i32x4.extract_lane[2](sums);
         int imf_weekday_name = i32.load(line) & THREE_BYTES;
         int imf_weekday_slot = weekday_slot(imf_weekday_name);
-        int imf_weekday = Weekday[imf_weekday_slot].weekday;
+        int imf_weekday = Weekday[imf_weekday_slot].weekday as int;
         if Weekday[imf_weekday_slot].name != imf_weekday_name { imf_weekday = NO_WEEKDAY; }
         int imf_days = days_of(imf_year, month_of(i32.load[offset=8](line) & THREE_BYTES), i16x8.extract_lane_u[5](numbers), imf_weekday);
         if !v128.any_true(outside) {
@@ -435,7 +441,7 @@ export fn render(int len) : long {
           // an RFC 850 line needs a full weekday name, longer than three letters
           if line_len != 24 && weekday_len == 3 { time = -1; }
           int name_slot = weekday_slot(weekday_name);
-          int weekday = Weekday[name_slot].weekday;
+          int weekday = Weekday[name_slot].weekday as int;
           if Weekday[name_slot].name != weekday_name { weekday = NO_WEEKDAY; }
           if weekday_len > 3 {
             // the rest of the full name, after its first three letters: its length, then its bytes

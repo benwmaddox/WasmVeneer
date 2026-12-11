@@ -13,6 +13,7 @@ pub fn parse(src: &str) -> Result<Module, String> {
         datas: 0,
         elems: 0,
         records: HashMap::new(),
+        user_types: HashMap::new(),
     };
     p.module()
 }
@@ -26,6 +27,9 @@ struct Parser {
     elems: u32,
     /// The `record`s declared so far, by name: their fields in order.
     records: HashMap<String, Vec<RecordField>>,
+    /// The types defined in source so far (`type Lane { ... }`), by name: the name as `Ty::User` holds it, and
+    /// the word for its stored type (`uint8`, say), which a record field of the type is stored as.
+    user_types: HashMap<String, (&'static str, String)>,
 }
 
 /// A field of a `record`: where it sits from the record's start, and how it is read and written.
@@ -40,6 +44,8 @@ struct RecordField {
     /// which share the instructions of `int` and `long`).
     ty: Ty,
     stored: Ty,
+    /// A field of a type defined in source: reads give that type, and stores must be one.
+    user: Option<&'static str>,
 }
 
 /// A field type: what it reads as, its bytes, and its load and store. `int8` to `uint16` are narrow fields,
@@ -60,6 +66,14 @@ fn field_kind(name: &str) -> Option<(Ty, u32, &'static str, &'static str)> {
         _ => return None,
     })
 }
+
+/// The words before the dot in wasm's instruction names: a dotted name starting with one is an instruction
+/// (so a misspelled one is reported as an unknown instruction), any other names a member of a type.
+const WASM_PREFIXES: &[&str] = &[
+    "i32", "i64", "f32", "f64", "v128", "i8x16", "i16x8", "i32x4", "i64x2", "f16x8", "f32x4",
+    "f64x2", "memory", "table", "ref", "struct", "array", "global", "local", "data", "elem",
+    "atomic", "any", "extern", "i31",
+];
 
 /// The name an unnamed item gets: `mem`, `mem1`, ... or `d0`, `d1`, ...
 pub fn default_name(base: &str, k: u32) -> String {
@@ -227,7 +241,9 @@ impl Parser {
             (Tok::Ident(r), Tok::Ident(h)) if r == "ref" => {
                 RefTy::from_words(&["ref", h]).map(|t| (Ty::Ref(t), 2))
             }
-            (Tok::Ident(s), _) => Ty::from_name(s).map(|t| (t, 1)),
+            (Tok::Ident(s), _) => Ty::from_name(s)
+                .or_else(|| self.user_types.get(s).map(|t| Ty::User(t.0)))
+                .map(|t| (t, 1)),
             _ => None,
         }
     }
@@ -314,6 +330,14 @@ impl Parser {
                 items.extend(self.layout()?);
                 continue;
             }
+            // `type Lane { ... }`: a type defined in source (`type X = ...` is a wasm type)
+            if self.is_kw("type")
+                && matches!(self.peek_at(1), Tok::Ident(_))
+                && matches!(self.peek_at(2), Tok::Punct("{"))
+            {
+                items.push(Item::UserType(self.user_type()?));
+                continue;
+            }
             items.push(self.item()?);
         }
         Ok(Module { items })
@@ -340,7 +364,10 @@ impl Parser {
                 }
                 t => return self.err(format!("expected a field type, found {}", describe(&t))),
             };
-            let Some((ty, size, load, store)) = field_kind(&ty_name) else {
+            // a field of a type defined in source is stored as that type's stored word
+            let user = self.user_types.get(&ty_name).cloned();
+            let kind_name = user.as_ref().map_or(ty_name.as_str(), |u| u.1.as_str());
+            let Some((ty, size, load, store)) = field_kind(kind_name) else {
                 return self.err(format!(
                     "a record field is int, uint, long, ulong, float, double, v128, or a narrow int8, uint8, int16 \
                      or uint16, not {ty_name}"
@@ -369,6 +396,7 @@ impl Parser {
                 store,
                 ty,
                 stored,
+                user: user.map(|u| u.0),
             });
             offset += size;
         }
@@ -377,6 +405,134 @@ impl Parser {
         }
         self.records.insert(name, fields);
         Ok(())
+    }
+
+    /// `type Lane { stored int; check(int v) : bool { ... } op + = stored; fn f(Lane self) {...} const Lane X = 1; }`
+    /// (see `UserType`). The name is usable as a type from here on, inside the body too.
+    fn user_type(&mut self) -> R<UserType> {
+        self.next();
+        let name = self.ident()?;
+        if self.user_types.contains_key(&name) || self.records.contains_key(&name) {
+            return self.err(format!("{name} is declared twice"));
+        }
+        self.expect_punct("{")?;
+        // `stored` comes first, so the members can be read knowing what the type is
+        if !self.eat_kw("stored") {
+            return self.err(format!(
+                "type {name} starts with what it is stored as: `stored int;` (or uint8, long, double, ...)"
+            ));
+        }
+        let word = match self.peek().clone() {
+            Tok::Ident(w) => {
+                self.next();
+                w
+            }
+            t => return self.err(format!("expected a stored type, found {}", describe(&t))),
+        };
+        let Some((stored, ..)) = field_kind(&word) else {
+            return self.err(format!(
+                "a type is stored as int, uint, long, ulong, float, double, v128, int8, uint8, int16 or uint16, \
+                 not {word}"
+            ));
+        };
+        self.expect_punct(";")?;
+        let leaked: &'static str = Box::leak(name.clone().into_boxed_str());
+        self.user_types.insert(name.clone(), (leaked, word));
+        let mut members = vec![];
+        while !self.eat_punct("}") {
+            if self.is_kw("check") && matches!(self.peek_at(1), Tok::Punct("(")) {
+                self.next();
+                members.push(Member::Check(self.func_rest(format!("{name}:check"))?));
+            } else if self.is_kw("from") && matches!(self.peek_at(1), Tok::Punct("(")) {
+                self.next();
+                members.push(Member::From(self.func_rest(format!("{name}:from"))?));
+            } else if self.eat_kw("op") {
+                let sym = match self.peek().clone() {
+                    Tok::Punct(p)
+                        if [
+                            "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "==", "!=", "<",
+                            "<=", ">", ">=", "!",
+                        ]
+                        .contains(&p) =>
+                    {
+                        self.next();
+                        p.to_string()
+                    }
+                    t => {
+                        return self.err(format!(
+                            "expected an operator after op, found {}",
+                            describe(&t)
+                        ));
+                    }
+                };
+                if self.eat_punct("=") {
+                    self.expect_kw("stored")?;
+                    self.expect_punct(";")?;
+                    members.push(Member::OpStored(sym));
+                } else {
+                    let f = self.func_rest(format!("{name}:op{sym}"))?;
+                    members.push(Member::Op(sym, f));
+                }
+            } else if self.eat_kw("fn") {
+                let m = self.ident()?;
+                members.push(Member::Method(self.func_rest(format!("{name}.{m}"))?));
+            } else if self.eat_kw("const") {
+                let ty = self.ty()?;
+                let c = self.ident()?;
+                self.expect_punct("=")?;
+                let value = self.expr()?;
+                self.expect_punct(";")?;
+                members.push(Member::Const(Const {
+                    name: format!("{name}.{c}"),
+                    ty,
+                    value,
+                    check: None,
+                }));
+            } else {
+                return self.err(format!(
+                    "expected check, from, op, fn or const in type {name}, found {}",
+                    describe(self.peek())
+                ));
+            }
+        }
+        Ok(UserType {
+            name,
+            stored,
+            members,
+        })
+    }
+
+    /// A function after its name: params, results, then the body with its leading declarations.
+    fn func_rest(&mut self, name: String) -> R<Func> {
+        let params = self.params()?;
+        let results = self.results()?;
+        self.expect_punct("{")?;
+        let mut locals = Vec::new();
+        while self.peek_ty().is_some() {
+            let ty = self.ty()?;
+            let lname = self.ident()?;
+            let init = if self.eat_punct("=") {
+                Some(self.expr()?)
+            } else {
+                None
+            };
+            self.expect_punct(";")?;
+            locals.push(Local {
+                ty,
+                name: lname,
+                init,
+            });
+        }
+        let body = self.block_rest()?;
+        Ok(Func {
+            export: None,
+            name,
+            ty: None,
+            params,
+            results,
+            locals,
+            body,
+        })
     }
 
     /// `layout { MONTHS: 128; INPUT at 1024: 65536; VECTORS align 16: 64; }`: regions of memory, each a const
@@ -1052,6 +1208,10 @@ impl Parser {
                 if self.eat_punct("=") {
                     let mut v = self.expr()?;
                     self.expect_punct(";")?;
+                    if let Some(u) = field.user {
+                        // (usertypes::lower checks the value is one)
+                        v = Expr::Call(format!("expect:{u}"), vec![v]);
+                    }
                     if field.stored != field.ty {
                         v = Expr::Cast(Box::new(v), field.stored);
                     }
@@ -1263,7 +1423,19 @@ impl Parser {
         if self.eat_punct("!") {
             return Ok(Expr::Unary(UnOp::Not, Box::new(self.unary()?)));
         }
-        self.primary()
+        let mut e = self.primary()?;
+        // `(a * b).floor()`: a method of the value's type (usertypes::lower finds the type); `.floor` marks it
+        while self.is_punct(".")
+            && matches!(self.peek_at(1), Tok::Ident(_))
+            && matches!(self.peek_at(2), Tok::Punct("("))
+        {
+            self.next();
+            let name = self.ident()?;
+            let mut args = vec![e];
+            args.extend(self.args()?);
+            e = Expr::Call(format!(".{name}"), args);
+        }
+        Ok(e)
     }
 
     /// Reads the literal token `n` places ahead without consuming it.
@@ -1468,10 +1640,15 @@ impl Parser {
         if self.at_record_place() {
             let (field, at) = self.record_place()?;
             let load = Self::field_op(field.load, &field, vec![at]);
-            return Ok(if field.stored != field.ty {
+            let read = if field.stored != field.ty {
                 Expr::Cast(Box::new(load), field.ty)
             } else {
                 load
+            };
+            // (a field of a type defined in source reads as that type: usertypes::lower takes this off)
+            return Ok(match field.user {
+                Some(u) => Expr::Call(format!("claim:{u}"), vec![read]),
+                None => read,
             });
         }
         // `Weekday.size`: a record's size in bytes
@@ -1482,6 +1659,22 @@ impl Parser {
             let size: u32 = fields.iter().map(|f| f.size).sum();
             self.next();
             return Ok(Expr::Lit(LitVal::Int(size as i128), None));
+        }
+        // `Lane.MAX`, `Lane.check(x)`, `x.floor()`: a dotted name that is no instruction names a member of a type
+        // defined in source (usertypes::lower works out which)
+        if let Tok::Ident(name) = self.peek().clone()
+            && let Some((prefix, _)) = name.split_once('.')
+            && !WASM_PREFIXES.contains(&prefix)
+            && crate::instr::row(&name).is_none()
+            && !crate::instr::is_special(&name)
+            && !matches!(self.peek_at(1), Tok::Punct("["))
+        {
+            self.next();
+            return Ok(if self.is_punct("(") {
+                Expr::Call(name, self.args()?)
+            } else {
+                Expr::Var(name)
+            });
         }
         match self.peek().clone() {
             Tok::Ident(name)

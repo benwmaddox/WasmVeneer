@@ -416,6 +416,12 @@ impl Compiler {
                     }
                 }
                 Item::DataCount => data_count = true,
+                Item::UserType(t) => {
+                    return Err(format!(
+                        "internal error: type {} was not lowered (usertypes::lower)",
+                        t.name
+                    ));
+                }
                 Item::Const(_) | Item::Build(_) => {
                     return Err(
                         "const and build items are worked out before compiling (comptime::resolve)"
@@ -1096,6 +1102,7 @@ pub fn lit_instr(v: &LitVal, t: Ty) -> R<I<'static>> {
                 Ty::Float => I::F32Const(Ieee32::from(n as f32)),
                 Ty::Double => I::F64Const(Ieee64::from(n as f64)),
                 Ty::V128 => return Err("v128 has no plain literal; write v128.const[...]".into()),
+                Ty::User(n) => return Err(format!("internal error: type {n} was not lowered")),
                 Ty::Ref(r) => {
                     return Err(format!(
                         "a {} has no number literal; write ref.null[{}]()",
@@ -1828,6 +1835,9 @@ impl<'a> FnCompiler<'a> {
                         self.out.push(I::I64Sub);
                     }
                     Ty::Bool => return self.err("'-' does not work on bool; use !"),
+                    Ty::User(n) => {
+                        return self.err(format!("internal error: type {n} was not lowered"));
+                    }
                     Ty::Ref(_) => return self.err("'-' does not work on a reference"),
                     Ty::V128 => {
                         return self.err(
