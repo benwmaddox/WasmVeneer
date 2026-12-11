@@ -320,6 +320,16 @@ write) gives its range outright; any other check is run on every value of the nu
 compiling, up to 65,536 of them. In a `while`, a local keeps the bound it had before the loop when
 no assignment in the body can take it past that bound, or overflow; each assignment is checked.
 
+These rules are checked two ways. [proofs/Ranges.lean](proofs/Ranges.lean) models them (the
+operators, what conditions teach, ifs, exits and loops, on wasm's 32-bit ints) and proves in Lean
+that a program they accept never reaches a type's place with a number outside its range: run
+`lean proofs/Ranges.lean` (Lean 4, no other libraries). [tests/proof_fuzz.rs](tests/proof_fuzz.rs)
+compiles random programs with the real compiler, runs each accepted one on edge and random inputs,
+and fails if a number ever lands outside the range the compiler claimed; it also covers `|`, `^`, `<<`
+and `/`, which the model leaves out. Casts, `long`, loads and calls are in neither yet; unit tests
+in tests/usertypes.rs cover them. `PROOF_FUZZ=50000 cargo test --release --test
+proof_fuzz` runs more programs than the default 1,500.
+
 A type can also be written as text, with a `from(text s)` that works out the value while compiling:
 
 ```

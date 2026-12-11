@@ -1660,14 +1660,22 @@ impl Known<'_> {
         let two = |a: &Expr, b: &Expr| (self.span(a, w), self.span(b, w));
         let s = match e {
             Expr::Lit(LitVal::Int(v), _) => (*v, *v),
-            Expr::Var(n) => match self.env.get(n)? {
-                Ty::User(t) => self.types.get(t)?.range?,
-                Ty::Bool => (0, 1),
-                t => {
-                    let r = Width::of(*t)?.range();
-                    self.facts.get(n).map_or(r, |f| meet(*f, r))
+            Expr::Var(n) => {
+                let s = match self.env.get(n)? {
+                    Ty::User(t) => self.types.get(t)?.range?,
+                    Ty::Bool => (0, 1),
+                    t => {
+                        let r = Width::of(*t)?.range();
+                        self.facts.get(n).map_or(r, |f| meet(*f, r))
+                    }
+                };
+                // (an empty span, from guards that cannot all hold, marks code that never runs: the arithmetic
+                // below needs lo <= hi, and claiming nothing is always safe)
+                if s.0 > s.1 {
+                    return None;
                 }
-            },
+                s
+            }
             Expr::Tee(_, x) => self.span(x, w)?,
             Expr::Unary(UnOp::Not, _) => (0, 1),
             Expr::Unary(UnOp::Neg, x) => {
@@ -1835,7 +1843,8 @@ impl Lower {
             .get(n)
             .and_then(|t| Width::of(*t))
             .and_then(|w| self.known(env).span(e, w));
-        if let Some((_, bound, up)) = self.assume.iter().rev().find(|a| a.0 == n) {
+        // (every bound taken for n, an outer loop's too: proofs/Ranges.lean proves the rule this way)
+        for (_, bound, up) in self.assume.iter().filter(|a| a.0 == n) {
             let kept = span.is_some_and(|s| if *up { s.0 >= *bound } else { s.1 <= *bound });
             if !kept {
                 self.broken.insert(n.to_string());
