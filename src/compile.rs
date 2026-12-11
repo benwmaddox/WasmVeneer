@@ -28,6 +28,24 @@ pub fn compile(m: &Module) -> R<Vec<u8>> {
 /// `temps_as_locals` stores each `let` value in a local of its own, for the
 /// optimizer, whose rewrites may move or drop a use of one.
 pub fn compile_with(m: &Module, temps_as_locals: bool) -> R<Vec<u8>> {
+    if temps_as_locals {
+        return compile_optimized(m).map(|r| r.0);
+    }
+    compile_plain(m, false)
+}
+
+/// The optimizer's build: `let` values in locals of their own, then the cleanups in `tidy` that never change
+/// what the module does, and what they did.
+pub fn compile_optimized(m: &Module) -> R<(Vec<u8>, crate::tidy::Stats)> {
+    let bytes = compile_plain(m, true)?;
+    let (tidied, stats) = crate::tidy::tidy(&bytes)?;
+    wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all())
+        .validate_all(&tidied)
+        .map_err(|e| format!("internal error: tidying produced invalid wasm: {e}"))?;
+    Ok((tidied, stats))
+}
+
+fn compile_plain(m: &Module, temps_as_locals: bool) -> R<Vec<u8>> {
     let c = Compiler {
         temps_as_locals,
         ..Compiler::default()

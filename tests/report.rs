@@ -439,3 +439,139 @@ fn report_against_earlier() {
         "1 -> 0: hint: each pass tests `p < end` and then the memory at `p`",
     );
 }
+
+// ---------------------------------------------------------------------------
+// Repeated loads, work that does not change, gzip cost, small calls in loops, counts, wasm-opt
+
+/// The same load twice in a pass with nothing between that could change it.
+#[test]
+fn repeated_load() {
+    let r = report(
+        "export memory 1;\nexport fn f(int p, int n) : int {\n  int s = 0;\n  while s < n {\n    \
+         s = s + i32.load(p) + i32.load(p);\n  }\n  s\n}\n",
+    );
+    has(&r, "hint: `i32.load(p)` is loaded 2 times in one pass");
+}
+
+/// A store between the two loads may change what the second gives: no hint.
+#[test]
+fn store_between_loads() {
+    let r = report(
+        "export memory 1;\nexport fn f(int p, int n) : int {\n  int s = 0;\n  while s < n {\n    \
+         s = s + i32.load(p);\n    i32.store(p, s);\n    s = s + i32.load(p);\n  }\n  s\n}\n",
+    );
+    lacks(&r, "is loaded 2 times");
+}
+
+/// Arithmetic on names the loop never sets is worked out on every pass; with a name it sets, it is not the
+/// same each pass.
+#[test]
+fn loop_invariant_work() {
+    let r = report(
+        "export fn f(int a, int b, int n) : int {\n  int s = 0;\n  int i = 0;\n  while i < n {\n    \
+         s = s + (a * b + a * 3 - b);\n    i = i + 1;\n  }\n  s\n}\n",
+    );
+    has(&r, "hint: `a * b + a * 3 - b` (");
+    has(&r, "gives the same value on every pass");
+    lacks(&r, "`s + (a * b");
+}
+
+/// A divide that may trap is never suggested for moving before the loop (the loop might not run).
+#[test]
+fn trapping_work_stays() {
+    let r = report(
+        "export fn f(int a, int b, int n) : int {\n  int s = 0;\n  while s < n {\n    \
+         s = s + a / b + a / b + a / b;\n  }\n  s\n}\n",
+    );
+    lacks(&r, "gives the same value on every pass");
+}
+
+/// The size part ranks bodies by what each adds gzipped.
+#[test]
+fn gzip_cost_per_function() {
+    let r = wasmveneer::report(
+        "export fn f(int x) : int { x * 7 + 1 }\nexport fn g(int x) : int { x * 9 - 3 }\n",
+        wasmveneer::Goal::Size,
+    )
+    .unwrap();
+    has(&r, "function bodies by what each adds to the gzipped code");
+}
+
+/// In a module someone else built, a small function a loop calls is measured inlined.
+#[test]
+fn small_call_in_loop() {
+    let wat = r#"(module
+      (func $sq (param i32) (result i32) (i32.mul (local.get 0) (local.get 0)))
+      (func (export "f") (param i32) (result i32) (local i32)
+        (loop $l
+          (local.set 1 (i32.add (local.get 1) (call $sq (local.get 0))))
+          (br_if $l (i32.lt_u (local.get 1) (i32.const 1000))))
+        (local.get 1)))"#;
+    let r = wasmveneer::report_wasm(wat.as_bytes(), wasmveneer::Goal::Speed).unwrap();
+    has(&r, "suggestion: `sq` (");
+    has(
+        &r,
+        "is called in loops (f loop 1 x1): inlining it everywhere it is called measured",
+    );
+}
+
+/// A built module whose numbers are padded: the report says what writing it out again saves.
+#[test]
+fn tidy_on_built_module() {
+    let wat = r#"(module (memory 1) (data (i32.const 16) "ab\00\00\00\00"))"#;
+    let r = wasmveneer::report_wasm(wat.as_bytes(), wasmveneer::Goal::Size).unwrap();
+    has(
+        &r,
+        "suggestion: cleanups that never change what the module does",
+    );
+    has(&r, "4 zero bytes dropped");
+}
+
+/// The counting build numbers loops as the report does, and the counts come back ranked.
+#[test]
+fn counts_rank_loops() {
+    let src = "export fn f(int n) : int {\n  int s = 0;\n  int i = 0;\n  while i < n {\n    int j = 0;\n    \
+               while j < 10 { s = s + j; j = j + 1; }\n    i = i + 1;\n  }\n  s\n}\n";
+    let wasm =
+        wasmveneer::counting_build(src.as_bytes(), true, wasmveneer::Goal::Balanced).unwrap();
+    let text = wasmveneer::to_wat(&wasm).unwrap();
+    has(&text, "\"count fn f loop 1\"");
+    has(&text, "\"count fn f loop 2\"");
+    has(&text, "\"count built for goal balanced\"");
+    // run f(3) with wasmi and read the counters
+    let engine = wasmi::Engine::default();
+    let module = wasmi::Module::new(&engine, &wasm[..]).unwrap();
+    let mut store = wasmi::Store::new(&engine, ());
+    let inst = wasmi::Linker::<()>::new(&engine)
+        .instantiate_and_start(&mut store, &module)
+        .unwrap();
+    let f = inst.get_typed_func::<i32, i32>(&store, "f").unwrap();
+    assert_eq!(f.call(&mut store, 3).unwrap(), 135);
+    let mut counts = String::new();
+    for e in inst.exports(&store) {
+        if let Some(g) = e.clone().into_global() {
+            let v = match g.get(&store) {
+                wasmi::Val::I64(v) => v,
+                _ => continue,
+            };
+            counts.push_str(&format!("{} {v}\n", e.name()));
+        }
+    }
+    has(&counts, "count fn f loop 1 3\n");
+    has(&counts, "count fn f loop 2 30\n");
+    let extras = wasmveneer::Extras {
+        counts: Some(counts.clone()),
+        ..Default::default()
+    };
+    let r =
+        wasmveneer::report_with(src.as_bytes(), true, wasmveneer::Goal::Balanced, &extras).unwrap();
+    has(&r, "measured: what ran most in the benchmark");
+    has(&r, "fn f loop 2 (while j < 10): 30 passes");
+    // a report for another goal refuses them
+    let e = wasmveneer::report_with(src.as_bytes(), true, wasmveneer::Goal::Speed, &extras)
+        .unwrap_err();
+    has(
+        &e,
+        "made for goal balanced, and this report is for goal speed",
+    );
+}

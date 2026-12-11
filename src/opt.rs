@@ -2322,3 +2322,102 @@ fn shake(m: &mut Module) {
         _ => true,
     });
 }
+
+/// For a module someone else built (which this compiler does not optimize again): small functions that loops
+/// call, each measured inlined everywhere it is called. A call costs more than its body when the body is a few
+/// instructions, and in a loop it costs that on every pass. Only functions inlining can take (see
+/// `inline_refusal`) of at most 40 syntax-tree nodes, the five called most per pass.
+pub fn loop_call_hints(m: &Module) -> Vec<String> {
+    const SMALL: usize = 40;
+    let funcs: HashMap<String, Func> = m
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Func(f) => Some((f.name.clone(), f.clone())),
+            _ => None,
+        })
+        .collect();
+    let globals: HashSet<String> = m
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Global(g) => Some(g.name.clone()),
+            _ => None,
+        })
+        .collect();
+    let graph: HashMap<&String, Vec<String>> = funcs.iter().map(|(n, f)| (n, calls(f))).collect();
+    let recursive = |start: &String| -> bool {
+        let mut seen = HashSet::new();
+        let mut work: Vec<&String> = graph
+            .get(start)
+            .map(|v| v.iter().collect())
+            .unwrap_or_default();
+        while let Some(n) = work.pop() {
+            if n == start {
+                return true;
+            }
+            if seen.insert(n)
+                && let Some(next) = graph.get(n)
+            {
+                work.extend(next.iter());
+            }
+        }
+        false
+    };
+    // callee -> (calls per pass over all loops, where)
+    let mut by_callee: std::collections::BTreeMap<String, (usize, Vec<String>)> =
+        Default::default();
+    for (caller, n, callee, k) in crate::loops::calls_in_loops(m) {
+        let e = by_callee.entry(callee).or_default();
+        e.0 += k;
+        e.1.push(format!("{caller} loop {n} x{k}"));
+    }
+    let mut ranked: Vec<(String, usize, Vec<String>)> = by_callee
+        .into_iter()
+        .filter(|(c, _)| {
+            funcs.get(c).is_some_and(|f| {
+                size(f) <= SMALL && inline_refusal(f, recursive(c), 0, Goal::Speed).is_none()
+            })
+        })
+        .map(|(c, (k, w))| (c, k, w))
+        .collect();
+    ranked.sort_by_key(|r| std::cmp::Reverse(r.1));
+    let mut base = m.clone();
+    shake(&mut base);
+    let Some((raw0, gz0)) = shipped_sizes(&base) else {
+        return vec![];
+    };
+    let mut out = vec![];
+    for (callee, _, wheres) in ranked.into_iter().take(5) {
+        let one: HashMap<String, (Func, HashSet<String>)> = [(
+            callee.clone(),
+            (funcs[&callee].clone(), global_uses(&funcs[&callee])),
+        )]
+        .into_iter()
+        .collect();
+        let mut trial = base.clone();
+        inline_round(&mut trial, &one, &globals);
+        shake(&mut trial);
+        let Some((raw, gz)) = shipped_sizes(&trial) else {
+            continue;
+        };
+        let said = |d: i64| {
+            if d <= 0 {
+                format!("{} bytes smaller", -d)
+            } else {
+                format!("{d} bytes bigger")
+            }
+        };
+        let shown: Vec<&str> = wheres.iter().take(4).map(|s| s.as_str()).collect();
+        out.push(format!(
+            "suggestion: `{callee}` ({} nodes) is called in loops ({}{}): inlining it everywhere it is called \
+             measured {} raw and {} gzipped, and saves a call on each pass",
+            size(&funcs[&callee]),
+            shown.join(", "),
+            if wheres.len() > 4 { format!(", and {} more", wheres.len() - 4) } else { String::new() },
+            said(raw - raw0),
+            said(gz - gz0)
+        ));
+    }
+    out
+}

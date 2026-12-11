@@ -629,3 +629,99 @@ fn walk_expr<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr), s: &mut dyn FnMut(&'a
         }
     }
 }
+
+/// The module as Binaryen's wasm-opt leaves it at `-Oz` (smallest) and `-O3` (fastest), each compared with
+/// `wasm` the way `report --against` compares two builds: the totals and the functions that changed most.
+/// wasm-opt is found as `WASM_OPT`, else on the PATH; it is only run when asked for, and a missing tool is an
+/// error, not a silent skip. Functions are matched by debug name (kept with -g); in a stripped module only the
+/// exports have names, and the rest are matched by number, which wasm-opt's removals can shift.
+pub fn wasm_opt_lines(wasm: &[u8]) -> Result<Vec<String>, String> {
+    let tool = std::env::var("WASM_OPT").unwrap_or_else(|_| "wasm-opt".to_string());
+    let version = std::process::Command::new(&tool)
+        .arg("--version")
+        .output()
+        .map_err(|e| {
+            format!("--wasm-opt: could not run `{tool}` ({e}); put wasm-opt on the PATH or set WASM_OPT to it")
+        })?;
+    let version = String::from_utf8_lossy(&version.stdout).trim().to_string();
+    let dir = std::env::temp_dir().join(format!("wasmveneer-wasm-opt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let input = dir.join("in.wasm");
+    std::fs::write(&input, wasm).map_err(|e| e.to_string())?;
+    let ours = measure(wasm)?;
+    let mut out = vec![format!(
+        "{version}; each line is this module -> wasm-opt's (bytes)"
+    )];
+    for level in ["-Oz", "-O3"] {
+        let output = dir.join(format!("out{level}.wasm"));
+        let run = std::process::Command::new(&tool)
+            .arg(&input)
+            .arg(level)
+            .args(["--all-features", "-g", "-o"])
+            .arg(&output)
+            .output()
+            .map_err(|e| format!("--wasm-opt: {e}"))?;
+        if !run.status.success() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!(
+                "--wasm-opt: {tool} {level} failed: {}",
+                String::from_utf8_lossy(&run.stderr).trim()
+            ));
+        }
+        let theirs = measure(&std::fs::read(&output).map_err(|e| e.to_string())?)?;
+        out.push(format!("wasm-opt {level}:"));
+        out.extend(
+            compare(&ours, &theirs)
+                .into_iter()
+                .map(|l| format!("  {l}")),
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(out)
+}
+
+/// The function bodies that cost the most gzipped: for each, how much smaller the gzipped code gets without it.
+/// Raw size alone misleads here: a body much like others costs little once gzipped, and a body of unlike bytes
+/// (tables of numbers written as instructions, say) costs nearly its raw size. Only the 30 largest bodies are
+/// tried, since each try compresses the whole code again. None for fewer than two bodies.
+pub fn gzip_cost(wasm: &[u8]) -> Result<Option<String>, String> {
+    let names = measure(wasm)?.funcs;
+    let mut bodies: Vec<&[u8]> = vec![];
+    for p in wasmparser::Parser::new(0).parse_all(wasm) {
+        if let wasmparser::Payload::CodeSectionEntry(b) = p.map_err(|e| e.to_string())? {
+            let r = b.range();
+            bodies.push(&wasm[r.start as usize..r.end as usize]);
+        }
+    }
+    if bodies.len() < 2 {
+        return Ok(None);
+    }
+    let all: Vec<u8> = bodies.concat();
+    let whole = gzipped(&all);
+    let mut order: Vec<usize> = (0..bodies.len()).collect();
+    order.sort_by_key(|k| std::cmp::Reverse(bodies[*k].len()));
+    let mut costs: Vec<(usize, usize, usize)> = vec![];
+    for k in order.into_iter().take(30) {
+        let without: Vec<u8> = bodies
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != k)
+            .flat_map(|(_, b)| b.iter().copied())
+            .collect();
+        costs.push((k, bodies[k].len(), whole.saturating_sub(gzipped(&without))));
+    }
+    costs.sort_by_key(|c| std::cmp::Reverse(c.2));
+    let shown: Vec<String> = costs
+        .iter()
+        .take(6)
+        .map(|(k, raw, gz)| {
+            let pct = if *raw == 0 { 0 } else { gz * 100 / raw };
+            format!("{} {gz} ({raw} raw, {pct}%)", names[*k].0)
+        })
+        .collect();
+    Ok(Some(format!(
+        "function bodies by what each adds to the gzipped code (bytes; the share of its raw size that survives \
+         gzip): {}",
+        shown.join(", ")
+    )))
+}

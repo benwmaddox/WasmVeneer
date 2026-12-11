@@ -15,6 +15,8 @@ fn multiply(int a, int b) : int {
 cargo run -- build file.vn [-o out.wasm]
 cargo run -- wat file.vn
 cargo run -- report file.vn        (what the optimizer kept, and what each loop does per pass)
+cargo run -- report file.vn --wasm-opt   (compared with Binaryen's wasm-opt -Oz and -O3)
+cargo run -- build file.vn --count       (counters on each loop, for report --counts)
 cargo run -- decompile file.wasm   (or file.wat)
 cargo run -- roundtrip file        (.vn, .wasm or .wat)
 ```
@@ -292,11 +294,43 @@ instruction as written. The optimizer:
   go to the first;
 - removes functions, imports, globals and memory that nothing exported can reach;
 - joins data segments that sit within 8 bytes of each other, when none overlap (each segment
-  costs a few bytes of its own).
+  costs a few bytes of its own);
+- then tidies the finished binary, in ways that never change what the module does:
+  - drops code after a `return`, `br`, `br_table`, `throw` or `unreachable` in the same block;
+  - numbers each function's locals most-used first, with locals of one type together: indexes
+    up to 127 take one byte and later ones two, and each run of one type costs bytes in the
+    declaration. Kept only when smaller (on `fast.vn`: 36 bytes);
+  - drops zero bytes at either end of an active data segment with a fixed address, in an unshared
+    memory the module makes (which starts as zeros). Not when an earlier segment writes there, or
+    when the segment does not fit the memory's first size (it must still trap);
+  - drops type entries nothing uses, and merges function types written twice (not in `rec`
+    groups).
 
 `report` also takes a built `.wasm` (or `.wat`) file: it is decompiled and looked at as it is,
 not optimized again, and the size part measures the file's own bytes. That shows what the hints
-say about another compiler's output.
+say about another compiler's output. For a built module the report also measures what the tidy
+steps above would save (and how much of that is only writing the module out again, when the
+other compiler pads its numbers), and, for each small function a loop calls, what inlining it
+everywhere does to the bytes.
+
+`report --wasm-opt` adds a comparison with Binaryen's `wasm-opt` at `-Oz` and `-O3`, laid out
+like `--against`: the totals and the functions it changed most. It runs `WASM_OPT`, else
+`wasm-opt` on the PATH, and fails if neither runs. On `fast.vn` (wasm-opt 132), `-Oz` leaves
+function bodies 9% smaller, mostly in `render`: a place to look for what this optimizer misses.
+
+`build --count` (on a `.vn` or a built `.wasm`) makes the module the report looks at with an
+exported `long` counter on each function and loop: `count fn render loop 2`, numbered as the
+report numbers loops. Run it in a benchmark, write each `count ...` export as a line
+`name value`, and `report --counts that.txt` ranks the loops by work actually done: passes times
+the expressions in a pass. Give both the same `--goal`: inlining moves loops between functions,
+so counts from another build are refused. In node:
+
+```js
+const lines = Object.entries(instance.exports)
+  .filter(([k]) => k.startsWith('count '))
+  .map(([k, g]) => `${k} ${g.value}`);
+fs.writeFileSync('counts.txt', lines.join('\n') + '\n');
+```
 
 `report new.vn --against old.wasm` (either side a source or a built module) adds what changed:
 shipped and gzipped bytes, code and data, the functions that grew or shrank most (matched by name),
@@ -378,6 +412,9 @@ size:
   - loads and stores that add a number to the address (`i32.load(p * 4 + 1024)`), which
     `i32.load[offset=1024](p * 4)` writes smaller and with one add fewer. Not automatic: past
     4 GiB the add wraps around where `offset=` traps. (Given under speed too.)
+  Then the function bodies by what each adds to the gzipped code: raw size misleads, since a body
+  much like the others costs little once gzipped (on SheepHerder, `render` is 44 KB raw and adds
+  10 KB gzipped).
   Then the data by table: each const used to address memory (in a load, a store, an `offset=`,
   or a local or function result that ends up in one) names the bytes from its address up to the
   next one, with how many are zero. A table that is mostly zero, or that a short loop could fill,
@@ -407,7 +444,13 @@ size:
   - a chain of three or more loads in a pass, each address made from the last load's value: a
     table keyed by another table's answer. One wider entry holding both answers takes one load;
   - a scan that tests the end and then the byte (`p < end && i32.load8_u(p) != 10`): with the
-    stop byte written just past the end once (`i32.store8(end, 10);`), the loop needs one test.
+    stop byte written just past the end once (`i32.store8(end, 10);`), the loop needs one test;
+  - a load made more than once in a pass from the same address, with no store, call, loop or
+    change to the address between: a local would keep the first. Engines often do this
+    themselves, so it is a place to measure;
+  - arithmetic of three operations or more that gives the same value on every pass (it reads only
+    names the loop never sets, and no globals when the loop calls something) but is worked out
+    each time. Only arithmetic that cannot trap, so moving it before the loop never adds one.
 
 The checks err towards reporting: an assignment in any branch counts.
 

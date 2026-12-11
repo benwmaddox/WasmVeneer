@@ -5,9 +5,17 @@ const USAGE: &str = "usage:
   wasmveneer build <file.vn> [-o out.wasm] [--exact] [--goal speed|size] [--strip-names]
                                              compile to a wasm binary (--strip-names leaves out the
                                              debug names section)
+  wasmveneer build <file.vn|file.wasm> --count [-o out.wasm] [--goal speed|size]
+                                             the module the report looks at, with an exported counter
+                                             (`count fn F loop N`) on each function and loop, for a
+                                             benchmark to read and write out as lines `name value`
   wasmveneer wat <file.vn|file.wasm> [--exact] [--goal speed|size] [--offsets]
                                              compile (or read) and print wat text
   wasmveneer report <file.vn|file.wasm> [--goal speed|size] [--against earlier.vn|earlier.wasm]
+                    [--wasm-opt] [--counts counts.txt]
+                                             --wasm-opt compares with Binaryen's wasm-opt -Oz and -O3
+                                             (WASM_OPT or the PATH); --counts ranks loops by what a
+                                             benchmark of the `build --count` module measured
                                              say what the optimizer left undone and why: for speed, the
                                              calls kept and what each loop does per pass; for size, what
                                              inlining did to the bytes and where they go
@@ -88,12 +96,24 @@ fn run(args: &[String]) -> Result<(), String> {
     let file = rest.first().ok_or(USAGE)?;
     match cmd.as_str() {
         "build" => {
-            let mut wasm = compile(&text(file)?).map_err(|e| format!("{file}: {e}"))?;
+            let mut wasm = if rest.iter().any(|a| a == "--count") {
+                if mode == wasmveneer::Mode::Exact {
+                    return Err("--count builds what the report looks at, which is optimized: leave out --exact".into());
+                }
+                wasmveneer::counting_build(&read(file)?, file.ends_with(".vn"), goal)
+            } else {
+                compile(&text(file)?)
+            }
+            .map_err(|e| format!("{file}: {e}"))?;
             if rest.iter().any(|a| a == "--strip-names") {
                 wasm = wasmveneer::without_names(&wasm)?;
             }
             let out = match rest.iter().position(|a| a == "-o") {
                 Some(i) => PathBuf::from(rest.get(i + 1).ok_or("-o needs a path")?),
+                // (a counting build of a .wasm must not overwrite it)
+                None if rest.iter().any(|a| a == "--count") => {
+                    Path::new(file).with_extension("count.wasm")
+                }
                 None => Path::new(file).with_extension("wasm"),
             };
             std::fs::write(&out, &wasm).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -110,6 +130,15 @@ fn run(args: &[String]) -> Result<(), String> {
             } else {
                 print!("{}", wasmveneer::to_wat(&wasm)?);
             }
+        }
+        "report"
+            if rest.iter().any(|a| a == "--against")
+                && rest.iter().any(|a| a == "--wasm-opt" || a == "--counts") =>
+        {
+            return Err(
+                "--against compares two builds; give --wasm-opt or --counts in a report of its own"
+                    .into(),
+            );
         }
         "report" if rest.iter().any(|a| a == "--against") => {
             let i = rest.iter().position(|a| a == "--against").unwrap_or(0);
@@ -128,14 +157,20 @@ fn run(args: &[String]) -> Result<(), String> {
             );
         }
         "report" => {
+            let counts = match rest.iter().position(|a| a == "--counts") {
+                Some(i) => Some(text(rest.get(i + 1).ok_or(
+                    "--counts needs the file a benchmark wrote from a `build --count` module",
+                )?)?),
+                None => None,
+            };
+            let extras = wasmveneer::Extras {
+                wasm_opt: rest.iter().any(|a| a == "--wasm-opt"),
+                counts,
+            };
             print!(
                 "{}",
-                if file.ends_with(".vn") {
-                    wasmveneer::report(&text(file)?, goal)
-                } else {
-                    wasmveneer::report_wasm(&read(file)?, goal)
-                }
-                .map_err(|e| format!("{file}: {e}"))?
+                wasmveneer::report_with(&read(file)?, file.ends_with(".vn"), goal, &extras)
+                    .map_err(|e| format!("{file}: {e}"))?
             );
         }
         "decompile" => {

@@ -95,6 +95,9 @@ thread_local! {
     /// divide gets no divide hint: it is a few times slower than a multiply, not tens, and a divide by a
     /// constant stays a divide unless the constant is a power of two.
     static FLOAT_NAMES: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
+    /// The params and locals of the function being reported: any other name is a global, which a call may
+    /// change.
+    static LOCAL_NAMES: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
 }
 
 /// Whether `e` gives a float or double, as far as its parts show.
@@ -1274,6 +1277,33 @@ fn report_loop(out: &mut String, l: LoopRef, depth: usize, number: &mut usize) {
         out.push_str(&format!("{pad}{h}\n"));
     }
     report_needed_in_arm(out, l, &pad);
+    for (load, n) in repeated_loads(l).into_iter().take(3) {
+        out.push_str(&format!(
+            "{pad}hint: `{load}` is loaded {n} times in one pass with no store, call or change to its address \
+             between: a local set from the first load saves {} loads a pass. Not done for you: engines often keep \
+             such a load in a register themselves, so measure\n",
+            n - 1
+        ));
+    }
+    let inv = invariants(l);
+    for (e, nodes, n) in inv.iter().take(3) {
+        let times = if *n > 1 {
+            format!(" ({n} times a pass)")
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "{pad}hint: `{e}` ({nodes} expressions) gives the same value on every pass but is worked out each \
+             time{times}: set it in a local before the loop. Not done for you: engines often move such work out \
+             themselves, and a value held across the loop takes a register\n"
+        ));
+    }
+    if inv.len() > 3 {
+        out.push_str(&format!(
+            "{pad}and {} more expressions that give the same value on every pass\n",
+            inv.len() - 3
+        ));
+    }
     let mut inners = vec![];
     visit_own(l, &mut |_| {}, &mut |_| {}, &mut |i| inners.push(i));
     for i in inners {
@@ -1303,6 +1333,12 @@ pub fn report(m: &Module) -> String {
                     .map(|l| l.name.clone()),
             );
         });
+        LOCAL_NAMES.with(|n| {
+            let mut n = n.borrow_mut();
+            n.clear();
+            n.extend(f.params.iter().map(|p| p.name.clone()));
+            n.extend(all_locals(f).into_iter().map(|l| l.name.clone()));
+        });
         let mut loops = vec![];
         let mut v = Visit {
             expr: &mut |_| {},
@@ -1326,6 +1362,660 @@ pub fn report(m: &Module) -> String {
     }
     if out.is_empty() {
         out.push_str("no loops\n");
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Counting passes in a benchmark
+
+/// The export name of the counter for loop `number` of `func` (numbered as the loop report numbers them), or for
+/// the function itself with no number.
+pub fn counter_name(func: &str, number: Option<usize>) -> String {
+    match number {
+        Some(n) => format!("count fn {func} loop {n}"),
+        None => format!("count fn {func}"),
+    }
+}
+
+/// Adds a counter to each function and to each loop: an exported `long` global, named by `counter_name`, that
+/// goes up by one on each call or pass. A benchmark run on the counting build then says which loops really run
+/// most, where the loop report can only say what one pass holds (see `report --counts`). Loops are numbered in
+/// the same order as the loop report, a pass through each function depth first.
+///
+/// `built_for` names what the module was built for (a goal, or a built module looked at as it is) in one more
+/// export, `count built for X`, so a report made another way refuses the counts instead of matching them to the
+/// wrong loops (inlining moves loops between functions and so changes the numbers).
+pub fn add_counters(m: &mut Module, built_for: &str) {
+    let mut globals: Vec<Item> = vec![Item::Global(Global {
+        export: Some(format!("count built for {built_for}")),
+        import: None,
+        mutable: false,
+        ty: Ty::Long,
+        name: "__count_built_for".to_string(),
+        init: Some(Expr::Lit(LitVal::Int(0), Some(Ty::Long))),
+    })];
+    for item in &mut m.items {
+        let Item::Func(f) = item else { continue };
+        let fname = f.name.clone();
+        let mut add = |number: Option<usize>, b: &mut Block| {
+            let name = format!("__count_{}", globals.len());
+            globals.push(Item::Global(Global {
+                export: Some(counter_name(&fname, number)),
+                import: None,
+                mutable: true,
+                ty: Ty::Long,
+                name: name.clone(),
+                init: Some(Expr::Lit(LitVal::Int(0), Some(Ty::Long))),
+            }));
+            b.stmts.insert(
+                0,
+                Stmt::Assign(
+                    name.clone(),
+                    Expr::Binary(
+                        BinOp::Add,
+                        Box::new(Expr::Var(name)),
+                        Box::new(Expr::Lit(LitVal::Int(1), Some(Ty::Long))),
+                    ),
+                ),
+            );
+        };
+        let mut number = 0;
+        // the same order as `report`: the leading declarations' values, then the body
+        for l in &mut f.locals {
+            if let Some(e) = &mut l.init {
+                count_expr_mut(e, &mut number, &mut add);
+            }
+        }
+        count_block_mut(&mut f.body, &mut number, &mut add);
+        add(None, &mut f.body);
+    }
+    m.items.extend(globals);
+}
+
+type AddCounter<'a> = dyn FnMut(Option<usize>, &mut Block) + 'a;
+
+fn count_loop_mut(
+    cond: Option<&mut Expr>,
+    body: &mut Block,
+    number: &mut usize,
+    add: &mut AddCounter,
+) {
+    *number += 1;
+    let mine = *number;
+    // loops inside are numbered after this one, as the report does
+    if let Some(c) = cond {
+        count_expr_mut(c, number, add);
+    }
+    count_block_mut(body, number, add);
+    add(Some(mine), body);
+}
+
+fn count_block_mut(b: &mut Block, number: &mut usize, add: &mut AddCounter) {
+    for s in &mut b.stmts {
+        count_stmt_mut(s, number, add);
+    }
+    if let Some(t) = &mut b.tail {
+        count_expr_mut(t, number, add);
+    }
+}
+
+fn count_stmt_mut(s: &mut Stmt, number: &mut usize, add: &mut AddCounter) {
+    match s {
+        Stmt::While { cond, body, .. } => count_loop_mut(Some(cond), body, number, add),
+        Stmt::Expr(e)
+        | Stmt::Assign(_, e)
+        | Stmt::Local(Local { init: Some(e), .. })
+        | Stmt::Let(_, e)
+        | Stmt::BrIf(_, e)
+        | Stmt::BrTable(_, _, None, e)
+        | Stmt::Return(Some(e))
+        | Stmt::Br(_, Some(e)) => count_expr_mut(e, number, add),
+        Stmt::BrTable(_, _, Some(v), e) => {
+            count_expr_mut(v, number, add);
+            count_expr_mut(e, number, add);
+        }
+        _ => {}
+    }
+}
+
+fn count_expr_mut(e: &mut Expr, number: &mut usize, add: &mut AddCounter) {
+    match e {
+        Expr::Loop { params, body, .. } => {
+            // (the report counts a loop's params as part of it)
+            *number += 1;
+            let mine = *number;
+            params
+                .iter_mut()
+                .for_each(|p| count_expr_mut(&mut p.init, number, add));
+            count_block_mut(body, number, add);
+            add(Some(mine), body);
+        }
+        Expr::Lit(..) | Expr::Var(_) => {}
+        Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Tee(_, x) => count_expr_mut(x, number, add),
+        Expr::Binary(_, a, b) => {
+            count_expr_mut(a, number, add);
+            count_expr_mut(b, number, add);
+        }
+        Expr::Call(_, args) | Expr::Op { args, .. } | Expr::Tuple(args) => {
+            args.iter_mut().for_each(|a| count_expr_mut(a, number, add))
+        }
+        Expr::BrIf { value, cond, .. } => {
+            count_expr_mut(value, number, add);
+            count_expr_mut(cond, number, add);
+        }
+        Expr::BrOn { value, .. } => count_expr_mut(value, number, add),
+        Expr::If {
+            params,
+            cond,
+            then,
+            els,
+            ..
+        } => {
+            params
+                .iter_mut()
+                .for_each(|p| count_expr_mut(&mut p.init, number, add));
+            count_expr_mut(cond, number, add);
+            count_block_mut(then, number, add);
+            if let Some(b) = els {
+                count_block_mut(b, number, add);
+            }
+        }
+        Expr::Block { params, body, .. } => {
+            params
+                .iter_mut()
+                .for_each(|p| count_expr_mut(&mut p.init, number, add));
+            count_block_mut(body, number, add);
+        }
+    }
+}
+
+/// Each loop as the report numbers it: (function, number, title, expressions and loads in one pass).
+fn numbered(m: &Module) -> Vec<(String, usize, String, usize, usize)> {
+    fn walk<'a>(
+        f: &str,
+        l: LoopRef<'a>,
+        number: &mut usize,
+        out: &mut Vec<(String, usize, String, usize, usize)>,
+    ) {
+        *number += 1;
+        let p = pass_of(l);
+        out.push((f.to_string(), *number, title(l), p.exprs, p.loads));
+        let mut inners = vec![];
+        visit_own(l, &mut |_| {}, &mut |_| {}, &mut |i| inners.push(i));
+        for i in inners {
+            walk(f, i, number, out);
+        }
+    }
+    let mut out = vec![];
+    for item in &m.items {
+        let Item::Func(f) = item else { continue };
+        let mut loops = vec![];
+        let mut v = Visit {
+            expr: &mut |_| {},
+            stmt: &mut |_| {},
+            inner: &mut |l| loops.push(l),
+        };
+        for l in &f.locals {
+            if let Some(e) = &l.init {
+                v.expr(e);
+            }
+        }
+        v.block(&f.body);
+        let mut number = 0;
+        for l in loops {
+            walk(&f.name, l, &mut number, &mut out);
+        }
+    }
+    out
+}
+
+/// The part of the report that a benchmark run measured: `counts` holds lines `name value`, one for each
+/// counter export of a counting build (see `add_counters`). Loops and functions come ranked by how much work
+/// ran in them: passes times the expressions in a pass.
+pub fn counts_report(m: &Module, counts: &str, built_for: &str) -> Result<String, String> {
+    let mut got: HashMap<String, u64> = HashMap::new();
+    for line in counts.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some(rest) = line.strip_prefix("count built for ") {
+            let theirs = rest
+                .rsplit_once(char::is_whitespace)
+                .map_or(rest, |r| r.0)
+                .trim();
+            if theirs != built_for {
+                return Err(format!(
+                    "counts: they come from a counting build made for {theirs}, and this report is for {built_for}: \
+                     the loops would not match (give the same --goal to both)"
+                ));
+            }
+            continue;
+        }
+        let (name, v) = line
+            .rsplit_once(char::is_whitespace)
+            .ok_or_else(|| format!("counts: `{line}` is not `name value`"))?;
+        let v: u64 = v
+            .trim()
+            .parse()
+            .map_err(|_| format!("counts: `{v}` in `{line}` is not a count"))?;
+        got.insert(name.trim().to_string(), v);
+    }
+    let loops = numbered(m);
+    let mut matched = 0;
+    // (expressions run, line)
+    let mut rows: Vec<(u64, String)> = vec![];
+    for (f, n, title, exprs, loads) in &loops {
+        let Some(&passes) = got.get(&counter_name(f, Some(*n))) else {
+            continue;
+        };
+        matched += 1;
+        if passes == 0 {
+            continue;
+        }
+        let work = passes * *exprs as u64;
+        rows.push((
+            work,
+            format!(
+                "fn {f} loop {n} ({title}): {passes} passes, {exprs} expressions and {loads} loads each: about {work} \
+                 expressions run"
+            ),
+        ));
+    }
+    let mut calls: Vec<(u64, String)> = vec![];
+    for item in &m.items {
+        let Item::Func(f) = item else { continue };
+        if let Some(&c) = got.get(&counter_name(&f.name, None)) {
+            matched += 1;
+            if c > 0 {
+                calls.push((c, format!("{} x{c}", f.name)));
+            }
+        }
+    }
+    if matched == 0 {
+        return Err(
+            "counts: no line names a loop or function of this module; the counts come from `build --count` of the \
+             same source"
+                .into(),
+        );
+    }
+    rows.sort_by_key(|r| std::cmp::Reverse(r.0));
+    calls.sort_by_key(|c| std::cmp::Reverse(c.0));
+    let total: u64 = rows.iter().map(|r| r.0).sum();
+    let mut out = String::new();
+    for (work, line) in rows.iter().take(12) {
+        let share = if total == 0 {
+            0.0
+        } else {
+            *work as f64 * 100.0 / total as f64
+        };
+        out.push_str(&format!("  {line} ({share:.0}% of the loop work)\n"));
+    }
+    if rows.len() > 12 {
+        out.push_str(&format!("  and {} more loops that ran\n", rows.len() - 12));
+    }
+    let never: Vec<String> = loops
+        .iter()
+        .filter(|(f, n, ..)| got.get(&counter_name(f, Some(*n))) == Some(&0))
+        .map(|(f, n, ..)| format!("{f} loop {n}"))
+        .collect();
+    if !never.is_empty() {
+        out.push_str(&format!("  loops that never ran: {}\n", never.join(", ")));
+    }
+    if !calls.is_empty() {
+        out.push_str(&format!(
+            "  calls: {}\n",
+            calls
+                .iter()
+                .take(12)
+                .map(|c| c.1.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Repeated loads and work that does not change inside a loop
+
+fn is_memory_write(name: &str) -> bool {
+    name.contains(".store")
+        || name.contains("atomic")
+        || (name.starts_with("memory.") && name != "memory.size")
+        || name.starts_with("table.")
+}
+
+/// What one statement of a pass does, for following loads through a pass in order.
+#[derive(Default)]
+struct StepFx {
+    /// each plain load: its text and the names its address reads
+    loads: Vec<(String, BTreeSet<String>)>,
+    /// writes memory, calls, or holds a loop: anything may change after it
+    barrier: bool,
+    assigned: BTreeSet<String>,
+}
+
+fn step_fx<'a>(walk: impl FnOnce(&mut Visit<'a, '_>)) -> StepFx {
+    let fx = RefCell::new(StepFx::default());
+    let mut v = Visit {
+        expr: &mut |e| {
+            let mut fx = fx.borrow_mut();
+            match e {
+                Expr::Op { name, .. } if name.contains(".load") && !name.contains("atomic") => {
+                    fx.loads.push((expr_text(e), names_read(e)));
+                }
+                Expr::Op { name, .. } if is_memory_write(name) || name.starts_with("call") => {
+                    fx.barrier = true
+                }
+                Expr::Call(..) => fx.barrier = true,
+                Expr::Tee(n, _) => {
+                    fx.assigned.insert(n.clone());
+                }
+                Expr::If { params, .. } | Expr::Block { params, .. } => {
+                    fx.assigned.extend(params.iter().map(|p| p.name.clone()));
+                }
+                _ => {}
+            }
+        },
+        stmt: &mut |s| {
+            let mut fx = fx.borrow_mut();
+            match s {
+                Stmt::Assign(n, _) => {
+                    fx.assigned.insert(n.clone());
+                }
+                Stmt::Local(l) => {
+                    fx.assigned.insert(l.name.clone());
+                }
+                Stmt::Let(ns, _) => fx.assigned.extend(ns.iter().cloned()),
+                _ => {}
+            }
+        },
+        inner: &mut |_| fx.borrow_mut().barrier = true,
+    };
+    walk(&mut v);
+    fx.into_inner()
+}
+
+/// Loads a pass makes more than once from the same address with nothing between that could change what they
+/// give: no store or other memory write, no call, no loop, and no change to a name the address reads. Followed
+/// statement by statement through the loop's own body (a statement holding a write is a barrier as a whole).
+/// Gives each load and how many times it is made, most first.
+fn repeated_loads(l: LoopRef) -> Vec<(String, usize)> {
+    let (cond, body) = parts(l);
+    let mut tracked: Vec<(String, BTreeSet<String>, usize)> = vec![];
+    let mut found: Vec<(String, usize)> = vec![];
+    let mut step = |fx: StepFx, tracked: &mut Vec<(String, BTreeSet<String>, usize)>| {
+        if fx.barrier {
+            found.extend(tracked.drain(..).filter(|t| t.2 > 1).map(|t| (t.0, t.2)));
+            return;
+        }
+        for (text, reads) in fx.loads {
+            match tracked.iter_mut().find(|t| t.0 == text) {
+                Some(t) => t.2 += 1,
+                None => tracked.push((text, reads, 1)),
+            }
+        }
+        let (gone, kept): (Vec<_>, Vec<_>) = tracked
+            .drain(..)
+            .partition(|t| t.1.iter().any(|n| fx.assigned.contains(n)));
+        found.extend(gone.into_iter().filter(|t| t.2 > 1).map(|t| (t.0, t.2)));
+        *tracked = kept;
+    };
+    if let Some(c) = cond {
+        step(step_fx(|v| v.expr(c)), &mut tracked);
+    }
+    for s in &body.stmts {
+        step(step_fx(|v| v.stmt(s)), &mut tracked);
+    }
+    if let Some(t) = &body.tail {
+        step(step_fx(|v| v.expr(t)), &mut tracked);
+    }
+    found.extend(tracked.into_iter().filter(|t| t.2 > 1).map(|t| (t.0, t.2)));
+    found.sort_by_key(|f| std::cmp::Reverse(f.1));
+    found
+}
+
+/// An instruction that gives the same answer for the same arguments and cannot trap.
+fn pure_op(name: &str) -> bool {
+    const NUMERIC: [&str; 12] = [
+        "i32.", "i64.", "f32.", "f64.", "v128.", "i8x16.", "i16x8.", "i32x4.", "i64x2.", "f32x4.",
+        "f64x2.", "f16x8.",
+    ];
+    const NOT: [&str; 7] = [
+        ".load", ".store", "atomic", ".div", ".rem", "trunc_f", "const",
+    ];
+    NUMERIC.iter().any(|p| name.starts_with(p)) && !NOT.iter().any(|n| name.contains(n))
+}
+
+/// Whether `e` gives the same value on every pass of a loop that sets the names in `assigned` (and calls
+/// something, when `calls`: then globals may change too). Only plain arithmetic that cannot trap counts, so
+/// moving it before the loop never adds a trap.
+fn invariant(e: &Expr, assigned: &BTreeSet<String>, calls: bool) -> bool {
+    match e {
+        Expr::Lit(..) => true,
+        Expr::Var(n) => {
+            !assigned.contains(n) && (!calls || LOCAL_NAMES.with(|l| l.borrow().contains(n)))
+        }
+        Expr::Unary(_, x) | Expr::Cast(x, _) => invariant(x, assigned, calls),
+        Expr::Binary(op, a, b) => {
+            let traps = matches!(op, BinOp::Div | BinOp::Rem) && !is_float(a) && !is_float(b);
+            !traps && invariant(a, assigned, calls) && invariant(b, assigned, calls)
+        }
+        Expr::Op { name, args, .. } => {
+            pure_op(name) && args.iter().all(|a| invariant(a, assigned, calls))
+        }
+        _ => false,
+    }
+}
+
+/// The operations in `e` (not counting names, literals and casts), and whether it reads any name.
+fn work_in(e: &Expr) -> (usize, bool) {
+    match e {
+        Expr::Lit(..) => (0, false),
+        Expr::Var(_) => (0, true),
+        Expr::Unary(_, x) => {
+            let (n, v) = work_in(x);
+            (n + 1, v)
+        }
+        Expr::Cast(x, _) => work_in(x),
+        Expr::Binary(_, a, b) => {
+            let (n, v) = work_in(a);
+            let (m, w) = work_in(b);
+            (n + m + 1, v || w)
+        }
+        Expr::Op { args, .. } => args
+            .iter()
+            .map(work_in)
+            .fold((1, false), |(n, v), (m, w)| (n + m, v || w)),
+        _ => (0, false),
+    }
+}
+
+/// The largest expressions in a loop's own pass that give the same value every pass (see `invariant`): each
+/// with its size in expressions and how many times one pass works it out, biggest first. Only those of three
+/// operations or more; vector constants are left out (they have a hint of their own), and so are expressions
+/// with no name in them (the optimizer folds those).
+fn invariants(l: LoopRef) -> Vec<(String, usize, usize)> {
+    let assigned_cell: RefCell<BTreeSet<String>> = RefCell::new(BTreeSet::new());
+    let mut calls = false;
+    visit_all(
+        l,
+        &mut |e| match e {
+            Expr::Tee(n, _) => {
+                assigned_cell.borrow_mut().insert(n.clone());
+            }
+            Expr::If { params, .. } | Expr::Block { params, .. } | Expr::Loop { params, .. } => {
+                assigned_cell
+                    .borrow_mut()
+                    .extend(params.iter().map(|p| p.name.clone()));
+            }
+            Expr::Call(..) => calls = true,
+            Expr::Op { name, .. } if name.starts_with("call") => calls = true,
+            _ => {}
+        },
+        &mut |s| match s {
+            Stmt::Assign(n, _) => {
+                assigned_cell.borrow_mut().insert(n.clone());
+            }
+            Stmt::Local(l) => {
+                assigned_cell.borrow_mut().insert(l.name.clone());
+            }
+            Stmt::Let(ns, _) => assigned_cell.borrow_mut().extend(ns.iter().cloned()),
+            _ => {}
+        },
+    );
+    let mut assigned = assigned_cell.into_inner();
+    // a loop's own params are set on each pass
+    if let LoopRef::Loop(Expr::Loop { params, .. }) = l {
+        assigned.extend(params.iter().map(|p| p.name.clone()));
+    }
+    let mut found: Vec<(String, usize, usize)> = vec![];
+    fn find(e: &Expr, a: &BTreeSet<String>, calls: bool, found: &mut Vec<(String, usize, usize)>) {
+        if let Expr::Loop { .. } = e {
+            return;
+        }
+        if invariant(e, a, calls) {
+            let (work, reads) = work_in(e);
+            // one or two operations (`p + 1`, `(i << 2) + 64`) cost about what holding them in a register
+            // across the loop does, and engines move such address arithmetic out themselves
+            if work >= 3 && reads && !is_vector_const(e) {
+                let text = short(e);
+                match found.iter_mut().find(|f| f.0 == text) {
+                    Some(f) => f.2 += 1,
+                    None => found.push((text, count_nodes(e), 1)),
+                }
+            }
+            return;
+        }
+        match e {
+            Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Tee(_, x) => find(x, a, calls, found),
+            Expr::Binary(_, x, y) => {
+                find(x, a, calls, found);
+                find(y, a, calls, found);
+            }
+            Expr::Call(_, args) | Expr::Op { args, .. } | Expr::Tuple(args) => {
+                args.iter().for_each(|x| find(x, a, calls, found))
+            }
+            Expr::BrIf { value, cond, .. } => {
+                find(value, a, calls, found);
+                find(cond, a, calls, found);
+            }
+            Expr::BrOn { value, .. } => find(value, a, calls, found),
+            Expr::If {
+                params,
+                cond,
+                then,
+                els,
+                ..
+            } => {
+                params.iter().for_each(|p| find(&p.init, a, calls, found));
+                find(cond, a, calls, found);
+                find_block(then, a, calls, found);
+                if let Some(b) = els {
+                    find_block(b, a, calls, found);
+                }
+            }
+            Expr::Block { params, body, .. } => {
+                params.iter().for_each(|p| find(&p.init, a, calls, found));
+                find_block(body, a, calls, found);
+            }
+            _ => {}
+        }
+    }
+    fn find_block(
+        b: &Block,
+        a: &BTreeSet<String>,
+        calls: bool,
+        found: &mut Vec<(String, usize, usize)>,
+    ) {
+        for s in &b.stmts {
+            match s {
+                Stmt::While { .. } => {}
+                Stmt::Expr(e)
+                | Stmt::Assign(_, e)
+                | Stmt::Local(Local { init: Some(e), .. })
+                | Stmt::Let(_, e)
+                | Stmt::BrIf(_, e)
+                | Stmt::BrTable(_, _, None, e)
+                | Stmt::Return(Some(e))
+                | Stmt::Br(_, Some(e)) => find(e, a, calls, found),
+                Stmt::BrTable(_, _, Some(v), e) => {
+                    find(v, a, calls, found);
+                    find(e, a, calls, found);
+                }
+                _ => {}
+            }
+        }
+        if let Some(t) = &b.tail {
+            find(t, a, calls, found);
+        }
+    }
+    let (cond, body) = parts(l);
+    if let Some(c) = cond {
+        find(c, &assigned, calls, &mut found);
+    }
+    find_block(body, &assigned, calls, &mut found);
+    found.sort_by_key(|f| std::cmp::Reverse(f.1 * f.2));
+    found
+}
+
+fn count_nodes(e: &Expr) -> usize {
+    let mut n = 0;
+    let mut v = Visit {
+        expr: &mut |_| n += 1,
+        stmt: &mut |_| {},
+        inner: &mut |_| {},
+    };
+    v.expr(e);
+    n
+}
+
+/// Each call a loop's own pass makes to a named function: (caller, loop number as the report numbers it,
+/// callee, calls in one pass).
+pub fn calls_in_loops(m: &Module) -> Vec<(String, usize, String, usize)> {
+    let mut out = vec![];
+    for item in &m.items {
+        let Item::Func(f) = item else { continue };
+        let mut loops = vec![];
+        let mut v = Visit {
+            expr: &mut |_| {},
+            stmt: &mut |_| {},
+            inner: &mut |l| loops.push(l),
+        };
+        for l in &f.locals {
+            if let Some(e) = &l.init {
+                v.expr(e);
+            }
+        }
+        v.block(&f.body);
+        fn walk<'a>(
+            f: &str,
+            l: LoopRef<'a>,
+            number: &mut usize,
+            out: &mut Vec<(String, usize, String, usize)>,
+        ) {
+            *number += 1;
+            let mine = *number;
+            let mut calls: BTreeMap<String, usize> = BTreeMap::new();
+            visit_own(
+                l,
+                &mut |e| {
+                    if let Expr::Call(c, _) = e {
+                        *calls.entry(c.clone()).or_default() += 1;
+                    }
+                },
+                &mut |_| {},
+                &mut |_| {},
+            );
+            out.extend(calls.into_iter().map(|(c, k)| (f.to_string(), mine, c, k)));
+            let mut inners = vec![];
+            visit_own(l, &mut |_| {}, &mut |_| {}, &mut |i| inners.push(i));
+            for i in inners {
+                walk(f, i, number, out);
+            }
+        }
+        let mut number = 0;
+        for l in loops {
+            walk(&f.name, l, &mut number, &mut out);
+        }
     }
     out
 }

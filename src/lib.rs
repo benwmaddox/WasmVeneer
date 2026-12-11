@@ -16,6 +16,7 @@ pub mod parser;
 mod place;
 pub mod print;
 pub mod sizes;
+pub mod tidy;
 pub mod types;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,11 +56,72 @@ fn compile_checked(src: &str) -> Result<(ast::Module, Vec<u8>), String> {
     Ok((m, exact))
 }
 
+/// Parts of the report that are only made when asked for.
+#[derive(Default, Clone)]
+pub struct Extras {
+    /// Compare with Binaryen's wasm-opt at -Oz and -O3 (`report --wasm-opt`).
+    pub wasm_opt: bool,
+    /// What a benchmark run of the counting build measured (`report --counts file`): lines `name value`.
+    pub counts: Option<String>,
+}
+
+/// The report on a source (`.vn` text, built for `goal`) or a built module (wasm bytes or wat text), with the
+/// parts `extras` asks for.
+pub fn report_with(
+    bytes: &[u8],
+    is_source: bool,
+    goal: Goal,
+    extras: &Extras,
+) -> Result<String, String> {
+    if is_source {
+        let src = std::str::from_utf8(bytes).map_err(|_| "not UTF-8 text".to_string())?;
+        report_on(src, goal, None, extras).map(|r| r.0)
+    } else {
+        let wasm = wat::parse_bytes(bytes).map_err(|e| e.to_string())?;
+        let src = print::print(&decompile::decompile(&wasm)?);
+        report_on(&src, goal, Some(&wasm), extras).map(|r| r.0)
+    }
+}
+
+/// What a counting build, and the report its counts go with, were made for.
+fn built_for(goal: Goal, built: bool) -> String {
+    if built {
+        "a built module".to_string()
+    } else {
+        format!("goal {}", goal.name())
+    }
+}
+
+/// The counting build (`build --count`): the same module as the report looks at (a source optimized for
+/// `goal`, or a built module as it is), with a counter on each function and loop. Run it in a benchmark, write
+/// each `count ...` export's value as a line `name value`, and give the file to `report --counts`.
+pub fn counting_build(bytes: &[u8], is_source: bool, goal: Goal) -> Result<Vec<u8>, String> {
+    let (mut m, optimize) = if is_source {
+        let src = std::str::from_utf8(bytes).map_err(|_| "not UTF-8 text".to_string())?;
+        let mut m = parser::parse(src)?;
+        comptime::resolve(&mut m)?;
+        compile::compile(&m)?;
+        (m, true)
+    } else {
+        let wasm = wat::parse_bytes(bytes).map_err(|e| e.to_string())?;
+        (decompile::decompile(&wasm)?, false)
+    };
+    if optimize {
+        opt::optimize_for(&mut m, goal);
+    }
+    loops::add_counters(&mut m, &built_for(goal, !optimize));
+    if optimize {
+        compile::compile_with(&m, true)
+    } else {
+        compile::compile(&m)
+    }
+}
+
 /// The report for `goal`: what the optimizer left undone and why, in a speed part (calls kept, and what each
 /// loop does per pass) and a size part (what inlining did to the bytes, functions removed, data segments, and
 /// where the bytes go). The speed goal shows the speed part, the size goal the size part, no goal both.
 pub fn report(src: &str, goal: Goal) -> Result<String, String> {
-    report_on(src, goal, None).map(|r| r.0)
+    report_on(src, goal, None, &Extras::default()).map(|r| r.0)
 }
 
 /// A report on `new` and what changed since `old`: sizes, the functions that grew or shrank, and the hints and
@@ -73,13 +135,13 @@ pub fn report_against(
     let run = |(bytes, is_source): (&[u8], bool)| -> Result<(String, Vec<u8>), String> {
         if is_source {
             let src = std::str::from_utf8(bytes).map_err(|_| "not UTF-8 text".to_string())?;
-            report_on(src, goal, None)
+            report_on(src, goal, None, &Extras::default())
         } else {
             let wasm = wat::parse_bytes(bytes)
                 .map_err(|e| e.to_string())?
                 .into_owned();
             let src = print::print(&decompile::decompile(&wasm)?);
-            report_on(&src, goal, Some(&wasm))
+            report_on(&src, goal, Some(&wasm), &Extras::default())
         }
     };
     let (new_report, new_wasm) = run(new)?;
@@ -103,23 +165,33 @@ pub fn report_against(
 pub fn report_wasm(bytes: &[u8], goal: Goal) -> Result<String, String> {
     let wasm = wat::parse_bytes(bytes).map_err(|e| e.to_string())?;
     let src = print::print(&decompile::decompile(&wasm)?);
-    report_on(&src, goal, Some(&wasm)).map(|r| r.0)
+    report_on(&src, goal, Some(&wasm), &Extras::default()).map(|r| r.0)
 }
 
 /// The report on `src`; with `built`, the module it was decompiled from (left as it is, and measured).
-fn report_on(src: &str, goal: Goal, built: Option<&[u8]>) -> Result<(String, Vec<u8>), String> {
+fn report_on(
+    src: &str,
+    goal: Goal,
+    built: Option<&[u8]>,
+    extras: &Extras,
+) -> Result<(String, Vec<u8>), String> {
     let mut m = parser::parse(src)?;
     let addresses = sizes::address_consts(&m);
     let consts = comptime::resolve_keeping(&mut m)?;
     // the same checks as a build, so a report is only made for code that compiles
     compile::compile(&m)?;
     let (notes, wasm) = match built {
-        // someone else's module: no optimizing, and its own bytes
-        Some(b) => (opt::Notes::default(), b.to_vec()),
+        // someone else's module: no optimizing, and its own bytes, but what the always-safe cleanups would save
+        Some(b) => {
+            let mut notes = opt::Notes::default();
+            notes.size.extend(tidy_suggestion(b)?);
+            (notes, b.to_vec())
+        }
         None => {
-            let notes = opt::optimize_for(&mut m, goal);
-            let wasm = compile::compile_with(&m, true)
+            let mut notes = opt::optimize_for(&mut m, goal);
+            let (wasm, stats) = compile::compile_optimized(&m)
                 .map_err(|e| format!("internal error in the optimizer: {e}"))?;
+            notes.size.extend(stats.lines());
             (notes, wasm)
         }
     };
@@ -143,6 +215,12 @@ fn report_on(src: &str, goal: Goal, built: Option<&[u8]>) -> Result<(String, Vec
         for n in opt::offset_hints(&m) {
             line(&mut out, &n);
         }
+        // (for a source, the optimizer already inlined small functions, and said why it kept the rest)
+        if built.is_some() {
+            for n in opt::loop_call_hints(&m) {
+                line(&mut out, &n);
+            }
+        }
         out.push_str(if built.is_some() {
             "\nspeed: loops (one pass, loops inside it counted on their own):\n"
         } else {
@@ -158,6 +236,9 @@ fn report_on(src: &str, goal: Goal, built: Option<&[u8]>) -> Result<(String, Vec
         for n in sizes::breakdown(&wasm, &consts, &addresses)? {
             line(&mut out, &n);
         }
+        if let Some(n) = sizes::gzip_cost(&wasm)? {
+            line(&mut out, &n);
+        }
         for n in opt::export_hints(&m) {
             line(&mut out, &n);
         }
@@ -171,7 +252,58 @@ fn report_on(src: &str, goal: Goal, built: Option<&[u8]>) -> Result<(String, Vec
             }
         }
     }
+    if let Some(counts) = &extras.counts {
+        out.push_str("\nmeasured: what ran most in the benchmark (from the counting build)\n");
+        out.push_str(&loops::counts_report(
+            &m,
+            counts,
+            &built_for(goal, built.is_some()),
+        )?);
+    }
+    if extras.wasm_opt {
+        out.push_str("\ncompared with wasm-opt (shipped bytes, names left out):\n");
+        for l in sizes::wasm_opt_lines(&wasm)? {
+            line(&mut out, &l);
+        }
+    }
     Ok((out, wasm))
+}
+
+/// What `tidy`'s cleanups (which never change what a module does) would do to a module someone else built,
+/// measured on its shipped bytes.
+fn tidy_suggestion(wasm: &[u8]) -> Result<Vec<String>, String> {
+    use wasm_encoder::reencode::Reencode;
+    let (tidied, stats) = tidy::tidy(wasm)?;
+    let lines = stats.lines();
+    let a = without_custom_sections(wasm)?;
+    let b = without_custom_sections(&tidied)?;
+    if b.len() >= a.len() {
+        return Ok(vec![]);
+    }
+    let mut out = vec![format!(
+        "suggestion: cleanups that never change what the module does would make it {} bytes smaller raw and {} \
+         gzipped ({} and {} after); this compiler does them on its own builds:",
+        a.len() as i64 - b.len() as i64,
+        sizes::gzipped(&a) as i64 - sizes::gzipped(&b) as i64,
+        b.len(),
+        sizes::gzipped(&b)
+    )];
+    out.extend(lines.into_iter().map(|l| format!("  {l}")));
+    // Writing the module out again with nothing changed can already shrink it: another compiler may pad numbers
+    // (a LEB128 with spare bytes, so it can patch them later) or size sections loosely.
+    let mut same = wasm_encoder::Module::new();
+    wasm_encoder::reencode::RoundtripReencoder
+        .parse_core_module(&mut same, wasmparser::Parser::new(0), wasm)
+        .map_err(|e| e.to_string())?;
+    let same = without_custom_sections(&same.finish())?;
+    let encoding = a.len() as i64 - same.len() as i64;
+    if encoding > 0 {
+        out.push(format!(
+            "  {encoding} of those bytes come from writing the same module out again: it encodes some numbers \
+             or sizes longer than they need to be (padded LEB128)"
+        ));
+    }
+    Ok(out)
 }
 
 /// A wasm binary, or wat text, to source text.
