@@ -16,10 +16,10 @@ use "std/types";
 // ---------------------------------------------------------------------------
 // Where things are in memory
 
-// A weekday, 0 (Monday) to 6, kept in one byte, and a month number, 1 to 12. Checked while compiling: the
+// A weekday, 0 (Monday) to 6, and a month number, 1 to 12, each kept in one byte. Checked while compiling: the
 // tables below can only be given one of these.
 type Day = Range(0, 6, uint8);
-type MonthNumber = Range(1, 12);
+type MonthNumber = Range(1, 12, uint8);
 
 // A month's slot in the month table: its three-letter name (as loaded, with 0 in the fourth byte) and number.
 record Month { int name; MonthNumber month; }
