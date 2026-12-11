@@ -80,6 +80,8 @@ struct Lower {
     never_fail: Vec<String>,
     /// The loops around the code being checked, innermost last, as text for the report (`while i < n`).
     loops: Vec<String>,
+    /// Each read and write of memory at run time, and where it can land when that is known (see `crate::reach`).
+    accesses: Vec<Access>,
     /// see `text_room`
     text_at: Result<u64, String>,
     /// What is known of each local's value here (see `prove`): from if-guards, early returns and what was
@@ -718,7 +720,16 @@ impl Lower {
                 }
             }
             Expr::Call(..) => self.call(e, env),
-            Expr::Op { args, .. } | Expr::Tuple(args) => {
+            Expr::Op {
+                name, keys, args, ..
+            } => {
+                for a in args.iter_mut() {
+                    self.plain(a, env)?;
+                }
+                self.access(name, keys, args, env);
+                Ok(Vt::Plain)
+            }
+            Expr::Tuple(args) => {
                 for a in args {
                     self.plain(a, env)?;
                 }
@@ -1370,11 +1381,12 @@ impl Lower {
                         counters.push((n.clone(), if up { f.0 } else { f.1 }, up));
                     }
                 }
-                let noted = (self.notes.len(), self.never_fail.len());
+                let noted = (self.notes.len(), self.never_fail.len(), self.accesses.len());
                 loop {
                     // (a walk that is tried again says what it found again)
                     self.notes.truncate(noted.0);
                     self.never_fail.truncate(noted.1);
+                    self.accesses.truncate(noted.2);
                     *body = original.clone();
                     self.facts = before.clone();
                     forget(&mut self.facts, &changed);
@@ -1686,6 +1698,7 @@ pub fn lower_noting(m: &mut Module) -> R<(HashSet<String>, Notes)> {
             Notes {
                 proofs: vec![],
                 never_fail: vec![],
+                accesses: vec![],
             },
         ));
     }
@@ -1710,6 +1723,7 @@ pub fn lower_noting(m: &mut Module) -> R<(HashSet<String>, Notes)> {
         notes: vec![],
         never_fail: vec![],
         loops: vec![],
+        accesses: vec![],
     };
     // The members become functions where the type was declared, so consts after it can call them.
     let mut items: Vec<Item> = vec![];
@@ -1951,15 +1965,10 @@ pub fn lower_noting(m: &mut Module) -> R<(HashSet<String>, Notes)> {
                 l.globals.insert(g.name.clone(), g.ty);
             }
             Item::Const(c) => {
-                let whole = match &c.value {
-                    Expr::Lit(LitVal::Int(v), _) => Some(*v as i128),
-                    Expr::Unary(UnOp::Neg, x) => match &**x {
-                        Expr::Lit(LitVal::Int(v), _) => Some(-(*v as i128)),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                if let (Some(v), Ty::Int | Ty::Long) = (whole, c.ty) {
+                if let Some(w) = Width::of(c.ty).filter(|_| matches!(c.ty, Ty::Int | Ty::Long))
+                    && let Some(v) = fold(&c.value, &l.values)
+                    && w.fit((v, v)).is_some()
+                {
                     l.values.insert(c.name.clone(), v);
                 }
                 l.consts.insert(
@@ -2152,6 +2161,7 @@ pub fn lower_noting(m: &mut Module) -> R<(HashSet<String>, Notes)> {
         Notes {
             proofs: l.notes,
             never_fail: l.never_fail,
+            accesses: l.accesses,
         },
     ))
 }
@@ -2162,6 +2172,8 @@ pub struct Notes {
     pub proofs: Vec<String>,
     /// tests written in the source that always come out the same way, so they (or part of them) can go
     pub never_fail: Vec<String>,
+    /// each read and write of memory at run time (see `crate::reach`)
+    pub accesses: Vec<Access>,
 }
 
 /// Puts every member call in place (operators, methods, `T.check`, and any member a member calls) and removes
@@ -2190,7 +2202,7 @@ pub fn inline_members(m: &mut Module, names: &HashSet<String>) -> R<()> {
 // outright. Any other check is tried on every value of the span while compiling, up to TRY_LIMIT of them.
 
 /// The values a number can have, both ends included.
-type Span = (i128, i128);
+pub type Span = (i128, i128);
 
 /// The most values a check is tried on while compiling.
 const TRY_LIMIT: i128 = 1 << 16;
@@ -2282,6 +2294,96 @@ fn show_span(s: Span) -> String {
     } else {
         format!("from {} to {}", s.0, s.1)
     }
+}
+
+/// A const's value worked out from numbers and the consts above it, with `+`, `-`, `*`, `&`, `|`, `^` and `-x`:
+/// these agree with wasm's wrapping arithmetic on the low 32 (or 64) bits, so when the whole result fits the
+/// const's type it is the value comptime gives (the caller checks that). Layout regions are written this way.
+fn fold(e: &Expr, values: &HashMap<String, i128>) -> Option<i128> {
+    Some(match e {
+        Expr::Lit(LitVal::Int(v), _) => *v,
+        Expr::Var(n) => *values.get(n)?,
+        Expr::Unary(UnOp::Neg, x) => fold(x, values)?.checked_neg()?,
+        Expr::Binary(op, a, b) => {
+            let (x, y) = (fold(a, values)?, fold(b, values)?);
+            // (kept far from i128's ends, so nothing here overflows)
+            if x.abs() > 1 << 64 || y.abs() > 1 << 64 {
+                return None;
+            }
+            match op {
+                BinOp::Add => x + y,
+                BinOp::Sub => x - y,
+                BinOp::Mul => x * y,
+                BinOp::And => x & y,
+                BinOp::Or => x | y,
+                BinOp::Xor => x ^ y,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// A read or write of memory at run time (see `Lower::access`).
+#[derive(Clone, Debug)]
+pub struct Access {
+    pub func: String,
+    /// the address, with any `offset=` added in
+    pub addr: Expr,
+    /// the first and last byte it can touch, when that is known
+    pub span: Option<Span>,
+    /// the instruction, as text
+    pub what: String,
+}
+
+enum Len {
+    Bytes(i128),
+    Expr(Expr),
+}
+
+/// The address an instruction reads or writes (its `offset=` added in) and how many bytes from there; None for
+/// one that touches no memory, or another memory than the first.
+fn access_of(name: &str, keys: &[(String, Imm)], args: &[Expr]) -> Option<(Expr, Len)> {
+    if keys.iter().any(|k| k.0.ends_with("mem")) {
+        return None;
+    }
+    let first = args.first()?.clone();
+    let addr = match keys.iter().find(|k| k.0 == "offset").map(|k| &k.1) {
+        None | Some(Imm::Num(0)) => first,
+        Some(Imm::Num(n)) => Expr::Binary(
+            BinOp::Add,
+            Box::new(first),
+            Box::new(Expr::Lit(LitVal::Int(*n), None)),
+        ),
+        Some(Imm::Word(w)) => {
+            Expr::Binary(BinOp::Add, Box::new(first), Box::new(Expr::Var(w.clone())))
+        }
+    };
+    if name == "memory.fill" && args.len() == 3 {
+        return Some((addr, Len::Expr(args[2].clone())));
+    }
+    let (ty, op) = name.split_once('.')?;
+    let base = match ty {
+        "i32" | "f32" => 4,
+        "i64" | "f64" => 8,
+        "v128" => 16,
+        _ => return None,
+    };
+    let op = op.strip_prefix("atomic.").unwrap_or(op);
+    let rest = op
+        .strip_prefix("load")
+        .or_else(|| op.strip_prefix("store"))?;
+    // load8_u, store16, load32_zero, load8x8_s, load16_lane, load8_splat: the number after load or store is the
+    // width, except NxM, which reads 8
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let bytes = if digits.is_empty() {
+        base
+    } else if rest[digits.len()..].starts_with('x') {
+        8
+    } else {
+        digits.parse::<i128>().ok()? / 8
+    };
+    Some((addr, Len::Bytes(bytes)))
 }
 
 /// An expression as one line of text for the report, cut short when long.
@@ -2960,6 +3062,47 @@ impl Lower {
     /// A plain number where a `t` is expected: taken when every value it can have passes t's check (see the top
     /// of this section), else an error saying how to make one.
     /// A line for the report, saying which function it is about.
+    /// Notes a read or write of memory at run time, with the bytes it can reach when what is known here says.
+    fn access(
+        &mut self,
+        name: &str,
+        keys: &[(String, Imm)],
+        args: &[Expr],
+        env: &HashMap<String, Ty>,
+    ) {
+        if self.func.is_empty()
+            || self.func == "build"
+            || self.func.starts_with(crate::parser::TEST_PREFIX)
+        {
+            return;
+        }
+        let Some((addr, len)) = access_of(name, keys, args) else {
+            return;
+        };
+        let known = self.known(env);
+        let w = Width::of(Ty::Int).expect("int has a width");
+        let span = known.span(&addr, w).and_then(|a| {
+            let n = match &len {
+                Len::Bytes(n) => (*n, *n),
+                Len::Expr(e) => known.span(e, w)?,
+            };
+            // (nothing is touched when the length is 0; and an address that may be negative is, unsigned, one
+            // that may be anywhere: as good as unknown)
+            (n.0 >= 1 && a.0 >= 0).then_some((a.0, a.1 + n.1 - 1))
+        });
+        self.accesses.push(Access {
+            func: self.func.clone(),
+            what: short(&Expr::Op {
+                name: name.to_string(),
+                imms: vec![],
+                keys: keys.to_vec(),
+                args: args.to_vec(),
+            }),
+            addr,
+            span,
+        });
+    }
+
     /// A kept test's line, saying when it sits in a loop: there it runs on every pass, so it is the one to prove
     /// away first.
     fn in_loop(&self, what: String) -> String {

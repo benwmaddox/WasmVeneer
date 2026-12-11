@@ -904,11 +904,21 @@ export fn f(int x) : int { pair(x, 3) }",
 export fn f(int x) : int { g(x) }",
         "from 0 to 18",
     );
-    // a const that is not a whole number written out says nothing
+    // a const worked out from numbers and other consts has its value too
     fails(
         "const int BIG = 5 * 9;\nfn g() : int(0 to 9) { BIG }\nexport fn f(int x) : int { g() }",
-        "int(0 to 9)",
+        "`BIG` is 45, outside 0 to 9",
     );
+    build(
+        "const int NINE = 3 * 3;\nfn g() : int(0 to 9) { NINE }\nexport fn f(int x) : int { g() }",
+    )
+    .unwrap();
+    // wrapping on the way changes nothing when the result fits: + - * & | ^ agree on the low 32 bits
+    let wraps = build(
+        "const int WRAPS = 0x7FFFFFFF + 3 - 0x7FFFFFFF;\nfn g() : int(0 to 9) { WRAPS }\nexport fn f(int x) : int { g() }",
+    )
+    .unwrap();
+    assert_eq!(run_i32(&wraps, "f", 0), Ok(3));
 }
 
 /// The report lists tests in the source that what is known decides (a whole test, or one part of an `&&`),
@@ -952,4 +962,32 @@ export fn f(int(0 to 6) x, int p, int len) : int {
         ),
         "{report}"
     );
+}
+
+/// The report says when a layout region is larger than every read and write of it can reach, and says nothing
+/// for a region some read or write reaches by an address whose bytes are not known.
+#[test]
+fn report_regions_larger_than_reached() {
+    let src = "export memory 1;
+layout {
+  TABLE: 64 * 4;
+  SCRATCH: 64;
+}
+fn get(int(0 to 9) i) : int { i32.load(TABLE + i * 4) }
+fn scratch(int p) : int { i32.load8_u(p) }
+export fn f(int x, int k) : int {
+  if x < 0 || x > 9 { return 0; }
+  int at = SCRATCH + 1;
+  get(x) + scratch(at + k)
+}";
+    let report = wasmveneer::report(src, wasmveneer::Goal::Balanced).unwrap();
+    assert!(
+        report.contains(
+            "TABLE is 256 bytes, but every read and write of it reaches only bytes 0 to 39 (the furthest: \
+             `i32.load(TABLE + i * 4)` in fn get), so the last 216 bytes are never used"
+        ),
+        "{report}"
+    );
+    // SCRATCH is reached through p, whose value is not known: no line, though one read is at SCRATCH + 1
+    assert!(!report.contains("SCRATCH is"), "{report}");
 }

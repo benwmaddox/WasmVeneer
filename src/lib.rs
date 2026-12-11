@@ -16,6 +16,7 @@ pub mod opt;
 pub mod parser;
 mod place;
 pub mod print;
+mod reach;
 pub mod sizes;
 pub mod tidy;
 pub mod typed;
@@ -240,6 +241,7 @@ fn report_on(
     let mut m = parser::parse(src)?;
     let (members, lowered) = usertypes::lower_noting(&mut m)?;
     let proofs = lowered.proofs;
+    let mentions = reach::Mentions::of_module(&m);
     let addresses = sizes::address_consts(&m);
     let consts = comptime::resolve_keeping(&mut m)?;
     usertypes::inline_members(&mut m, &members)?;
@@ -302,6 +304,9 @@ fn report_on(
             line(&mut out, &n);
         }
         if let Some(n) = sizes::gzip_cost(&wasm)? {
+            line(&mut out, &n);
+        }
+        for n in reach::lines(&mentions, &lowered.accesses, &consts) {
             line(&mut out, &n);
         }
         for n in opt::export_hints(&m) {
