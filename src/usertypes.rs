@@ -46,9 +46,31 @@ struct Info {
     ops_stored: HashSet<String>,
     /// written operators: symbol, function name
     ops: Vec<(String, String)>,
+    /// `from(text s)`: its function, which takes the text's address and length
+    text_from: Option<String>,
+}
+
+/// Where a string goes while compiling, for a `from(text s)` to read: the end of the first memory, which the
+/// code that runs then is least likely to use. Its size in bytes, or why there is no room.
+fn text_room(m: &Module) -> Result<u64, String> {
+    let Some(mem) = m.items.iter().find_map(|i| match i {
+        Item::Memory(x) => Some(x),
+        _ => None,
+    }) else {
+        return Err(
+            "a from(text s) runs while compiling and reads the text from memory: declare a memory"
+                .into(),
+        );
+    };
+    if mem.long {
+        return Err("a from(text s) needs a memory with 32-bit addresses".into());
+    }
+    Ok(mem.min << mem.page_size_log2.unwrap_or(16))
 }
 
 struct Lower {
+    /// see `text_room`
+    text_at: Result<u64, String>,
     types: HashMap<&'static str, Info>,
     sigs: HashMap<String, Sig>,
     /// consts by name and their type (plain consts are `Vt::Lit`)
@@ -102,6 +124,16 @@ fn cast_text(e: &Expr, t: Ty) -> String {
     }
 }
 
+/// A string used as a number: up to eight bytes, in their order in memory.
+fn text_number(bytes: &[u8]) -> Result<Expr, String> {
+    crate::parser::string_number(bytes).ok_or_else(|| {
+        format!(
+            "a string used as a number holds 1 to 8 bytes (an int up to 4, a long up to 8); this one has {}",
+            bytes.len()
+        )
+    })
+}
+
 fn is_float_lit(e: &Expr) -> bool {
     match e {
         Expr::Lit(LitVal::Int(_), Some(t)) => t.is_float(),
@@ -123,6 +155,80 @@ impl Lower {
 
     fn info(&self, n: &str) -> &Info {
         &self.types[n]
+    }
+
+    /// A string as a value of type `t`: a const made for it, whose value is `t`'s `from(text s)` given the string's
+    /// address and length, with the bytes stored there first. That all runs while compiling; then `t`'s check.
+    fn literal_text(&mut self, e: &mut Expr, t: &'static str, bytes: &[u8]) -> R<()> {
+        let info = &self.types[t];
+        let (has_check, stored) = (info.has_check, info.stored);
+        let from = info.text_from.clone().expect("checked by the caller");
+        let room = self.text_at.clone().or_else(|m| self.err(m))?;
+        // the bytes, then 16 zero bytes, so a load of up to 16 bytes anywhere in the text stays in memory and
+        // reads zeros past its end
+        let padded = (bytes.len() as u64).div_ceil(8) * 8 + 16;
+        if padded > room {
+            return self.err(format!(
+                "the memory is too small to hold this text while compiling ({padded} bytes)"
+            ));
+        }
+        let at = room - padded;
+        let lit = |v: i128, ty: Option<Ty>| Expr::Lit(LitVal::Int(v), ty);
+        let mut stmts = vec![];
+        let mut with_zeros = bytes.to_vec();
+        with_zeros.resize(padded as usize, 0);
+        for (k, chunk) in with_zeros.chunks(8).enumerate() {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            stmts.push(Stmt::Expr(Expr::Op {
+                name: "i64.store".into(),
+                imms: vec![],
+                keys: vec![],
+                args: vec![
+                    lit((at + 8 * k as u64) as i128, None),
+                    lit(i64::from_le_bytes(word) as i128, Some(Ty::Long)),
+                ],
+            }));
+        }
+        let value = Expr::Block {
+            label: "text".into(),
+            params: vec![],
+            results: vec![stored],
+            ty: None,
+            catches: None,
+            body: Block {
+                stmts,
+                tail: Some(Box::new(Expr::Call(
+                    from,
+                    vec![lit(at as i128, None), lit(bytes.len() as i128, None)],
+                ))),
+            },
+        };
+        let name = format!("lit:{t}:{}", self.count);
+        self.count += 1;
+        let quoted = format!("\"{}\"", String::from_utf8_lossy(bytes));
+        let check = has_check.then(|| {
+            (
+                Expr::Call(format!("{t}:check"), vec![Expr::Var(name.clone())]),
+                articles(format!(
+                    "{}{quoted} is not a {t}: its check is false",
+                    match self.func.as_str() {
+                        "" => String::new(),
+                        "build" => "in a build block: ".to_string(),
+                        f => format!("in fn {f}: "),
+                    }
+                )),
+            )
+        });
+        self.made.push(Item::Const(Const {
+            name: name.clone(),
+            ty: stored,
+            value,
+            check,
+        }));
+        self.consts.insert(name.clone(), Vt::User(t));
+        *e = Expr::Var(name);
+        Ok(())
     }
 
     /// `e`, a literal or plain const (or arithmetic on them), as a value of type `t`: a const made for it whose
@@ -218,6 +324,24 @@ impl Lower {
         env: &mut HashMap<String, Ty>,
         want: Option<Ty>,
     ) -> R<Vt> {
+        if let Expr::Call(n, args) = e
+            && args.is_empty()
+            && let Some(bytes) = crate::parser::text_bytes(n)
+        {
+            let quoted = format!("\"{}\"", String::from_utf8_lossy(&bytes));
+            if let Some(Ty::User(t)) = want {
+                if self.info(t).text_from.is_some() {
+                    self.literal_text(e, t, &bytes)?;
+                    return Ok(Vt::User(t));
+                }
+                return self.err(format!(
+                    "{quoted} cannot be written as a {t}: give {t} a `from(text s) : {} {{ ... }}`",
+                    self.info(t).stored.name()
+                ));
+            }
+            *e = text_number(&bytes).map_err(|m| self.err::<()>(m).unwrap_err())?;
+            return Ok(Vt::Lit);
+        }
         match e {
             Expr::Lit(..) => Ok(Vt::Lit),
             Expr::Var(n) => Ok(match env.get(n.as_str()) {
@@ -805,6 +929,7 @@ pub fn lower(m: &mut Module) -> R<HashSet<String>> {
         made: vec![],
         count: 0,
         func: String::new(),
+        text_at: text_room(m),
     };
     // The members become functions where the type was declared, so consts after it can call them.
     let mut items: Vec<Item> = vec![];
@@ -821,6 +946,7 @@ pub fn lower(m: &mut Module) -> R<HashSet<String>> {
             froms: vec![],
             ops_stored: HashSet::new(),
             ops: vec![],
+            text_from: None,
         };
         let mut funcs: Vec<Func> = vec![];
         let mut consts: Vec<Const> = vec![];
@@ -871,6 +997,19 @@ pub fn lower(m: &mut Module) -> R<HashSet<String>> {
                         },
                     });
                     funcs.insert(funcs.len() - 1, f);
+                }
+                Member::From(f) if f.name.ends_with(":fromtext") => {
+                    if f.results.len() != 1 {
+                        return Err(format!(
+                            "{name}'s from(text s) gives the stored value: from(text s) : {} {{ ... }}",
+                            t.stored.name()
+                        ));
+                    }
+                    if info.text_from.is_some() {
+                        return Err(format!("{name} has two from(text ...)"));
+                    }
+                    info.text_from = Some(f.name.clone());
+                    funcs.push(f);
                 }
                 Member::From(mut f) => {
                     if f.params.len() != 1 || f.results.len() != 1 {
@@ -1049,6 +1188,24 @@ pub fn lower(m: &mut Module) -> R<HashSet<String>> {
             Item::Build(b) => erase_block(b, &l.types),
             _ => {}
         }
+    }
+    // Strings the checks above did not reach (in members, plain consts and the like) are numbers, as always.
+    let mut bad = None;
+    for item in &mut out {
+        crate::comptime::each_item_expr_mut(item, &mut |e| {
+            if let Expr::Call(n, args) = e
+                && args.is_empty()
+                && let Some(bytes) = crate::parser::text_bytes(n)
+            {
+                match text_number(&bytes) {
+                    Ok(x) => *e = x,
+                    Err(m) => bad = bad.take().or(Some(m)),
+                }
+            }
+        });
+    }
+    if let Some(m) = bad {
+        return Err(m);
     }
     m.items = out;
     Ok(members)

@@ -279,7 +279,11 @@ fn run_error(what: &str, e: wasmi::Error) -> String {
 
 /// Runs a const's value as a function and gives the result as a literal.
 fn eval_const(done: &[Item], name: &str, ty: Ty, value: Expr) -> Result<Expr, String> {
-    let what = format!("const {name}");
+    // (a const made for a literal of a type defined in source has a name the reader never wrote)
+    let what = match name.strip_prefix("lit:").and_then(|r| r.split_once(':')) {
+        Some((t, _)) => format!("working out a {t}"),
+        None => format!("const {name}"),
+    };
     let f = Func {
         export: Some("value".into()),
         name: "__const_value".into(),
@@ -513,7 +517,7 @@ fn each_item_name(item: &Item, f: &mut dyn FnMut(&str)) {
 // ---------------------------------------------------------------------------
 // Walking every expression
 
-fn each_item_expr_mut(item: &mut Item, f: &mut dyn FnMut(&mut Expr)) {
+pub(crate) fn each_item_expr_mut(item: &mut Item, f: &mut dyn FnMut(&mut Expr)) {
     match item {
         Item::Func(x) => {
             for l in &mut x.locals {

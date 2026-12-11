@@ -525,7 +525,17 @@ impl Parser {
                 members.push(Member::Check(self.func_rest(format!("{name}:check"))?));
             } else if self.is_kw("from") && matches!(self.peek_at(1), Tok::Punct("(")) {
                 self.next();
-                members.push(Member::From(self.func_rest(format!("{name}:from"))?));
+                if let (Tok::Ident(k), Tok::Ident(param), Tok::Punct(")")) = (
+                    self.peek_at(1).clone(),
+                    self.peek_at(2).clone(),
+                    self.peek_at(3).clone(),
+                ) && k == "text"
+                {
+                    self.text_param(&param)?;
+                    members.push(Member::From(self.func_rest(format!("{name}:fromtext"))?));
+                } else {
+                    members.push(Member::From(self.func_rest(format!("{name}:from"))?));
+                }
             } else if self.eat_kw("op") {
                 let sym = match self.peek().clone() {
                     Tok::Punct(p)
@@ -581,6 +591,61 @@ impl Parser {
             stored,
             members,
         })
+    }
+
+    /// `from(text s) : int { ... s.len ... }`, with `(` next: written as `from(int s, int s__len)`, the address of
+    /// the text's first byte and its length, with each `s.len` in the body made `s__len`. (A param name has no dot,
+    /// and the hidden name cannot be confused with one written.)
+    fn text_param(&mut self, param: &str) -> R<()> {
+        let open = self.pos;
+        let t = self.toks[open + 1].clone();
+        let hidden = format!("{param}__len");
+        let parts = [
+            Token {
+                tok: Tok::Ident("int".into()),
+                ..t.clone()
+            },
+            Token {
+                tok: Tok::Ident(param.to_string()),
+                ..t.clone()
+            },
+            Token {
+                tok: Tok::Punct(","),
+                ..t.clone()
+            },
+            Token {
+                tok: Tok::Ident("int".into()),
+                ..t.clone()
+            },
+            Token {
+                tok: Tok::Ident(hidden.clone()),
+                ..t
+            },
+        ];
+        self.toks.splice(open + 1..open + 3, parts);
+        // the body: from the first `{` after the params to the one that closes it
+        let mut i = open + 7;
+        while !matches!(self.toks[i].tok, Tok::Punct("{") | Tok::Eof) {
+            i += 1;
+        }
+        let mut depth = 0;
+        let len_name = format!("{param}.len");
+        while i < self.toks.len() {
+            match &self.toks[i].tok {
+                Tok::Punct("{") => depth += 1,
+                Tok::Punct("}") => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Tok::Ident(n) if *n == len_name => self.toks[i].tok = Tok::Ident(hidden.clone()),
+                Tok::Eof => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        Ok(())
     }
 
     /// The tokens up to the `}` that closes the `{` just read, which is consumed; nested braces included.
@@ -1848,6 +1913,10 @@ impl Parser {
         if let Tok::Str(s) = self.peek().clone() {
             // `"Jan"`: up to eight bytes as a number, in their order in memory (the first is lowest).
             self.next();
+            if !self.user_types.is_empty() {
+                // kept as text, for a type's `from(text s)`; usertypes::lower makes any other a number
+                return Ok(Expr::Call(format!("{TEXT_PREFIX}{}", hex(&s)), vec![]));
+            }
             return match string_number(&s) {
                 Some(e) => Ok(e),
                 None => self.err(format!(
@@ -2232,6 +2301,23 @@ pub fn parse_int_text(text: &str) -> Result<i128, String> {
 
 /// A string of 1 to 4 bytes as an `int`, or 5 to 8 bytes as a `long`, little-endian: the
 /// number a load of those bytes from memory gives.
+/// How a string is kept as text in the tree once a type is defined in source (for a `from(text s)`;
+/// usertypes::lower makes any other a number): this, then its bytes in hex.
+pub const TEXT_PREFIX: &str = "text:";
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// The bytes of a string kept as text, from its name in the tree.
+pub fn text_bytes(name: &str) -> Option<Vec<u8>> {
+    let h = name.strip_prefix(TEXT_PREFIX)?;
+    (0..h.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(h.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
 pub fn string_number(s: &[u8]) -> Option<Expr> {
     // (longer strings are no number; checked first, since their bytes would shift past 64 bits)
     if s.len() > 8 {

@@ -280,3 +280,87 @@ export fn t(int x) : int { Op o = Op.mul; (o as int) + (o.is_mul() as int) * 100
     assert_eq!(run_i32(&wasm, "t", 4), Ok(8 + 100 + 1000));
     assert!(run_i32(&wasm, "t", 5).is_err());
 }
+
+/// A month written as its name, "Mar" or "March": the type's own `from(text s)` works it out while compiling.
+const MONTH: &str = r#"
+export memory 1;
+
+// A month, 1 to 12. Written as its name: "Mar" or "March".
+type Month {
+  stored uint8;
+  check(int v) : bool { v >= 1 && v <= 12 }
+  from(text s) : int {
+    // the first three letters pick the month; any more must be the rest of its full name
+    int three = i32.load(s) & 0xFFFFFF;
+    if s.len < 3 { three = 0; }
+    int m = 0;
+    long rest = 0L;
+    if three == "Jan" { m = 1; rest = "uary" as long; }
+    if three == "Feb" { m = 2; rest = "ruary"; }
+    if three == "Mar" { m = 3; rest = "ch" as long; }
+    if three == "Apr" { m = 4; rest = "il" as long; }
+    if three == "May" { m = 5; rest = 0L; }
+    if three == "Jun" { m = 6; rest = "e" as long; }
+    if three == "Jul" { m = 7; rest = "y" as long; }
+    if three == "Aug" { m = 8; rest = "ust" as long; }
+    if three == "Sep" { m = 9; rest = "tember"; }
+    if three == "Oct" { m = 10; rest = "ober" as long; }
+    if three == "Nov" { m = 11; rest = "ember" as long; }
+    if three == "Dec" { m = 12; rest = "ember" as long; }
+    int more = s.len - 3;
+    if more > 0 {
+      long written = i64.load(s + 3) & ((1L << (more as long * 8L)) - 1L);
+      if more > 6 || written != rest { m = 0; }
+    }
+    m
+  }
+}
+
+"#;
+
+fn month_build(body: &str) -> Result<Vec<u8>, String> {
+    compile_source(&format!("{MONTH}\n{body}"), Mode::Optimize)
+}
+
+#[test]
+fn from_text() {
+    let wasm = month_build(
+        r#"export fn t(int x) : int { Month a = "Mar"; Month b = "September"; Month c = "May"; (a as int) * 10000 + (b as int) * 100 + (c as int) }"#,
+    )
+    .unwrap();
+    assert_eq!(run_i32(&wasm, "t", 0), Ok(30905));
+    // nothing of the from is left: the function is three constants and the sum
+    let wat = wasmveneer::to_wat(&wasm).unwrap();
+    assert_eq!(wat.matches("\n  (func ").count(), 1, "{wat}");
+    assert!(!wat.contains("i64.load"), "{wat}");
+    for bad in ["\"Marc\"", "\"march\"", "\"Sept\"", "\"Ma\""] {
+        let e = month_build(&format!("export fn t() : int {{ Month m = {bad}; 0 }}")).unwrap_err();
+        assert!(e.contains(&format!("{bad} is not a Month")), "{e}");
+    }
+    // a function's param and a build block take names too
+    assert!(
+        month_build(
+            r#"fn put(Month m) { i32.store8(0, m as int); }
+build { put("Dec"); put("June"); }"#
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn strings_without_from_text() {
+    let e = build(r#"export fn t() : int { Lane a = "x"; 0 }"#).unwrap_err();
+    assert!(
+        e.contains(r#""x" cannot be written as a Lane: give Lane a `from(text s) : int { ... }`"#),
+        "{e}"
+    );
+    // anywhere else a string is a number, as before
+    let wasm = build(r#"export fn t(int x) : int { "ab" }"#).unwrap();
+    assert_eq!(run_i32(&wasm, "t", 0), Ok(0x6261));
+    let e = compile_source(
+        "type T { stored int; from(text s) : int { s.len } }\nexport fn t() : int { T a = \"x\"; 0 }",
+        Mode::Optimize,
+    )
+    .unwrap_err();
+    assert!(e.contains("declare a memory"), "{e}");
+}

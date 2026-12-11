@@ -299,6 +299,32 @@ int n = (a + b) as int;      // back to a plain number, always with `as`
   type's stored word); globals and imports cannot yet. Build blocks follow the same rules.
 - `x.method()` works on any expression of a type: `(q * r).floor()`.
 
+A type can also be written as text, with a `from(text s)` that works out the value while compiling.
+In it `s` is the text's address in memory and `s.len` its length in bytes; 16 zero bytes follow the
+text, so a load past its end reads zeros. The module needs a memory for this.
+
+```
+type Month {
+  stored uint8;
+  check(int v) : bool { v >= 1 && v <= 12 }
+  from(text s) : int {                          // "Mar" or "March"
+    int three = i32.load(s) & 0xFFFFFF;
+    int m = 0;
+    long rest = 0L;
+    if three == "Mar" { m = 3; rest = "ch" as long; }
+    ...
+    if s.len > 3 && i64.load(s + 3) & ((1L << ((s.len - 3) as long * 8L)) - 1L) != rest { m = 0; }
+    m
+  }
+}
+
+Month a = "March";    // 3, and nothing of `from` is left in the wasm
+Month b = "Marc";     // error: "Marc" is not a Month: its check is false
+```
+
+A string where a type without `from(text s)` is expected is an error; anywhere else a string is a
+number, as before.
+
 **Types with parameters** are written the same way, with parameters (an `int`, a `text` or a
 `type`, each may have a default) whose values are put into the body. `Self` is the new type, and
 `for w in words("...") { ... }` writes its inside once per word:
