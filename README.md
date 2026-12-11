@@ -378,11 +378,22 @@ Month a = "March";    // 3, and nothing of `from` is left in the wasm
 Month b = "Marc";     // error: "Marc" is not a Month: its check is false
 ```
 
-In it, `s` is the text's address in memory and `s.len` its length in bytes, and it has methods:
-`s.is("March")`, `s.starts("Mar")` and `s.ends(".png")`, each also `_any_case` (a letter matches in
-either case), and `s.byte(i)`. Each compare is written out from the string's bytes, eight at a
-time. 16 zero bytes follow the text, so a load past its end reads zeros. The module needs a memory
-for this.
+In it, `s` is the text's address in memory and `s.len` its length in bytes. While compiling, 16
+zero bytes follow the text, so a load of your own past its end reads zeros. The module needs a
+memory for this.
+
+**Text params.** Any function can take a `text`: `fn read_clock(text s)`. It is two numbers, the
+address of the first byte and the length (`s` and `s.len`), and in wasm two `i32` params, so an
+exported `fn f(text s)` is called with an address and a length, and an import can take one too. A
+text param is passed on as it is (`read_clock(s)`), or made from two numbers with
+`text(address, length)`. Its methods:
+
+- `s.is("March")`, `s.starts("Mar")`, `s.ends(".png")`, each also `_any_case` (a letter matches in
+  either case): written out from the string's bytes. Each tests the length first and then loads
+  exactly the bytes it compares, so it never reads past the text, wherever that is in memory.
+- `s.byte(i)`, and `s.last(k)` (the byte k from the end): 0 when the place is outside the text.
+  That is a test before the load, which the compiler leaves out when it can prove the place is
+  inside: after `if s.len < 4 { return -1; }`, `s.byte(3)` and `s.last(3)` are one load each.
 
 A string where a type without `from(text s)` is expected is an error; anywhere else a string is a
 number, as before.

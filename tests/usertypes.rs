@@ -668,3 +668,95 @@ fn exported_params_are_guarded() {
     let wasm = ranged("table t : funcref[1];\nfn pick(int(0 to 6) d) : int { d }\nelem e = [pick];\nexport fn f(int x) : int { pick(x & 3) }").unwrap();
     assert!(wasm.len() > plain.len());
 }
+
+// ---------------------------------------------------------------------------
+// Text params: `fn f(text s)`, two numbers (address, length), with s.len and its methods
+
+fn text_run(wasm: &[u8], name: &str, at: u32, bytes: &[u8]) -> Result<i32, String> {
+    let engine = wasmi::Engine::default();
+    let module = wasmi::Module::new(&engine, wasm).unwrap();
+    let mut store = wasmi::Store::new(&engine, ());
+    let mut linker = wasmi::Linker::<()>::new(&engine);
+    linker
+        .func_wrap("env", "seen", |_: i32, len: i32| len)
+        .unwrap();
+    let inst = linker.instantiate_and_start(&mut store, &module).unwrap();
+    let mem = inst.get_memory(&store, "memory").unwrap();
+    mem.write(&mut store, at as usize, bytes).unwrap();
+    let f = inst
+        .get_typed_func::<(i32, i32), i32>(&store, name)
+        .unwrap();
+    f.call(&mut store, (at as i32, bytes.len() as i32))
+        .map_err(|e| e.to_string())
+}
+
+const TEXTS: &str = r#"
+export memory 1;
+import "env" "seen" fn seen(text t) : int;
+export fn month(text s) : int {
+  if s.is_any_case("March") { return 3; }
+  if s.starts("Ma") { return 5; }
+  if s.ends(".png") { return 7; }
+  0
+}
+export fn bytes(text s) : int { s.byte(0) + s.byte(5) * 1000 + s.byte(-1) * 100000 + s.last(0) * 1000000 }
+export fn pass(text s) : int { seen(s) + inner(s) * 100 }
+fn inner(text s) : int { s.len * 2 }
+export fn part(text s) : int { inner(text(s + 1, s.len - 1)) }
+"#;
+
+#[test]
+fn text_params() {
+    let wasm = compile_source(TEXTS, Mode::Optimize).unwrap();
+    // at the very end of memory: the compares load exactly their bytes, so nothing reads past the page
+    let end = 65536;
+    assert_eq!(text_run(&wasm, "month", end - 5, b"march"), Ok(3));
+    assert_eq!(text_run(&wasm, "month", end - 3, b"Mad"), Ok(5));
+    assert_eq!(text_run(&wasm, "month", end - 5, b"x.png"), Ok(7));
+    assert_eq!(text_run(&wasm, "month", end - 1, b"M"), Ok(0));
+    assert_eq!(text_run(&wasm, "month", end, b""), Ok(0));
+    // a byte outside the text is 0, at either end
+    assert_eq!(text_run(&wasm, "bytes", 100, b"ab"), Ok(97 + 98 * 1000000));
+    assert_eq!(
+        text_run(&wasm, "bytes", end - 6, b"abcdef"),
+        Ok(97 + 102 * 1000 + 102 * 1000000)
+    );
+    // passed on: to an import (two i32s), to another function, and made with text(address, length)
+    assert_eq!(text_run(&wasm, "pass", 10, b"hello"), Ok(5 + 1000));
+    assert_eq!(text_run(&wasm, "part", 10, b"hello"), Ok(8));
+}
+
+/// A byte read proved inside the text is one load; one that is not keeps its test.
+#[test]
+fn text_bytes_proved() {
+    let proved = "export memory 1;\nexport fn f(text s) : int { if s.len < 3 { return 0; } s.byte(2) + s.last(2) }";
+    let unproved = "export memory 1;\nexport fn f(text s) : int { if s.len < 2 { return 0; } s.byte(2) + s.last(2) }";
+    let wat =
+        |src: &str| wasmveneer::to_wat(&compile_source(src, Mode::Optimize).unwrap()).unwrap();
+    assert!(!wat(proved).contains("lt_u"), "{}", wat(proved));
+    assert_eq!(
+        wat(unproved).matches("lt_u").count(),
+        2,
+        "{}",
+        wat(unproved)
+    );
+}
+
+#[test]
+fn text_param_errors() {
+    let e = compile_source(
+        "export memory 1;\nfn f(text s) : int { s.len }\nexport fn g(int x) : int { f(x) }",
+        Mode::Optimize,
+    )
+    .unwrap_err();
+    assert!(
+        e.contains("f takes a text there: give a text param, or text(address, length)"),
+        "{e}"
+    );
+    let e = compile_source(
+        "export memory 1;\nexport fn f(text s) : int { s.width }",
+        Mode::Optimize,
+    )
+    .unwrap_err();
+    assert!(e.contains("text has no field width"), "{e}");
+}

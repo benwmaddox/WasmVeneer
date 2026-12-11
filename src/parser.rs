@@ -17,7 +17,7 @@ pub fn parse(src: &str) -> Result<Module, String> {
         templates: HashMap::new(),
         used: vec![],
         stored_here: None,
-        text_param: None,
+        text_params: vec![],
         ranged_here: false,
     };
     p.module()
@@ -41,8 +41,8 @@ struct Parser {
     used: Vec<String>,
     /// Inside a type's body: its stored type, which the word `stored` names there.
     stored_here: Option<Ty>,
-    /// Inside a `from(text s)`: the param's name, whose methods `text_method` writes out.
-    text_param: Option<String>,
+    /// The `text` params of the function being read, whose methods `text_method` writes out.
+    text_params: Vec<String>,
     /// Reading a function's params and result, where a number may carry a range: `int(0 to 6) day`.
     ranged_here: bool,
 }
@@ -605,17 +605,14 @@ impl Parser {
                 members.push(Member::Check(self.func_rest(format!("{name}:check"))?));
             } else if self.is_kw("from") && matches!(self.peek_at(1), Tok::Punct("(")) {
                 self.next();
-                if let (Tok::Ident(k), Tok::Ident(param), Tok::Punct(")")) = (
+                if let (Tok::Ident(k), Tok::Ident(_), Tok::Punct(")")) = (
                     self.peek_at(1).clone(),
                     self.peek_at(2).clone(),
                     self.peek_at(3).clone(),
                 ) && k == "text"
                 {
-                    self.text_param(&param)?;
-                    self.text_param = Some(param);
-                    let f = self.func_rest(format!("{name}:fromtext"));
-                    self.text_param = None;
-                    members.push(Member::From(f?));
+                    let f = self.func_rest(format!("{name}:fromtext"))?;
+                    members.push(Member::From(f));
                 } else {
                     members.push(Member::From(self.func_rest(format!("{name}:from"))?));
                 }
@@ -676,83 +673,27 @@ impl Parser {
         })
     }
 
-    /// `from(text s) : int { ... s.len ... }`, with `(` next: written as `from(int s, int s__len)`, the address of
-    /// the text's first byte and its length, with each `s.len` in the body made `s__len`. (A param name has no dot,
-    /// and the hidden name cannot be confused with one written.)
-    fn text_param(&mut self, param: &str) -> R<()> {
-        let open = self.pos;
-        let t = self.toks[open + 1].clone();
-        let hidden = format!("{param}__len");
-        let parts = [
-            Token {
-                tok: Tok::Ident("int".into()),
-                ..t.clone()
-            },
-            Token {
-                tok: Tok::Ident(param.to_string()),
-                ..t.clone()
-            },
-            Token {
-                tok: Tok::Punct(","),
-                ..t.clone()
-            },
-            Token {
-                tok: Tok::Ident("int".into()),
-                ..t.clone()
-            },
-            Token {
-                tok: Tok::Ident(hidden.clone()),
-                ..t
-            },
-        ];
-        self.toks.splice(open + 1..open + 3, parts);
-        // the body: from the first `{` after the params to the one that closes it
-        let mut i = open + 7;
-        while !matches!(self.toks[i].tok, Tok::Punct("{") | Tok::Eof) {
-            i += 1;
-        }
-        let mut depth = 0;
-        let len_name = format!("{param}.len");
-        while i < self.toks.len() {
-            match &self.toks[i].tok {
-                Tok::Punct("{") => depth += 1,
-                Tok::Punct("}") => {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                Tok::Ident(n) if *n == len_name => self.toks[i].tok = Tok::Ident(hidden.clone()),
-                Tok::Eof => break,
-                _ => {}
-            }
-            i += 1;
-        }
-        Ok(())
-    }
-
-    /// A method of the text in a `from(text s)`, with `(` next. Each compares with a string written in the source,
-    /// so it is written out here from that string's bytes, eight at a time:
+    /// A method of a `text s` param, with `(` next. Each compares with a string written in the source, so it is
+    /// written out here from that string's bytes:
     ///
     /// - `s.is("March")`: the text is exactly this; `s.starts("Mar")`, `s.ends("ber")`: it starts or ends so
     /// - `s.is_any_case("march")` (and `starts_any_case`, `ends_any_case`): the same, with a letter matching it in
     ///   either case
-    /// - `s.byte(i)`: its byte at i (0 past its end, for up to 16 bytes)
+    /// - `s.byte(i)`: its byte at i, 0 when i is outside it; `s.last(k)`: the byte k from its end, the same way
+    ///
+    /// The compares test the length first and then load exactly the bytes they compare (eight at a time, the last
+    /// load overlapping the one before), so they never read past the text, wherever it is in memory.
     fn text_method(&mut self, p: &str, method: &str) -> R<Expr> {
         let at = Expr::Var(p.to_string());
         let len = Expr::Var(format!("{p}__len"));
         let bin = |op, a: Expr, b: Expr| Expr::Binary(op, Box::new(a), Box::new(b));
         let int = |v: i128| Expr::Lit(LitVal::Int(v), None);
         self.expect_punct("(")?;
-        if method == "byte" {
+        if method == "byte" || method == "last" {
             let i = self.expr()?;
             self.expect_punct(")")?;
-            return Ok(Expr::Op {
-                name: "i32.load8_u".into(),
-                imms: vec![],
-                keys: vec![],
-                args: vec![bin(BinOp::Add, at, i)],
-            });
+            let from_end = int((method == "last") as i128);
+            return Ok(Expr::Call(TEXT_BYTE.into(), vec![at, len, i, from_end]));
         }
         let (kind, any_case) = match method.strip_suffix("_any_case") {
             Some(k) => (k, true),
@@ -760,46 +701,87 @@ impl Parser {
         };
         if !["is", "starts", "ends"].contains(&kind) {
             return self.err(format!(
-                "text has no method {method}: it has is, starts, ends (each also _any_case) and byte"
+                "text has no method {method}: it has is, starts, ends (each also _any_case), byte and last, and len"
             ));
         }
         let Tok::Str(want) = self.next() else {
             return self.err(format!("{p}.{method} takes a string in quotes"));
         };
         self.expect_punct(")")?;
-        let n = want.len() as i128;
+        let n = want.len();
         let (fits, base) = match kind {
-            "is" => (bin(BinOp::Eq, len.clone(), int(n)), at),
-            "starts" => (bin(BinOp::Ge, len.clone(), int(n)), at),
+            "is" => (bin(BinOp::Eq, len.clone(), int(n as i128)), at),
+            "starts" => (bin(BinOp::Ge, len.clone(), int(n as i128)), at),
             _ => (
-                bin(BinOp::Ge, len.clone(), int(n)),
-                bin(BinOp::Sub, bin(BinOp::Add, at, len), int(n)),
+                bin(BinOp::Ge, len.clone(), int(n as i128)),
+                bin(BinOp::Sub, bin(BinOp::Add, at, len), int(n as i128)),
             ),
         };
+        // the loads: (offset, bytes), covering the string exactly
+        let mut pieces = vec![];
+        if n >= 8 {
+            pieces.extend((0..n / 8).map(|k| (8 * k, 8)));
+            if n % 8 != 0 {
+                pieces.push((n - 8, 8));
+            }
+        } else {
+            if n >= 4 {
+                pieces.push((0, 4));
+                if n > 4 {
+                    pieces.push((n - 4, 4));
+                }
+            } else if n >= 2 {
+                pieces.push((0, 2));
+                if n == 3 {
+                    pieces.push((2, 1));
+                }
+            } else if n == 1 {
+                pieces.push((0, 1));
+            }
+        }
         let mut test = fits;
-        for (k, chunk) in want.chunks(8).enumerate() {
-            let (mut value, mut keep, mut fold) = (0u64, 0u64, 0u64);
-            for (i, &b) in chunk.iter().enumerate() {
+        for (off, width) in pieces {
+            let (mut value, mut fold) = (0u64, 0u64);
+            for (i, &b) in want[off..off + width].iter().enumerate() {
                 let letter = any_case && b.is_ascii_alphabetic();
                 value |= (if letter { b.to_ascii_lowercase() } else { b } as u64) << (8 * i);
-                keep |= 0xff << (8 * i);
                 fold |= (if letter { 0x20 } else { 0 }) << (8 * i);
             }
-            let long = |v: u64| Expr::Lit(LitVal::Int(v as i64 as i128), Some(Ty::Long));
-            // (16 zero bytes follow the text, so this eight-byte load stays in memory)
+            let (op, lit): (&str, Box<dyn Fn(u64) -> Expr>) = match width {
+                8 => (
+                    "i64.load",
+                    Box::new(|v: u64| Expr::Lit(LitVal::Int(v as i64 as i128), Some(Ty::Long))),
+                ),
+                4 => (
+                    "i32.load",
+                    Box::new(|v: u64| {
+                        Expr::Lit(LitVal::Int(v as u32 as i32 as i128), Some(Ty::Int))
+                    }),
+                ),
+                2 => (
+                    "i32.load16_u",
+                    Box::new(|v: u64| Expr::Lit(LitVal::Int(v as i128), Some(Ty::Int))),
+                ),
+                _ => (
+                    "i32.load8_u",
+                    Box::new(|v: u64| Expr::Lit(LitVal::Int(v as i128), Some(Ty::Int))),
+                ),
+            };
+            let address = if off == 0 {
+                base.clone()
+            } else {
+                bin(BinOp::Add, base.clone(), int(off as i128))
+            };
             let mut load = Expr::Op {
-                name: "i64.load".into(),
+                name: op.into(),
                 imms: vec![],
                 keys: vec![],
-                args: vec![bin(BinOp::Add, base.clone(), int(8 * k as i128))],
+                args: vec![address],
             };
             if fold != 0 {
-                load = bin(BinOp::Or, load, long(fold));
+                load = bin(BinOp::Or, load, lit(fold));
             }
-            if keep != u64::MAX {
-                load = bin(BinOp::And, load, long(keep));
-            }
-            test = bin(BinOp::AndAlso, test, bin(BinOp::Eq, load, long(value)));
+            test = bin(BinOp::AndAlso, test, bin(BinOp::Eq, load, lit(value)));
         }
         Ok(test)
     }
@@ -1065,6 +1047,7 @@ impl Parser {
             });
         }
         let body = self.block_rest()?;
+        self.text_params.clear();
         Ok(Func {
             export: None,
             name,
@@ -1423,6 +1406,7 @@ impl Parser {
                 locals.push(Local { ty, name, init });
             }
             let body = self.block_rest()?;
+            self.text_params.clear();
             let export = named(export, &name);
             return Ok(Item::Func(Func {
                 export,
@@ -1701,8 +1685,29 @@ impl Parser {
     fn params(&mut self) -> R<Vec<Param>> {
         self.expect_punct("(")?;
         let mut out = Vec::new();
+        self.text_params.clear();
         if !self.eat_punct(")") {
             loop {
+                // `text s`: the address of the text's first byte and its length, two params: s and s__len (a
+                // name written has no `__len` of its own, and `s.len` in the body reads it)
+                if self.is_kw("text") && matches!(self.peek_at(1), Tok::Ident(_)) {
+                    self.next();
+                    let name = self.ident()?;
+                    out.push(Param {
+                        ty: Ty::User(TEXT),
+                        name: name.clone(),
+                    });
+                    out.push(Param {
+                        ty: Ty::Int,
+                        name: format!("{name}__len"),
+                    });
+                    self.text_params.push(name);
+                    if self.eat_punct(")") {
+                        break;
+                    }
+                    self.expect_punct(",")?;
+                    continue;
+                }
                 let ty = self.ty()?;
                 let name = self.ident()?;
                 out.push(Param { ty, name });
@@ -2241,16 +2246,19 @@ impl Parser {
             self.next();
             return Ok(Expr::Lit(LitVal::Int(size as i128), None));
         }
-        // `s.is("March")` in a `from(text s)`
+        // `s.is("March")`, `s.len`, of a `text s` param
         if let Tok::Ident(name) = self.peek().clone()
-            && let Some(p) = &self.text_param
             && let Some((left, method)) = name.split_once('.')
-            && left == p
-            && matches!(self.peek_at(1), Tok::Punct("("))
+            && self.text_params.iter().any(|p| p == left)
         {
-            let p = p.clone();
-            let method = method.to_string();
+            let (p, method) = (left.to_string(), method.to_string());
             self.next();
+            if method == "len" {
+                return Ok(Expr::Var(format!("{p}__len")));
+            }
+            if !self.is_punct("(") {
+                return self.err(format!("text has no field {method}: it has len"));
+            }
             return self.text_method(&p, &method);
         }
         // `Lane.MAX`, `Lane.check(x)`, `x.floor()`: a dotted name that is no instruction names a member of a type
@@ -2486,6 +2494,13 @@ pub fn parse_int_text(text: &str) -> Result<i128, String> {
 /// How a string is kept as text in the tree once a type is defined in source (for a `from(text s)`;
 /// usertypes::lower makes any other a number): this, then its bytes in hex.
 pub const TEXT_PREFIX: &str = "text:";
+
+/// The type of a `text s` param's first half, its address (`Ty::User`, made a plain int by usertypes.rs).
+pub const TEXT: &str = "text";
+
+/// `s.byte(i)` as `Expr::Call(TEXT_BYTE, [s, s__len, i, 0])`, and `s.last(k)` with k and 1: usertypes.rs makes
+/// each a load, with a test that it is inside the text unless that is proved.
+pub const TEXT_BYTE: &str = "textbyte:";
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()

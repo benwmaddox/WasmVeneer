@@ -110,6 +110,8 @@ fn vt(t: Ty) -> Vt {
     match t {
         // (a number with a range is a plain number wherever it is used: the range is only what it is known to be)
         Ty::User(n) if ranged(n).is_some() => Vt::Plain,
+        // (a text's first half is its address, a plain number)
+        Ty::User(crate::parser::TEXT) => Vt::Plain,
         Ty::User(n) => Vt::User(n),
         _ => Vt::Plain,
     }
@@ -161,6 +163,74 @@ fn guard(f: &mut Func, types: &HashMap<&'static str, Info>) {
         }
     }
     f.body.stmts.splice(0..0, tests);
+}
+
+/// `s.byte(i)` or `s.last(k)` (see `parser::TEXT_BYTE`) as code: a load of that byte, inside a test that the
+/// place is inside the text (else 0) unless `proved` says it always is.
+fn text_byte(e: &mut Expr, proved: bool) {
+    let Expr::Call(name, args) = e else { return };
+    if name != crate::parser::TEXT_BYTE {
+        return;
+    }
+    let [at, len, k, from_end] = std::mem::take(args).try_into().expect("four args");
+    let bin = |op, a: Expr, b: Expr| Expr::Binary(op, Box::new(a), Box::new(b));
+    let one = || Expr::Lit(LitVal::Int(1), None);
+    let place = match from_end {
+        Expr::Lit(LitVal::Int(1), _) => {
+            bin(BinOp::Sub, bin(BinOp::Sub, len.clone(), one()), k.clone())
+        }
+        _ => k.clone(),
+    };
+    let load = Expr::Op {
+        name: "i32.load8_u".into(),
+        imms: vec![],
+        keys: vec![],
+        args: vec![bin(BinOp::Add, at, place)],
+    };
+    *e = if proved {
+        load
+    } else {
+        // (k as unsigned: a negative one is past the end too)
+        Expr::If {
+            label: None,
+            params: vec![],
+            cond: Box::new(Expr::Op {
+                name: "i32.lt_u".into(),
+                imms: vec![],
+                keys: vec![],
+                args: vec![k, len],
+            }),
+            results: Some(vec![Ty::Int]),
+            ty: None,
+            then: Block {
+                stmts: vec![],
+                tail: Some(Box::new(load)),
+            },
+            els: Some(Block {
+                stmts: vec![],
+                tail: Some(Box::new(Expr::Lit(LitVal::Int(0), None))),
+            }),
+        }
+    };
+}
+
+/// An expression that can be worked out twice: no calls, stores or tees. (`s.byte(i)` reads i in its test and in
+/// its load.)
+fn plain_twice(e: &Expr) -> bool {
+    match e {
+        Expr::Lit(..) | Expr::Var(_) => true,
+        Expr::Unary(_, a) | Expr::Cast(a, _) => plain_twice(a),
+        Expr::Binary(_, a, b) => plain_twice(a) && plain_twice(b),
+        Expr::Op { name, args, .. } => {
+            (name.contains(".load")
+                || !name.contains('.')
+                || name.starts_with("i32.")
+                || name.starts_with("i64."))
+                && !name.contains("store")
+                && args.iter().all(plain_twice)
+        }
+        _ => false,
+    }
 }
 
 /// `int(0 to 6)`, as the parser names a number with a range: its number type and its ends.
@@ -708,6 +778,29 @@ impl Lower {
         let Expr::Call(name, args) = e else {
             unreachable!()
         };
+        if name == crate::parser::TEXT_BYTE {
+            for a in args.iter_mut() {
+                self.plain(a, env)?;
+            }
+            if !plain_twice(&args[2]) {
+                return self.err(format!(
+                    "`{}`: a text's byte or last takes a place it can read twice (its test and its load): put it \
+                     in a local first",
+                    crate::print::expr_text(&args[2])
+                ));
+            }
+            // inside the text when 0 <= k and k is below every length the text can have here
+            let k = self.known(env);
+            let proved = match (
+                k.span(&args[2], Width::of(Ty::Int).unwrap()),
+                k.span(&args[1], Width::of(Ty::Int).unwrap()),
+            ) {
+                (Some(i), Some(n)) => i.0 >= 0 && i.1 < n.0,
+                _ => false,
+            };
+            text_byte(e, proved);
+            return Ok(Vt::Plain);
+        }
         // the parser's marks on record fields of a type: a read gives one, a store must be given one
         if let Some(t) = name.strip_prefix("claim:") {
             let t: &'static str = self.types.get_key_value(t).map(|k| *k.0).unwrap();
@@ -799,15 +892,52 @@ impl Lower {
             unreachable!()
         };
         let Some(sig) = self.sigs.get(name.as_str()).cloned() else {
+            if name == "text" {
+                return self.err(
+                    "text(address, length) makes a text only where a function's text param is given one",
+                );
+            }
             // an instruction-like name or an unknown function: the compiler says which
             for a in args.iter_mut() {
                 self.plain(a, env)?;
             }
             return Ok(Vt::Plain);
         };
+        // a text param takes two values: a text param of this function gives its address and length, and
+        // `text(address, length)` gives those
+        if sig.params.contains(&Ty::User(crate::parser::TEXT)) {
+            let mut out = vec![];
+            for a in std::mem::take(args) {
+                let at_text = sig.params.get(out.len()) == Some(&Ty::User(crate::parser::TEXT));
+                match a {
+                    Expr::Var(v)
+                        if at_text && env.get(&v) == Some(&Ty::User(crate::parser::TEXT)) =>
+                    {
+                        out.push(Expr::Var(format!("{v}__len")));
+                        out.insert(out.len() - 1, Expr::Var(v));
+                    }
+                    Expr::Call(t, two) if at_text && t == "text" && two.len() == 2 => {
+                        out.extend(two)
+                    }
+                    _ if at_text => {
+                        return self.err(format!(
+                            "{name} takes a text there: give a text param, or text(address, length)"
+                        ));
+                    }
+                    a => out.push(a),
+                }
+            }
+            let Expr::Call(_, args) = e else {
+                unreachable!()
+            };
+            *args = out;
+        }
+        let Expr::Call(_, args) = e else {
+            unreachable!()
+        };
         if sig.params.len() == args.len() {
             for (a, p) in args.iter_mut().zip(&sig.params) {
-                if user(*p).is_some() {
+                if user(*p).is_some_and(|n| n != crate::parser::TEXT) {
                     self.expr(a, env, Some(*p))?;
                 } else {
                     self.plain(a, env)?;
@@ -1223,6 +1353,7 @@ pub fn lower(m: &mut Module) -> R<HashSet<String>> {
             .map(|p| p.ty)
             .chain(i.results.iter().copied())
             .any(|t| user(t).is_some()),
+
         _ => false,
     }) {
         return Ok(HashSet::new());
@@ -1386,6 +1517,21 @@ pub fn lower(m: &mut Module) -> R<HashSet<String>> {
     }
     // (the signatures so far are the members': the functions written outside types come next)
     let members: HashSet<String> = l.sigs.keys().cloned().collect();
+    // A text's address: a plain number with nothing to check
+    l.types.insert(
+        crate::parser::TEXT,
+        Info {
+            stored: Ty::Int,
+            has_check: false,
+            froms: vec![],
+            ops_stored: HashSet::new(),
+            ops: vec![],
+            text_from: None,
+            range: None,
+            range_whole: false,
+            check_ty: Ty::Int,
+        },
+    );
     // Numbers with a range, `int(0 to 6)`: a type whose check is exactly that range, and nothing else.
     for item in &items {
         if let Item::Func(f) = item {
@@ -1426,11 +1572,20 @@ pub fn lower(m: &mut Module) -> R<HashSet<String>> {
                 );
             }
             Item::Import(i) => {
+                if !l.sigs.contains_key(&i.name) {
+                    l.sigs.insert(
+                        i.name.clone(),
+                        Sig {
+                            params: i.params.iter().map(|p| p.ty).collect(),
+                            results: i.results.clone(),
+                        },
+                    );
+                }
                 if i.params
                     .iter()
                     .map(|p| p.ty)
                     .chain(i.results.iter().copied())
-                    .any(|t| user(t).is_some())
+                    .any(|t| user(t).is_some_and(|n| n != crate::parser::TEXT))
                 {
                     let ranges = i
                         .params
@@ -1482,8 +1637,49 @@ pub fn lower(m: &mut Module) -> R<HashSet<String>> {
                     guard(f, &l.types);
                 }
             }
-            Item::Func(_) => {
-                // a member's body works on stored values: it is how the type is made
+            Item::Func(f) => {
+                // a member's body works on stored values: it is how the type is made; only its calls that take
+                // a text are written out, as in other functions
+                let texts: HashSet<String> = f
+                    .params
+                    .iter()
+                    .filter(|p| p.ty == Ty::User(crate::parser::TEXT))
+                    .map(|p| p.name.clone())
+                    .collect();
+                let sigs = &l.sigs;
+                let mut bad = None;
+                crate::comptime::each_item_expr_mut(&mut item, &mut |e| {
+                    if let Expr::Call(name, args) = e
+                        && let Some(sig) = sigs.get(name.as_str())
+                        && sig.params.contains(&Ty::User(crate::parser::TEXT))
+                        && args.len() < sig.params.len()
+                    {
+                        let mut out = vec![];
+                        for a in std::mem::take(args) {
+                            let at_text =
+                                sig.params.get(out.len()) == Some(&Ty::User(crate::parser::TEXT));
+                            match a {
+                                Expr::Var(v) if at_text && texts.contains(&v) => {
+                                    out.push(Expr::Var(v.clone()));
+                                    out.push(Expr::Var(format!("{v}__len")));
+                                }
+                                Expr::Call(t, two) if at_text && t == "text" && two.len() == 2 => {
+                                    out.extend(two)
+                                }
+                                _ if at_text => {
+                                    bad = Some(format!(
+                                        "{name} takes a text there: give a text param, or text(address, length)"
+                                    ))
+                                }
+                                a => out.push(a),
+                            }
+                        }
+                        *args = out;
+                    }
+                });
+                if let Some(m) = bad {
+                    return Err(m);
+                }
             }
             Item::Build(b) => {
                 // code run while compiling follows the same rules
@@ -1550,7 +1746,15 @@ pub fn lower(m: &mut Module) -> R<HashSet<String>> {
     }
     for item in &mut out {
         match item {
-            Item::Func(f) => erase_func(f, &l.types),
+            Item::Func(f) => {
+                erase_func(f, &l.types);
+                // (`s.byte(i)` in a member, which the checks above do not walk: always with its test)
+                crate::comptime::each_item_expr_mut(item, &mut |e| text_byte(e, false));
+            }
+            Item::Import(i) => i
+                .params
+                .iter_mut()
+                .for_each(|p| erase_ty(&mut p.ty, &l.types)),
             Item::Build(b) => erase_block(b, &l.types),
             _ => {}
         }

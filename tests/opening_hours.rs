@@ -132,8 +132,8 @@ fn mistakes() {
     );
     // read_clock's range wrong: its body can return 1440
     fails(
-        "fn read_clock(int p, int len) : int(-1 to 1440)",
-        "fn read_clock(int p, int len) : int(-1 to 1439)",
+        "fn read_clock(text s) : int(-1 to 1440)",
+        "fn read_clock(text s) : int(-1 to 1439)",
         "from 0 to 1440, and only -1 to 1439 can be given here",
     );
 }
