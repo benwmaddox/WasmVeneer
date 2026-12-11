@@ -151,3 +151,13 @@ fn mistakes() {
         "match on Weekday leaves out Sat: add it, or an `else` arm",
     );
 }
+
+/// The example's own `test` blocks pass, exact and optimized.
+#[test]
+fn tests_in_source() {
+    let results = wasmveneer::run_tests(SRC).unwrap();
+    assert_eq!(results.len(), 6);
+    for r in results {
+        assert_eq!(r.failed, None, "{} ({:?})", r.name, r.mode);
+    }
+}

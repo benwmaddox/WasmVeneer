@@ -5,6 +5,30 @@ use crate::lexer::{Tok, Token, lex};
 use std::collections::{HashMap, HashSet};
 
 pub fn parse(src: &str) -> Result<Module, String> {
+    let (mut m, tests) = parse_with_tests(src)?;
+    // a build leaves the tests out
+    if !tests.is_empty() {
+        m.items
+            .retain(|i| !matches!(i, Item::Func(f) if f.name.starts_with(TEST_PREFIX)));
+    }
+    Ok(m)
+}
+
+/// The name a test's function gets: `test:0`, `test:1`, ... (no name written in source has a `:`).
+pub const TEST_PREFIX: &str = "test:";
+
+/// A `test "name" { ... }` in source: the function it became, and each `assert(c)` in it, by number from 1
+/// (the number the function returns when that assert is false; it returns 0 when they all hold).
+#[derive(Clone, Debug)]
+pub struct TestInfo {
+    pub name: String,
+    pub func: String,
+    /// The line of each assert, and its condition as text.
+    pub asserts: Vec<(u32, String)>,
+}
+
+/// Like `parse`, keeping the tests: each a function (see `TestInfo`), not exported.
+pub fn parse_with_tests(src: &str) -> Result<(Module, Vec<TestInfo>), String> {
     let toks = lex(src)?;
     let mut p = Parser {
         toks,
@@ -20,8 +44,11 @@ pub fn parse(src: &str) -> Result<Module, String> {
         stored_here: None,
         text_params: vec![],
         ranged_here: false,
+        tests: vec![],
+        asserts: None,
     };
-    p.module()
+    let m = p.module()?;
+    Ok((m, p.tests))
 }
 
 struct Parser {
@@ -31,6 +58,10 @@ struct Parser {
     memories: u32,
     datas: u32,
     elems: u32,
+    /// The tests so far.
+    tests: Vec<TestInfo>,
+    /// Inside a test: its asserts so far (`assert` is a word only there).
+    asserts: Option<Vec<(u32, String)>>,
     /// The layouts' regions so far, whose `.size` and `.end` read their consts.
     regions: HashSet<String>,
     /// The `record`s declared so far, by name: their fields in order.
@@ -467,6 +498,14 @@ impl Parser {
             }
             if self.is_kw("layout") && matches!(self.peek_at(1), Tok::Punct("{")) {
                 items.extend(self.layout()?);
+                continue;
+            }
+            // `test "name" { assert(...); }`: run by `wasmveneer test`, left out of a build
+            if self.is_kw("test")
+                && matches!(self.peek_at(1), Tok::Str(_))
+                && matches!(self.peek_at(2), Tok::Punct("{"))
+            {
+                items.push(self.test()?);
                 continue;
             }
             // `use "std/types";`: a library built into the compiler, read here as if written here
@@ -1766,11 +1805,74 @@ impl Parser {
     }
 
     /// Parses statements up to and including the closing `}`.
+    /// `test "name" { ... }` as a function returning 0, or the number of the first assert that is false.
+    fn test(&mut self) -> R<Item> {
+        self.next();
+        let name = self.string()?;
+        self.expect_punct("{")?;
+        self.asserts = Some(vec![]);
+        let body = self.block_rest();
+        let asserts = self.asserts.take().unwrap_or_default();
+        let mut body = body?;
+        if body.tail.is_some() {
+            return self.err(format!(
+                "test {name:?} ends with a value: a test is statements, each check written `assert(c);`"
+            ));
+        }
+        body.tail = Some(Box::new(Expr::Lit(LitVal::Int(0), None)));
+        let func = format!("{TEST_PREFIX}{}", self.tests.len());
+        self.tests.push(TestInfo {
+            name,
+            func: func.clone(),
+            asserts,
+        });
+        Ok(Item::Func(Func {
+            export: None,
+            name: func,
+            ty: None,
+            params: vec![],
+            results: vec![Ty::Int],
+            locals: vec![],
+            body,
+        }))
+    }
+
     fn block_rest(&mut self) -> R<Block> {
         let mut stmts = Vec::new();
         loop {
             if self.eat_punct("}") {
                 return Ok(Block { stmts, tail: None });
+            }
+            // `assert(c);` in a test: `if c {} else { return k; }`, k its number
+            if self.asserts.is_some()
+                && self.is_kw("assert")
+                && matches!(self.peek_at(1), Tok::Punct("("))
+            {
+                let line = self.toks[self.pos].line;
+                self.next();
+                self.next();
+                let cond = self.expr()?;
+                self.expect_punct(")")?;
+                self.expect_punct(";")?;
+                let asserts = self.asserts.as_mut().expect("in a test");
+                asserts.push((line, crate::print::expr_text(&cond)));
+                let k = asserts.len() as i128;
+                stmts.push(Stmt::Expr(Expr::If {
+                    label: None,
+                    params: vec![],
+                    cond: Box::new(cond),
+                    results: None,
+                    ty: None,
+                    then: Block {
+                        stmts: vec![],
+                        tail: None,
+                    },
+                    els: Some(Block {
+                        stmts: vec![Stmt::Return(Some(Expr::Lit(LitVal::Int(k), None)))],
+                        tail: None,
+                    }),
+                }));
+                continue;
             }
             if self.peek_ty().is_some() {
                 let ty = self.ty()?;

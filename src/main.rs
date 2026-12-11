@@ -9,6 +9,8 @@ const USAGE: &str = "usage:
                                              the module the report looks at, with an exported counter
                                              (`count fn F loop N`) on each function and loop, for a
                                              benchmark to read and write out as lines `name value`
+  wasmveneer test <file.vn>                  run the file's `test \"name\" { assert(...); }` blocks, both
+                                             exact and optimized
   wasmveneer wat <file.vn|file.wasm> [--exact] [--goal speed|size] [--offsets]
                                              compile (or read) and print wat text
   wasmveneer report <file.vn|file.wasm> [--goal speed|size] [--against earlier.vn|earlier.wasm]
@@ -118,6 +120,36 @@ fn run(args: &[String]) -> Result<(), String> {
             };
             std::fs::write(&out, &wasm).map_err(|e| format!("{}: {e}", out.display()))?;
             println!("wrote {} ({} bytes)", out.display(), wasm.len());
+        }
+        "test" => {
+            let results =
+                wasmveneer::run_tests(&text(file)?).map_err(|e| format!("{file}: {e}"))?;
+            if results.is_empty() {
+                return Err(format!(
+                    "{file}: no tests: write `test \"name\" {{ assert(...); }}`"
+                ));
+            }
+            let mut failed = 0;
+            for r in &results {
+                let mode = match r.mode {
+                    wasmveneer::Mode::Exact => "exact",
+                    wasmveneer::Mode::Optimize => "optimized",
+                };
+                match &r.failed {
+                    None => println!("ok    {} ({mode})", r.name),
+                    Some(why) => {
+                        failed += 1;
+                        println!("FAIL  {} ({mode}): {why}", r.name);
+                    }
+                }
+            }
+            if failed > 0 {
+                return Err(format!("{failed} of {} test runs failed", results.len()));
+            }
+            println!(
+                "{} tests passed, each exact and optimized",
+                results.len() / 2
+            );
         }
         "wat" => {
             let wasm = if file.ends_with(".vn") {

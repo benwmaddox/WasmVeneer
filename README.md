@@ -14,6 +14,7 @@ fn multiply(int a, int b) : int {
 ```
 cargo run -- build file.vn [-o out.wasm]
 cargo run -- wat file.vn
+cargo run -- test file.vn          (run its `test` blocks, exact and optimized)
 cargo run -- report file.vn        (what the optimizer kept, and what each loop does per pass)
 cargo run -- report file.vn --wasm-opt   (compared with Binaryen's wasm-opt -Oz and -O3)
 cargo run -- build file.vn --count       (counters on each loop, for report --counts)
@@ -475,6 +476,22 @@ let code, e = block 'h : (int, exnref) {
 `catch oops 'h` carries the tag's values, `catch_ref oops 'h` adds the exception, `catch_all 'h`
 carries nothing, and `catch_all_ref 'h` carries just the exception. The older `try`/`catch`/
 `delegate` form is refused.
+
+**Tests** are written next to the code and run with `wasmveneer test file.vn`:
+
+```
+test "times read from text" {
+  i32.store(at, "9:05");                         // text a host would write
+  assert(read_clock(text(at, 4)) == 545);
+}
+```
+
+A test is statements; `assert(c);` fails the test when `c` is false, and the report gives its
+line and condition. Each test runs in a fresh instance (data in place, start function run),
+twice: compiled exactly and optimized, so a test also checks the optimizer kept what the code
+does. A trap, a call to an import (nothing is there to answer it), or a loop that runs too long
+fails the test too. A build leaves the tests out, byte for byte. `test` and `assert` are words
+only there.
 
 ## Optimizing
 

@@ -48,7 +48,61 @@ pub fn compile_for(src: &str, goal: Goal) -> Result<Vec<u8>, String> {
 
 /// Parses, works out consts and build blocks, and compiles exactly: the module and its exact binary.
 fn compile_checked(src: &str) -> Result<(ast::Module, Vec<u8>), String> {
-    let mut m = parser::parse(src)?;
+    check_module(parser::parse(src)?)
+}
+
+/// One test's result in one mode: `failed` says why, when it did.
+#[derive(Clone, Debug)]
+pub struct TestOutcome {
+    pub name: String,
+    pub mode: Mode,
+    pub failed: Option<String>,
+}
+
+/// Runs the `test "name" { ... }` blocks in `src`, compiled exactly and optimized (so a test also checks the
+/// optimizer kept what the code does). Each runs in a fresh instance (its data in place and its start function
+/// run); an import it calls traps, since nothing is there to answer it.
+pub fn run_tests(src: &str) -> Result<Vec<TestOutcome>, String> {
+    let mut out = vec![];
+    for mode in [Mode::Exact, Mode::Optimize] {
+        let (mut m, tests) = parser::parse_with_tests(src)?;
+        for item in &mut m.items {
+            if let ast::Item::Func(f) = item
+                && f.name.starts_with(parser::TEST_PREFIX)
+            {
+                f.export = Some(f.name.clone());
+            }
+        }
+        let (mut m, exact) = check_module(m)?;
+        let wasm = match mode {
+            Mode::Exact => exact,
+            Mode::Optimize => {
+                opt::optimize_for(&mut m, Goal::Balanced);
+                compile::compile_with(&m, true)
+                    .map_err(|e| format!("internal error in the optimizer: {e}"))?
+            }
+        };
+        for t in &tests {
+            let failed = match comptime::run_test(&wasm, &t.func)? {
+                Ok(0) => None,
+                Ok(k) => Some(match t.asserts.get(k as usize - 1) {
+                    Some((line, text)) => format!("line {line}: assert({text}) is false"),
+                    None => format!("returned {k}"),
+                }),
+                Err(e) => Some(e),
+            };
+            out.push(TestOutcome {
+                name: t.name.clone(),
+                mode,
+                failed,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Works out consts and build blocks in a parsed module, and compiles it exactly.
+fn check_module(mut m: ast::Module) -> Result<(ast::Module, Vec<u8>), String> {
     // Types defined in source are checked and become their stored types; consts and build blocks are worked
     // out next, so the rest sees plain literals and data; then the types' members are put in place.
     let members = usertypes::lower(&mut m)?;

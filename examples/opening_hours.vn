@@ -152,3 +152,30 @@ export fn staff_needed(int day) : int {
     Sun => 0;           // closed
   }
 }
+
+// Run with `wasmveneer test examples/opening_hours.vn`: each test runs exact and optimized, and a build leaves
+// them out.
+test "the week's table" {
+  assert(is_open(0, 9 * 60) == 1);          // Monday 9:00, opening time
+  assert(is_open(0, 17 * 60 + 30) == 0);    // Monday 17:30, closing time
+  assert(is_open(3, 19 * 60) == 1);         // Thursday's late opening
+  assert(is_open(6, 12 * 60) == 0);         // closed on Sunday
+  assert(minutes_per_week() == 4 * 510 + 660 + 240);
+}
+
+test "times read from text" {
+  // a string in code is its bytes as a number, so it is stored first, as a host writes text into memory
+  int at = HOURS.end;
+  i32.store(at, "9:05");
+  assert(read_clock(text(at, 4)) == 545);
+  i64.store(at, "23:59");
+  assert(read_clock(text(at, 5)) == 1439);
+  i64.store(at, "24:01");
+  assert(read_clock(text(at, 5)) == -1);
+  assert(read_clock(text(at, 3)) == -1);    // "24:"
+}
+
+test "the next opening" {
+  assert(minutes_until_open(5, 14 * 60) == 2 * 1440 + 9 * 60 - 14 * 60);   // Saturday 14:00 to Monday 9:00
+  assert(minutes_until_open(0, 10 * 60) == 0);
+}

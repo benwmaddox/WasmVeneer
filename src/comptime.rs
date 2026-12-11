@@ -309,18 +309,7 @@ fn instantiate(m: &mut Module, what: &str) -> Result<(wasmi::Store<()>, wasmi::I
     crate::opt::optimize(m);
     let wasm = crate::compile::compile_with(m, true)
         .map_err(|e| format!("{what}: internal error in the optimizer: {e}"))?;
-    let mut config = wasmi::Config::default();
-    config
-        .wasm_simd(true)
-        .wasm_relaxed_simd(true)
-        .wasm_memory64(true)
-        .wasm_multi_memory(true)
-        .wasm_tail_call(true)
-        .wasm_extended_const(true)
-        .wasm_custom_page_sizes(true)
-        .wasm_wide_arithmetic(true)
-        .consume_fuel(true);
-    let engine = wasmi::Engine::new(&config);
+    let engine = engine();
     let module = wasmi::Module::new(&engine, &wasm[..]).map_err(|e| format!("{what}: {e}"))?;
     if let Some(i) = module.imports().next() {
         return Err(format!(
@@ -337,6 +326,66 @@ fn instantiate(m: &mut Module, what: &str) -> Result<(wasmi::Store<()>, wasmi::I
         .instantiate_and_start(&mut store, &module)
         .map_err(|e| format!("{what}: {e}"))?;
     Ok((store, inst))
+}
+
+/// Runs test function `func` of `wasm` in a fresh instance: what it returns, or why it stopped (a trap,
+/// running out of steps, or a call to an import, which has nothing to answer it). The outer error is for a
+/// module that could not be set up at all.
+pub fn run_test(wasm: &[u8], func: &str) -> Result<Result<i32, String>, String> {
+    let engine = engine();
+    let module = wasmi::Module::new(&engine, wasm).map_err(|e| e.to_string())?;
+    let mut linker = wasmi::Linker::<()>::new(&engine);
+    for i in module.imports() {
+        let (m, n) = (i.module().to_string(), i.name().to_string());
+        match i.ty() {
+            wasmi::ExternType::Func(ty) => {
+                let what = format!("called the import {m} {n}, which is not there in a test");
+                linker
+                    .func_new(&m, &n, ty.clone(), move |_, _, _| {
+                        Err(wasmi::Error::new(what.clone()))
+                    })
+                    .map_err(|e| e.to_string())?;
+            }
+            _ => {
+                return Err(format!(
+                    "tests cannot run yet in a module that imports a memory, table or global ({m} {n})"
+                ));
+            }
+        }
+    }
+    let mut store = wasmi::Store::new(&engine, ());
+    store.set_fuel(FUEL).map_err(|e| e.to_string())?;
+    let inst = match linker.instantiate_and_start(&mut store, &module) {
+        Ok(i) => i,
+        Err(e) => return Ok(Err(format!("setting up the module failed: {e}"))),
+    };
+    let f = inst
+        .get_typed_func::<(), i32>(&store, func)
+        .map_err(|e| e.to_string())?;
+    Ok(f.call(&mut store, ()).map_err(|e| {
+        let text = e.to_string();
+        if text.contains("fuel") {
+            format!("ran for more than {FUEL} steps; is there a loop that never ends?")
+        } else {
+            format!("trapped: {text}")
+        }
+    }))
+}
+
+/// The engine compile-time code runs in, with every proposal the compiler can write turned on.
+fn engine() -> wasmi::Engine {
+    let mut config = wasmi::Config::default();
+    config
+        .wasm_simd(true)
+        .wasm_relaxed_simd(true)
+        .wasm_memory64(true)
+        .wasm_multi_memory(true)
+        .wasm_tail_call(true)
+        .wasm_extended_const(true)
+        .wasm_custom_page_sizes(true)
+        .wasm_wide_arithmetic(true)
+        .consume_fuel(true);
+    wasmi::Engine::new(&config)
 }
 
 /// Error text for a trap or for running out of steps.
