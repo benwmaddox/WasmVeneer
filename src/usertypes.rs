@@ -91,6 +91,8 @@ struct Lower {
     sigs: HashMap<String, Sig>,
     /// consts by name and their type (plain consts are `Vt::Lit`)
     consts: HashMap<String, Vt>,
+    /// the value of each plain const set to a whole number (`const int NONE = 7;`), so ranges can use it
+    values: HashMap<String, i128>,
     globals: HashMap<String, Ty>,
     /// consts made for literals used as a type, to place before the item that uses them
     made: Vec<Item>,
@@ -1658,6 +1660,7 @@ pub fn lower_noting(m: &mut Module) -> R<(HashSet<String>, Vec<String>)> {
         types: HashMap::new(),
         sigs: HashMap::new(),
         consts: HashMap::new(),
+        values: HashMap::new(),
         globals: HashMap::new(),
         made: vec![],
         count: 0,
@@ -1910,6 +1913,17 @@ pub fn lower_noting(m: &mut Module) -> R<(HashSet<String>, Vec<String>)> {
                 l.globals.insert(g.name.clone(), g.ty);
             }
             Item::Const(c) => {
+                let whole = match &c.value {
+                    Expr::Lit(LitVal::Int(v), _) => Some(*v as i128),
+                    Expr::Unary(UnOp::Neg, x) => match &**x {
+                        Expr::Lit(LitVal::Int(v), _) => Some(-(*v as i128)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let (Some(v), Ty::Int | Ty::Long) = (whole, c.ty) {
+                    l.values.insert(c.name.clone(), v);
+                }
                 l.consts.insert(
                     c.name.clone(),
                     match c.ty {
@@ -2390,8 +2404,10 @@ fn literal_span(e: &Expr, w: Width) -> Option<Span> {
     let env = HashMap::new();
     let types = HashMap::new();
     let sigs = HashMap::new();
+    let values = HashMap::new();
     Known {
         facts: &facts,
+        values: &values,
         env: &env,
         types: &types,
         sigs: &sigs,
@@ -2400,8 +2416,91 @@ fn literal_span(e: &Expr, w: Width) -> Option<Span> {
 }
 
 /// What `span` reads: the facts and types of locals, and the types defined in source.
+/// `Lower::learn`, on a set of facts of its own (Known::span uses it for each branch of an if's value).
+fn learn_into(
+    facts: &mut HashMap<String, Span>,
+    values: &HashMap<String, i128>,
+    cond: &Expr,
+    holds: bool,
+    env: &HashMap<String, Ty>,
+    types: &HashMap<&'static str, Info>,
+    sigs: &HashMap<String, Sig>,
+) {
+    let span_of = |facts: &HashMap<String, Span>, e: &Expr, w: Width| {
+        Known {
+            facts,
+            values,
+            env,
+            types,
+            sigs,
+        }
+        .span(e, w)
+    };
+    match cond {
+        Expr::Unary(UnOp::Not, x) => learn_into(facts, values, x, !holds, env, types, sigs),
+        Expr::Binary(BinOp::AndAlso, a, b) if holds => {
+            learn_into(facts, values, a, true, env, types, sigs);
+            learn_into(facts, values, b, true, env, types, sigs);
+        }
+        Expr::Binary(BinOp::OrElse, a, b) if !holds => {
+            learn_into(facts, values, a, false, env, types, sigs);
+            learn_into(facts, values, b, false, env, types, sigs);
+        }
+        Expr::Binary(op, a, b) => {
+            let Some(op) = (if holds { Some(*op) } else { negate(*op) }) else {
+                return;
+            };
+            // `n op e` holds: narrow what n can be
+            let mut narrow = |n: &str, op: BinOp, e: &Expr| {
+                let Some(w) = env.get(n).and_then(|t| Width::of(*t)) else {
+                    return;
+                };
+                let Some(c) = span_of(facts, e, w) else {
+                    return;
+                };
+                let r = facts.get(n).copied().unwrap_or(w.range());
+                let r = match op {
+                    BinOp::Lt => meet(r, (r.0, c.1 - 1)),
+                    BinOp::Le => meet(r, (r.0, c.1)),
+                    BinOp::Gt => meet(r, (c.0 + 1, r.1)),
+                    BinOp::Ge => meet(r, (c.0, r.1)),
+                    BinOp::Eq => meet(r, c),
+                    _ => return,
+                };
+                facts.insert(n.to_string(), r);
+            };
+            if let Expr::Var(n) = &**a {
+                narrow(n, op, b);
+            }
+            if let Expr::Var(n) = &**b {
+                narrow(n, flip(op), a);
+            }
+        }
+        // `i32.lt_u(x, 65)`: x is 0 to 64, since a negative x is a large unsigned one
+        Expr::Op { name, args, .. }
+            if holds
+                && matches!(
+                    name.as_str(),
+                    "i32.lt_u" | "i32.le_u" | "i64.lt_u" | "i64.le_u"
+                ) =>
+        {
+            if let Expr::Var(n) = &args[0]
+                && let Some(w) = env.get(n).and_then(|t| Width::of(*t))
+                && let Some(c) = span_of(facts, &args[1], w)
+                && c.0 >= 0
+            {
+                let top = if name.ends_with("lt_u") { c.1 - 1 } else { c.1 };
+                let r = facts.get(n).copied().unwrap_or(w.range());
+                facts.insert(n.clone(), meet(r, (0, top)));
+            }
+        }
+        _ => {}
+    }
+}
+
 struct Known<'a> {
     facts: &'a HashMap<String, Span>,
+    values: &'a HashMap<String, i128>,
     env: &'a HashMap<String, Ty>,
     types: &'a HashMap<&'static str, Info>,
     sigs: &'a HashMap<String, Sig>,
@@ -2449,6 +2548,10 @@ impl Known<'_> {
         let two = |a: &Expr, b: &Expr| (self.span(a, w), self.span(b, w));
         let s = match e {
             Expr::Lit(LitVal::Int(v), _) => (*v, *v),
+            Expr::Var(n) if !self.env.contains_key(n) => {
+                let v = *self.values.get(n)?;
+                (v, v)
+            }
             Expr::Var(n) => {
                 let s = match self.env.get(n)? {
                     // (what is known of it here, within what its type allows)
@@ -2610,13 +2713,42 @@ impl Known<'_> {
                 }
             }
             Expr::If {
+                cond,
                 then,
                 els: Some(els),
                 params,
                 ..
             } if params.is_empty() => {
-                let a = self.span(then.tail.as_deref()?, w)?;
-                let b = self.span(els.tail.as_deref()?, w)?;
+                // each branch knows how the condition came out, when nothing in it runs before its value and the
+                // condition sets nothing (as an if statement's branches do: see `learn`)
+                let plain = then.stmts.is_empty()
+                    && els.stmts.is_empty()
+                    && assigned_in_expr(cond).is_empty();
+                let branch = |holds: bool, tail: &Expr| {
+                    if !plain {
+                        return self.span(tail, w);
+                    }
+                    let mut facts = self.facts.clone();
+                    learn_into(
+                        &mut facts,
+                        self.values,
+                        cond,
+                        holds,
+                        self.env,
+                        self.types,
+                        self.sigs,
+                    );
+                    Known {
+                        facts: &facts,
+                        values: self.values,
+                        env: self.env,
+                        types: self.types,
+                        sigs: self.sigs,
+                    }
+                    .span(tail, w)
+                };
+                let a = branch(true, then.tail.as_deref()?)?;
+                let b = branch(false, els.tail.as_deref()?)?;
                 (a.0.min(b.0), a.1.max(b.1))
             }
             _ => return None,
@@ -2629,6 +2761,7 @@ impl Lower {
     fn known<'a>(&'a self, env: &'a HashMap<String, Ty>) -> Known<'a> {
         Known {
             facts: &self.facts,
+            values: &self.values,
             env,
             types: &self.types,
             sigs: &self.sigs,
@@ -2657,67 +2790,15 @@ impl Lower {
     /// What holds when `cond` came out `holds`: `x >= 0 && x <= 64` true, or `x < 0 || x > 64` false, says x is
     /// 0 to 64. Only comparisons of a local with something whose span is known count.
     fn learn(&mut self, cond: &Expr, holds: bool, env: &HashMap<String, Ty>) {
-        match cond {
-            Expr::Unary(UnOp::Not, x) => self.learn(x, !holds, env),
-            Expr::Binary(BinOp::AndAlso, a, b) if holds => {
-                self.learn(a, true, env);
-                self.learn(b, true, env);
-            }
-            Expr::Binary(BinOp::OrElse, a, b) if !holds => {
-                self.learn(a, false, env);
-                self.learn(b, false, env);
-            }
-            Expr::Binary(op, a, b) => {
-                let Some(op) = (if holds { Some(*op) } else { negate(*op) }) else {
-                    return;
-                };
-                if let Expr::Var(n) = &**a {
-                    self.narrow(n, op, b, env);
-                }
-                if let Expr::Var(n) = &**b {
-                    self.narrow(n, flip(op), a, env);
-                }
-            }
-            // `i32.lt_u(x, 65)`: x is 0 to 64, since a negative x is a large unsigned one
-            Expr::Op { name, args, .. }
-                if holds
-                    && matches!(
-                        name.as_str(),
-                        "i32.lt_u" | "i32.le_u" | "i64.lt_u" | "i64.le_u"
-                    ) =>
-            {
-                if let Expr::Var(n) = &args[0]
-                    && let Some(w) = env.get(n).and_then(|t| Width::of(*t))
-                    && let Some(c) = self.known(env).span(&args[1], w)
-                    && c.0 >= 0
-                {
-                    let top = if name.ends_with("lt_u") { c.1 - 1 } else { c.1 };
-                    let r = self.facts.get(n).copied().unwrap_or(w.range());
-                    self.facts.insert(n.clone(), meet(r, (0, top)));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// `n op e` holds: narrow what n can be.
-    fn narrow(&mut self, n: &str, op: BinOp, e: &Expr, env: &HashMap<String, Ty>) {
-        let Some(w) = env.get(n).and_then(|t| Width::of(*t)) else {
-            return;
-        };
-        let Some(c) = self.known(env).span(e, w) else {
-            return;
-        };
-        let r = self.facts.get(n).copied().unwrap_or(w.range());
-        let r = match op {
-            BinOp::Lt => meet(r, (r.0, c.1 - 1)),
-            BinOp::Le => meet(r, (r.0, c.1)),
-            BinOp::Gt => meet(r, (c.0 + 1, r.1)),
-            BinOp::Ge => meet(r, (c.0, r.1)),
-            BinOp::Eq => meet(r, c),
-            _ => return,
-        };
-        self.facts.insert(n.to_string(), r);
+        learn_into(
+            &mut self.facts,
+            &self.values,
+            cond,
+            holds,
+            env,
+            &self.types,
+            &self.sigs,
+        );
     }
 
     /// A plain number where a `t` is expected: taken when every value it can have passes t's check (see the top

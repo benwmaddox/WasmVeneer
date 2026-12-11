@@ -876,3 +876,36 @@ fn match_still_a_name() {
     .unwrap();
     assert_eq!(run_i32(&wasm, "f", 5), Ok(12));
 }
+
+/// An if that gives a value knows, in each branch, how its condition came out: `a > 9 || a < 0` false leaves
+/// a 0 to 9 in the else. A whole-number const counts as its value.
+#[test]
+fn if_values_learn_their_condition() {
+    let ok = build(
+        "const int NONE = -1;
+fn pair(int a, int b) : int(-1 to 99) { if a > 9 || a < 0 || b > 9 || b < 0 { NONE } else { a * 10 + b } }
+export fn f(int x) : int { pair(x, 3) }",
+    )
+    .unwrap();
+    assert_eq!(run_i32(&ok, "f", 7), Ok(73));
+    assert_eq!(run_i32(&ok, "f", 12), Ok(-1));
+    // the then branch learns the condition held
+    build("fn g(int a) : int(0 to 9) { if a >= 0 && a <= 9 { a } else { 0 } }\nexport fn f(int x) : int { g(x) }")
+        .unwrap();
+    // still checked: one guard short
+    fails(
+        "fn pair(int a) : int(-1 to 99) { if a > 9 { -1 } else { a * 10 } }\nexport fn f(int x) : int { pair(x) }",
+        "int(-1 to 99)",
+    );
+    // a branch's statements are followed: doubled, b can reach 18
+    fails(
+        "fn g(int a) : int(0 to 9) { int b = a; if b >= 0 && b <= 9 { b = b * 2; b } else { 0 } }
+export fn f(int x) : int { g(x) }",
+        "from 0 to 18",
+    );
+    // a const that is not a whole number written out says nothing
+    fails(
+        "const int BIG = 5 * 9;\nfn g() : int(0 to 9) { BIG }\nexport fn f(int x) : int { g() }",
+        "int(0 to 9)",
+    );
+}

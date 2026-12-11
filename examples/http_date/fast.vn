@@ -106,15 +106,15 @@ fn pattern_bytes(long pattern, int digit, int other) : long {
   while k < 64L {
     int b = ((pattern >> k) & 255L) as int;
     int v = other;
-    if b == "d" { v = digit; }
-    if b == "." || b == 0 { v = 0; }
+    if b == 'd' { v = digit; }
+    if b == '.' || b == 0 { v = 0; }
     if other < 0 && v < 0 { v = b; }
     out = out | ((v as long) << k);
     k = k + 8L;
   }
   out
 }
-fn text_of(long pattern) : long { pattern_bytes(pattern, "0", -1) }
+fn text_of(long pattern) : long { pattern_bytes(pattern, '0', -1) }
 fn shape_of(long pattern) : long { pattern_bytes(pattern, 0xF0, 0xFF) }
 fn digits_of(long pattern) : long { pattern_bytes(pattern, 1, 0) }
 
@@ -207,7 +207,7 @@ data mem[IMF_LOWEST] =
   "\80\80\80\80\04\05\07\08\0a\0b\80\80\80\80\80\80";
 
 build {
-  v128.store(ZEROS, i8x16.splat("0"));
+  v128.store(ZEROS, i8x16.splat('0'));
   i32.store16[offset=0](TIME_WEIGHTS, 100);
   i32.store16[offset=2](TIME_WEIGHTS, 1);
   i32.store16[offset=4](TIME_WEIGHTS, 60);
@@ -218,7 +218,7 @@ build {
   v128.store(HUNDREDTHS, i32x4.splat(5243));
   v128.store(HUNDREDS, i32x4.splat(100));
   v128.store(TENTHS, i16x8.splat(103));
-  v128.store(LINE_FEEDS, i8x16.splat("\n"));
+  v128.store(LINE_FEEDS, i8x16.splat('\n'));
   int lane = 0;
   while lane < 16 {
     i32.store8[offset=LANE_NUMBERS](lane, lane);
@@ -285,8 +285,9 @@ export fn input_ptr() : int { INPUT }
 export fn input_bytes_cap() : int { 65536 }
 export fn output_bytes_cap() : int { 524288 }
 
-// The time "HH:MM:SS" at `at`, as seconds into the day; -1 when it is not a valid time.
-fn seconds_of_day(int at) : int {
+// The time "HH:MM:SS" at `at`, as seconds into the day; -1 when it is not a valid time. (The range is checked
+// against what the body can return, and tells callers what they get.)
+fn seconds_of_day(int at) : int(-1 to 86399) {
   long digits = i64.load(at) ^ TIME_TEXT;
   long wrong = (digits & TIME_SHAPE) | ((digits + TIME_DIGITS * 6L) & TIME_DIGITS * 16L);
   int hour = ((digits & 15L) * 10L + (digits >> 8L & 15L)) as int;
@@ -296,11 +297,25 @@ fn seconds_of_day(int at) : int {
 }
 
 // The month (1 to 12) a three-letter name gives, or 0.
-fn month_of(int name) : int {
+fn month_of(int name) : int(0 to 12) {
   int slot = month_slot(name);
-  int month = Month[slot].month as int;
-  if Month[slot].name != name { month = 0; }
-  month
+  MonthNumber month = Month[slot].month;
+  if Month[slot].name == name { month as int } else { 0 }
+}
+
+// The weekday (0 is Monday) a three-letter name gives, or NO_WEEKDAY.
+fn weekday_of(int name) : int(0 to 7) {
+  int slot = weekday_slot(name);
+  Day weekday = Weekday[slot].weekday;
+  if Weekday[slot].name == name { weekday as int } else { NO_WEEKDAY }
+}
+
+// Whether the full weekday name at `line`, `len` bytes long, is the one its first three letters (`name`) start:
+// its length, then the bytes after those three letters.
+fn full_name_fits(int line, int name, int len) : bool {
+  int slot = weekday_slot(name);
+  long rest_mask = (1L << ((len - 2) * 8) as long) - 1L;
+  Weekday[slot].full_length == len && ((i64.load[offset=3](line) ^ Weekday[slot].rest) & rest_mask) == 0L
 }
 
 // A year's entry in the year table: days from 1970-01-01 to 1 January (plus DAY_BIAS) << 4, then the
@@ -319,7 +334,7 @@ fn year_entry(int year) : int {
 
 // Days since 1970-01-01 of a date that falls on `weekday` (0 is Monday), or NO_DATE when there is
 // no such date: month 0, a day outside the month, or another weekday.
-fn days_of(int year, int month, int day, int weekday) : int {
+fn days_of(int year, int(0 to 12) month, int day, int(0 to 7) weekday) : int {
   // a year past 9999 comes only from a line that is invalid anyway: use year 0's entry, so the table stays right
   if i32.lt_u(9999, year) { year = 0; }
   int slot = YEARS + year * 4;
@@ -348,7 +363,7 @@ export fn render(int len) : long {
       // its range check allows no line feed in bytes 0 to 28, so a line that passes is exactly 29 bytes and the
       // next line starts at once.
       bool fast = false;
-      if ((i32.load8_u[offset=29](line) == "\n") & (line + 30 <= input_end)) | (line + 29 == input_end) {
+      if ((i32.load8_u[offset=29](line) == '\n') & (line + 30 <= input_end)) | (line + 29 == input_end) {
         // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT", as bytes 0 to 15 and 13 to 28: every byte must lie
         // between its lowest and highest allowed value (the names are checked by their tables)
         v128 front = v128.load(line);
@@ -368,9 +383,7 @@ export fn render(int len) : long {
         int imf_minute = i32x4.extract_lane[1](sums);
         int imf_time = imf_minute * 60 + i32x4.extract_lane[2](sums);
         int imf_weekday_name = i32.load(line) & THREE_BYTES;
-        int imf_weekday_slot = weekday_slot(imf_weekday_name);
-        int imf_weekday = Weekday[imf_weekday_slot].weekday as int;
-        if Weekday[imf_weekday_slot].name != imf_weekday_name { imf_weekday = NO_WEEKDAY; }
+        int imf_weekday = weekday_of(imf_weekday_name);
         int imf_days = days_of(imf_year, month_of(i32.load[offset=8](line) & THREE_BYTES), i16x8.extract_lane_u[5](numbers), imf_weekday);
         if !v128.any_true(outside) {
           long imf_value = (imf_days as long) * 86400L + (imf_time as long);
@@ -389,7 +402,7 @@ export fn render(int len) : long {
         int line_end = line + i32.ctz(feed_bits);
         if feed_bits == 0 {
           line_end = line + 32;
-          while line_end < input_end && i32.load8_u(line_end) != "\n" { line_end = line_end + 1; }
+          while line_end < input_end && i32.load8_u(line_end) != '\n' { line_end = line_end + 1; }
         }
         if line_end > input_end { line_end = input_end; }
         int line_len = line_end - line;
@@ -411,12 +424,12 @@ export fn render(int len) : long {
             long year_part = (i64.load[offset=16](line) >> 24L) ^ ASCTIME_YEAR_TEXT;
             weekday_name = (first8 as int) & THREE_BYTES;
             month_name = ((first8 >> 32L) as int) & THREE_BYTES;
-            int day_tens = i32.load8_u[offset=8](line) - "0";
-            int day_ones = i32.load8_u[offset=9](line) - "0";
-            if day_tens == " " - "0" { day_tens = 0; }
+            int day_tens = i32.load8_u[offset=8](line) - '0';
+            int day_ones = i32.load8_u[offset=9](line) - '0';
+            if day_tens == ' ' - '0' { day_tens = 0; }
             wrong = ((first8 & ASCTIME_NAMES_SHAPE) ^ ASCTIME_NAMES_TEXT)
               | (year_part & ASCTIME_YEAR_SHAPE) | ((year_part + ASCTIME_YEAR_DIGITS * 6L) & ASCTIME_YEAR_DIGITS * 16L)
-              | ((i32.lt_u(9, day_tens) | i32.lt_u(9, day_ones) | (i32.load8_u[offset=10](line) != " ")) as long);
+              | ((i32.lt_u(9, day_tens) | i32.lt_u(9, day_ones) | (i32.load8_u[offset=10](line) != ' ')) as long);
             day = day_tens * 10 + day_ones;
             year = ((year_part >> 8L & 15L) * 1000L + (year_part >> 16L & 15L) * 100L + (year_part >> 24L & 15L) * 10L
               + (year_part >> 32L & 15L)) as int;
@@ -441,17 +454,8 @@ export fn render(int len) : long {
           int time = seconds_of_day(time_at);
           // an RFC 850 line needs a full weekday name, longer than three letters
           if line_len != 24 && weekday_len == 3 { time = -1; }
-          int name_slot = weekday_slot(weekday_name);
-          int weekday = Weekday[name_slot].weekday as int;
-          if Weekday[name_slot].name != weekday_name { weekday = NO_WEEKDAY; }
-          if weekday_len > 3 {
-            // the rest of the full name, after its first three letters: its length, then its bytes
-            long rest_mask = (1L << ((weekday_len - 2) * 8) as long) - 1L;
-            if Weekday[name_slot].full_length != weekday_len
-              || ((i64.load[offset=3](line) ^ Weekday[name_slot].rest) & rest_mask) != 0L {
-              weekday = NO_WEEKDAY;
-            }
-          }
+          int weekday = if weekday_len > 3 && !full_name_fits(line, weekday_name, weekday_len) { NO_WEEKDAY }
+            else { weekday_of(weekday_name) };
           int days = days_of(year, month_of(month_name), day, weekday);
           valid = wrong == 0L && time >= 0 && days != NO_DATE;
           unix_time = (days as long) * 86400L + (time as long);
@@ -469,7 +473,7 @@ export fn render(int len) : long {
       next = next + 8;
       if time_value != INVALID {
         // a minus sign, kept only when the time is negative
-        i32.store8(out, "-");
+        i32.store8(out, '-');
         out = out + (time_value < 0L) as int;
         if time_value < 0L { time_value = 0L - time_value; }
         // the twelve digits as three groups of four: above 10^8, above 10^4, and the rest
@@ -496,4 +500,65 @@ export fn render(int len) : long {
     }
   }
   ((OUTPUT as long) << 32L) | ((out - OUTPUT) as long)
+}
+
+// ---------------------------------------------------------------------------
+// Tests: `wasmveneer test fast.vn` runs them, exact and optimized; a build leaves them out. A string in code is
+// at most eight bytes, so each line is written into the input eight bytes at a time.
+
+test "IMF-fixdate" {
+  // "Sun, 06 Nov 1994 08:49:37 GMT\n"
+  i64.store(INPUT, "Sun, 06 ");
+  i64.store(INPUT + 8, "Nov 1994");
+  i64.store(INPUT + 16, " 08:49:3");
+  i64.store(INPUT + 24, "7 GMT\n");
+  long r = render(30);
+  assert((r & 0xFFFFFFFFL) == 10L);
+  assert(i64.load(OUTPUT) == "78411177");
+  assert(i32.load16_u(OUTPUT + 8) == "7\n");
+}
+
+test "asctime" {
+  // "Sun Nov  6 08:49:37 1994"
+  i64.store(INPUT, "Sun Nov ");
+  i64.store(INPUT + 8, " 6 08:49");
+  i64.store(INPUT + 16, ":37 1994");
+  long r = render(24);
+  assert((r & 0xFFFFFFFFL) == 10L);
+  assert(i64.load(OUTPUT) == "78411177");
+}
+
+test "RFC 850" {
+  // "Sunday, 06-Nov-94 08:49:37 GMT"
+  i64.store(INPUT, "Sunday, ");
+  i64.store(INPUT + 8, "06-Nov-9");
+  i64.store(INPUT + 16, "4 08:49:");
+  i64.store(INPUT + 24, "37 GMT");
+  long r = render(30);
+  assert((r & 0xFFFFFFFFL) == 10L);
+  assert(i64.load(OUTPUT) == "78411177");
+}
+
+test "a weekday that does not match the date" {
+  // "Mon, 06 Nov 1994 08:49:37 GMT": 6 November 1994 was a Sunday
+  i64.store(INPUT, "Mon, 06 ");
+  i64.store(INPUT + 8, "Nov 1994");
+  i64.store(INPUT + 16, " 08:49:3");
+  i64.store(INPUT + 24, "7 GMT");
+  long r = render(29);
+  assert((r & 0xFFFFFFFFL) == 8L);
+  assert(i64.load(OUTPUT) == "invalid\n");
+}
+
+test "leap days" {
+  // "Thu, 29 Feb 2024 00:00:00 GMT" is 1709164800; 2023 had no 29 February
+  i64.store(INPUT, "Thu, 29 ");
+  i64.store(INPUT + 8, "Feb 2024");
+  i64.store(INPUT + 16, " 00:00:0");
+  i64.store(INPUT + 24, "0 GMT");
+  long r = render(29);
+  assert(i64.load(OUTPUT) == "17091648");
+  i64.store(INPUT + 8, "Feb 2023");
+  r = render(29);
+  assert(i64.load(OUTPUT) == "invalid\n");
 }

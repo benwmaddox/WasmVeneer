@@ -9,7 +9,7 @@ behavior of each instruction are those of wasm.
 How the model follows the Rust, rule by rule:
 
 - `span` is `Known::span`: each operator's rule, ending with `Width::fit` (a span past int's ends says nothing).
-- `learn` and `narrow` are `Lower::learn` and `Lower::narrow`.
+- `learn` and `narrow` are `learn_into` (which `Lower::learn` calls) and the narrowing inside it.
 - `Walk` is the walk in `Lower::block` and `Lower::stmt`: what an if learns in each branch, what is forgotten
   after a branch or a loop, what an if learns after it when one branch always exits and the other leaves what
   the condition reads as it was, and the loop-counter rule.
@@ -19,7 +19,10 @@ How the model follows the Rust, rule by rule:
 
 Not modeled: `|`, `^`, `<<` and `/`, which the random-program test in tests/proof_fuzz.rs covers against the
 real code; and casts between widths, long, uint, loads, calls, tees and `let`, which only unit tests cover.
-Labeled blocks and `br` to one are not modeled either (the Rust forgets, at a block's end, everything learned
+Two rules of `Known::span` are not modeled either, and only unit tests cover them: an if that gives a value,
+whose branches have no statements and whose condition sets nothing, works out each branch's value with what
+`learn_into` takes from the condition coming out that way (the `ite` rule of `Walk` below, for an expression);
+and a const set to a whole number written out has that value. Labeled blocks and `br` to one are not modeled either (the Rust forgets, at a block's end, everything learned
 inside it). `exit` stands for return and unreachable; `brk` and `cont` for break and continue of the loop
 around them. A check the Rust settles by trying every value (`T:try{k}`) rests on `span` being sound, proved
 here, and on that trial run. Calls are not modeled: a call's span is the range its function's result declares
