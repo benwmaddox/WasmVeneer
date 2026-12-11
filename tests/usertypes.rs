@@ -856,7 +856,8 @@ fn guard_hints_and_proof_report() {
     for part in [
         "fn read_clock: s.last(2): proved inside the text, one load",
         "fn is_open: `day` as a Weekday: proved, it is from 0 to 6 here; no test",
-        "fn minutes_per_week: `day` as a Weekday: proved, it is from 0 to 6 here; no test (2 places)",
+        // (one place: a loop's body checked twice, to settle its counters, says what it found once)
+        "fn minutes_per_week: `day` as a Weekday: proved, it is from 0 to 6 here; no test\n",
         "fn staff_needed: match on Weekday `day`: names every Weekday, so the last arm needs no test",
         "fn staff_needed: checks day (Weekday) when it starts",
     ] {
@@ -907,5 +908,48 @@ export fn f(int x) : int { g(x) }",
     fails(
         "const int BIG = 5 * 9;\nfn g() : int(0 to 9) { BIG }\nexport fn f(int x) : int { g() }",
         "int(0 to 9)",
+    );
+}
+
+/// The report lists tests in the source that what is known decides (a whole test, or one part of an `&&`),
+/// says why, and marks a kept test that sits in a loop. Tests the compiler adds itself are not listed.
+#[test]
+fn report_tests_that_cannot_fail() {
+    let src = "export memory 1;
+fn g(int(0 to 6) d) : int {
+  if d > 9 { return 1; }
+  if d >= 0 && d < 3 { 2 } else { 3 }
+}
+fn count(text s) : int {
+  int n = 0;
+  int i = 0;
+  while i < 10 {
+    if s.byte(i) == ' ' { n = n + 1; }
+    i = i + 1;
+  }
+  n
+}
+export fn f(int(0 to 6) x, int p, int len) : int {
+  if x < 3 || len < 0 { return 0; }
+  g(x) + count(text(p, len))
+}";
+    let report = wasmveneer::report(src, wasmveneer::Goal::Balanced).unwrap();
+    let section = &report[report
+        .find("tests that cannot fail")
+        .expect("a section for them")..];
+    for part in [
+        "fn g: `d > 9` is always false here (d is from 0 to 6): the test and what it guards can go",
+        "fn g: in `d >= 0 && d < 3`, `d >= 0` is always true here (d is from 0 to 6), so that part can go",
+    ] {
+        assert!(section.contains(part), "{part:?} missing from:\n{section}");
+    }
+    // `x < 3` can go either way; f's own entry check on x is the compiler's, not listed
+    assert!(!section.contains("fn f:"), "{section}");
+    assert!(
+        report.contains(
+            "fn count: s.byte(i): not proved inside the text, so a length test is kept; \
+             inside `while i < 10`, so it runs on every pass"
+        ),
+        "{report}"
     );
 }

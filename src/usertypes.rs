@@ -76,6 +76,10 @@ fn text_room(m: &Module) -> Result<u64, String> {
 struct Lower {
     /// What was proved and what was left a test, for the report (see `lower_noting`).
     notes: Vec<String>,
+    /// Tests in the source that always come out the same way here, for the report (see `decided`).
+    never_fail: Vec<String>,
+    /// The loops around the code being checked, innermost last, as text for the report (`while i < n`).
+    loops: Vec<String>,
     /// see `text_room`
     text_at: Result<u64, String>,
     /// What is known of each local's value here (see `prove`): from if-guards, early returns and what was
@@ -566,6 +570,11 @@ impl Lower {
         env: &mut HashMap<String, Ty>,
         want: Option<Ty>,
     ) -> R<Vt> {
+        // (for the report's kept tests: the loop they sit in)
+        let loop_name = match &*e {
+            Expr::Loop { label, .. } => Some(format!("loop '{label}")),
+            _ => None,
+        };
         if let Expr::Call(n, _) = e
             && n == crate::parser::MATCH
         {
@@ -742,6 +751,7 @@ impl Lower {
                 forget(&mut self.facts, &assigned_in_expr(cond));
                 let saved = self.facts.clone();
                 if params.is_empty() {
+                    self.decided(cond, env, false);
                     self.learn(cond, true, env);
                 }
                 let t1 = self.block(then, env, want)?;
@@ -790,7 +800,15 @@ impl Lower {
                 };
                 // (a loop's later turns see what its body assigned)
                 forget(&mut self.facts, &assigned_in(body));
-                let t = self.block(body, env, want)?;
+                let looping = loop_name.is_some();
+                if let Some(l) = loop_name {
+                    self.loops.push(l);
+                }
+                let t = self.block(body, env, want);
+                if looping {
+                    self.loops.pop();
+                }
+                let t = t?;
                 Ok(match want {
                     Some(w) => vt(w),
                     None => t,
@@ -1076,7 +1094,9 @@ impl Lower {
             self.note(if proved {
                 format!("{read}: proved inside the text, one load")
             } else {
-                format!("{read}: not proved inside the text, so a length test is kept")
+                self.in_loop(format!(
+                    "{read}: not proved inside the text, so a length test is kept"
+                ))
             });
             text_byte(e, proved);
             return Ok(Vt::Plain);
@@ -1143,7 +1163,9 @@ impl Lower {
                         self.plain(&mut x, env)?;
                         let shown = crate::print::expr_text(&x);
                         self.note(if right == "check" {
-                            format!("{t}.check({shown}): a test at run time, as written")
+                            self.in_loop(format!(
+                                "{t}.check({shown}): a test at run time, as written"
+                            ))
                         } else {
                             format!(
                                 "{t}.unchecked({shown}): trusted, as written; nothing proves it"
@@ -1348,7 +1370,11 @@ impl Lower {
                         counters.push((n.clone(), if up { f.0 } else { f.1 }, up));
                     }
                 }
+                let noted = (self.notes.len(), self.never_fail.len());
                 loop {
+                    // (a walk that is tried again says what it found again)
+                    self.notes.truncate(noted.0);
+                    self.never_fail.truncate(noted.1);
                     *body = original.clone();
                     self.facts = before.clone();
                     forget(&mut self.facts, &changed);
@@ -1366,8 +1392,12 @@ impl Lower {
                     let mut c = cond.clone();
                     self.plain(&mut c, env)?;
                     let saved = self.facts.clone();
+                    self.decided(&c, env, true);
                     self.learn(&c, true, env);
-                    self.block(body, env, None)?;
+                    self.loops.push(format!("while {}", short(&c)));
+                    let walked = self.block(body, env, None);
+                    self.loops.pop();
+                    walked?;
                     self.facts = saved;
                     let broken = std::mem::replace(&mut self.broken, outer.1);
                     self.assume.truncate(outer.0);
@@ -1629,8 +1659,8 @@ pub fn lower(m: &mut Module) -> R<HashSet<String>> {
 
 /// Like `lower`, and says what it proved and what it left a test for, one line each, for the report: each value
 /// given a type with no test, each byte read with or without its length test, each match, and each check added
-/// where a function starts.
-pub fn lower_noting(m: &mut Module) -> R<(HashSet<String>, Vec<String>)> {
+/// where a function starts. It also lists each if or while test that what is known there decides.
+pub fn lower_noting(m: &mut Module) -> R<(HashSet<String>, Notes)> {
     let typed = |f: &Func| {
         f.params
             .iter()
@@ -1651,7 +1681,13 @@ pub fn lower_noting(m: &mut Module) -> R<(HashSet<String>, Vec<String>)> {
 
         _ => false,
     }) {
-        return Ok((HashSet::new(), vec![]));
+        return Ok((
+            HashSet::new(),
+            Notes {
+                proofs: vec![],
+                never_fail: vec![],
+            },
+        ));
     }
     // A param of a type, or with a range, is a promise every caller is held to. A caller the compiler cannot see
     // (the host, a call_indirect) is not, so such a function tests those params when it starts (see `guard`).
@@ -1672,6 +1708,8 @@ pub fn lower_noting(m: &mut Module) -> R<(HashSet<String>, Vec<String>)> {
         assume: vec![],
         broken: HashSet::new(),
         notes: vec![],
+        never_fail: vec![],
+        loops: vec![],
     };
     // The members become functions where the type was declared, so consts after it can call them.
     let mut items: Vec<Item> = vec![];
@@ -2109,7 +2147,21 @@ pub fn lower_noting(m: &mut Module) -> R<(HashSet<String>, Vec<String>)> {
     m.items = out;
     let mut members = members;
     members.extend(l.tries);
-    Ok((members, l.notes))
+    Ok((
+        members,
+        Notes {
+            proofs: l.notes,
+            never_fail: l.never_fail,
+        },
+    ))
+}
+
+/// What `lower_noting` says for the report.
+pub struct Notes {
+    /// what was proved, and each test the types kept
+    pub proofs: Vec<String>,
+    /// tests written in the source that always come out the same way, so they (or part of them) can go
+    pub never_fail: Vec<String>,
 }
 
 /// Puts every member call in place (operators, methods, `T.check`, and any member a member calls) and removes
@@ -2229,6 +2281,71 @@ fn show_span(s: Span) -> String {
         format!("{}", s.0)
     } else {
         format!("from {} to {}", s.0, s.1)
+    }
+}
+
+/// An expression as one line of text for the report, cut short when long.
+fn short(e: &Expr) -> String {
+    let t = crate::print::expr_text(e)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if t.chars().count() > 70 {
+        format!("{}...", t.chars().take(67).collect::<String>())
+    } else {
+        t
+    }
+}
+
+/// The parts a condition joins with `&&`, `||` and `!`.
+fn logic_parts<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match e {
+        Expr::Unary(UnOp::Not, x) => logic_parts(x, out),
+        Expr::Binary(BinOp::AndAlso | BinOp::OrElse, a, b) => {
+            logic_parts(a, out);
+            logic_parts(b, out);
+        }
+        _ => out.push(e),
+    }
+}
+
+/// How `x op y` comes out for every x in one span and y in the other; None when it can go either way.
+fn cmp_spans(op: BinOp, x: Span, y: Span) -> Option<bool> {
+    let lt = |x: Span, y: Span| {
+        if x.1 < y.0 {
+            Some(true)
+        } else if x.0 >= y.1 {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    let le = |x: Span, y: Span| {
+        if x.1 <= y.0 {
+            Some(true)
+        } else if x.0 > y.1 {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    let eq = || {
+        if x.0 == x.1 && y.0 == y.1 && x.0 == y.0 {
+            Some(true)
+        } else if x.1 < y.0 || y.1 < x.0 {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    match op {
+        BinOp::Lt => lt(x, y),
+        BinOp::Le => le(x, y),
+        BinOp::Gt => lt(y, x),
+        BinOp::Ge => le(y, x),
+        BinOp::Eq => eq(),
+        BinOp::Ne => eq().map(|b| !b),
+        _ => None,
     }
 }
 
@@ -2543,6 +2660,44 @@ impl Known<'_> {
         })
     }
 
+    /// How condition `e` comes out every time, when what is known here decides it; None when it can go either
+    /// way, or nothing is known.
+    fn decide(&self, e: &Expr) -> Option<bool> {
+        match e {
+            Expr::Unary(UnOp::Not, x) => self.decide(x).map(|b| !b),
+            Expr::Binary(BinOp::AndAlso, a, b) => match (self.decide(a), self.decide(b)) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            },
+            Expr::Binary(BinOp::OrElse, a, b) => match (self.decide(a), self.decide(b)) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            },
+            Expr::Binary(op, a, b) => {
+                let w = Width::of(self.ty_of(a).or_else(|| self.ty_of(b))?)?;
+                cmp_spans(*op, self.span(a, w)?, self.span(b, w)?)
+            }
+            // unsigned: the same as signed when neither side can be negative
+            Expr::Op { name, args, .. } if args.len() == 2 => {
+                let (w, op) = match name.as_str() {
+                    "i32.lt_u" => (Width::of(Ty::Int)?, BinOp::Lt),
+                    "i32.le_u" => (Width::of(Ty::Int)?, BinOp::Le),
+                    "i64.lt_u" => (Width::of(Ty::Long)?, BinOp::Lt),
+                    "i64.le_u" => (Width::of(Ty::Long)?, BinOp::Le),
+                    _ => return None,
+                };
+                let (x, y) = (self.span(&args[0], w)?, self.span(&args[1], w)?);
+                if x.0 < 0 || y.0 < 0 {
+                    return None;
+                }
+                cmp_spans(op, x, y)
+            }
+            _ => None,
+        }
+    }
+
     /// The values `e` can have, worked out as a number of width `w`; None: anything.
     fn span(&self, e: &Expr, w: Width) -> Option<Span> {
         let two = |a: &Expr, b: &Expr| (self.span(a, w), self.span(b, w));
@@ -2805,6 +2960,92 @@ impl Lower {
     /// A plain number where a `t` is expected: taken when every value it can have passes t's check (see the top
     /// of this section), else an error saying how to make one.
     /// A line for the report, saying which function it is about.
+    /// A kept test's line, saying when it sits in a loop: there it runs on every pass, so it is the one to prove
+    /// away first.
+    fn in_loop(&self, what: String) -> String {
+        match self.loops.last() {
+            Some(l) => format!("{what}; inside `{l}`, so it runs on every pass"),
+            None => what,
+        }
+    }
+
+    /// Notes an if or while test (`looping`) written in the source that always comes out the same way here, or a
+    /// comparison inside its `&&` and `||` that does: the facts that decide it hold (they are the ones the range
+    /// proofs use), so that test can go. Nothing is changed: the report says it, and the writer decides.
+    fn decided(&mut self, cond: &Expr, env: &HashMap<String, Ty>, looping: bool) {
+        // (code the compiler made itself: members, tries, tests and the like have a `:` in their name)
+        if self.func.is_empty() || self.func == "build" || self.func.contains(':') {
+            return;
+        }
+        let reads_local = |e: &Expr| names_read(e).iter().any(|n| env.contains_key(n));
+        if !reads_local(cond) {
+            return;
+        }
+        let known = self.known(env);
+        let why = |e: &Expr| {
+            let mut names: Vec<String> = names_read(e).into_iter().collect();
+            names.sort();
+            let parts: Vec<String> = names
+                .iter()
+                .filter_map(|n| {
+                    let w = Width::of(match *env.get(n)? {
+                        Ty::User(t) => self.types.get(t)?.stored,
+                        t => t,
+                    })?;
+                    let s = known.span(&Expr::Var(n.clone()), w)?;
+                    (s != w.range()).then(|| format!("{n} is {}", show_span(s)))
+                })
+                .collect();
+            if parts.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", parts.join(", "))
+            }
+        };
+        let text = short(cond);
+        let mut lines = vec![];
+        match known.decide(cond) {
+            Some(b) => lines.push(match (looping, b) {
+                (false, true) => format!(
+                    "`{text}` is always true here{}: the test can go, and the else branch never runs",
+                    why(cond)
+                ),
+                (false, false) => format!(
+                    "`{text}` is always false here{}: the test and what it guards can go",
+                    why(cond)
+                ),
+                (true, true) => format!(
+                    "`while {text}`: always true here{}, so the loop ends only by a break or return",
+                    why(cond)
+                ),
+                (true, false) => format!("`while {text}`: always false here{}, so the loop never runs", why(cond)),
+            }),
+            None => {
+                let mut parts = vec![];
+                logic_parts(cond, &mut parts);
+                if parts.len() > 1 {
+                    for p in parts {
+                        if reads_local(p)
+                            && let Some(b) = known.decide(p)
+                        {
+                            lines.push(format!(
+                                "in `{text}`, `{}` is always {b} here{}, so that part can go",
+                                short(p),
+                                why(p)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for l in lines {
+            let l = format!("fn {}: {}", self.func, self.in_loop(l));
+            if !self.never_fail.contains(&l) {
+                self.never_fail.push(l);
+            }
+        }
+    }
+
     fn note(&mut self, what: String) {
         let at = match self.func.as_str() {
             "" => String::new(),

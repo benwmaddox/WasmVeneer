@@ -238,7 +238,8 @@ fn report_on(
     extras: &Extras,
 ) -> Result<(String, Vec<u8>), String> {
     let mut m = parser::parse(src)?;
-    let (members, proofs) = usertypes::lower_noting(&mut m)?;
+    let (members, lowered) = usertypes::lower_noting(&mut m)?;
+    let proofs = lowered.proofs;
     let addresses = sizes::address_consts(&m);
     let consts = comptime::resolve_keeping(&mut m)?;
     usertypes::inline_members(&mut m, &members)?;
@@ -344,6 +345,13 @@ fn report_on(
                     n.clone()
                 },
             );
+        }
+    }
+    if !lowered.never_fail.is_empty() {
+        // a test the facts above decide does nothing at run time but cost its bytes and time; the writer decides
+        out.push_str("\ntests that cannot fail: what is known there (the same facts the proofs use) decides them\n");
+        for n in &lowered.never_fail {
+            line(&mut out, n);
         }
     }
     if extras.wasm_opt {
