@@ -299,6 +299,36 @@ int n = (a + b) as int;      // back to a plain number, always with `as`
   type's stored word); globals and imports cannot yet. Build blocks follow the same rules.
 - `x.method()` works on any expression of a type: `(q * r).floor()`.
 
+**Types with parameters** are written the same way, with parameters (an `int`, a `text` or a
+`type`, each may have a default) whose values are put into the body. `Self` is the new type, and
+`for w in words("...") { ... }` writes its inside once per word:
+
+```
+type Codes(text names, int step) {
+  stored int;
+  check(int v) : bool { v >= 0 && v < words(names).count * step && v % step == 0 }
+  for w in words(names) { const Self w.name = w.index * step; }
+}
+type Op = Codes("add sub mul", 4);              // Op.add is 0, Op.sub 4, Op.mul 8
+```
+
+Inside a `for`, `w.name` is the word (also inside a longer name: `set_w.name`), `w.index` its place,
+and for words written `name:width`, `w.width` and `w.at` (the widths before it added up).
+`words("...").count` and `words("...").width` are the number of words and their widths added up.
+An instance can add members of its own: `type Lane = Range(0, 64) { op + = stored; }`.
+
+`use "std/types";` brings in the library built into the compiler ([std/types.vn](std/types.vn)):
+
+```
+type Lane    = Range(0, 64);                    // Lane.MIN, Lane.MAX, < <= > >=; Range(0, 6, uint8) in a byte
+type Month   = Enum(uint8, "Jan Feb Mar", first: 1);   // Month.Jan is 1, Month.count is 3
+type Flags   = Bits(uint8, "ready:1 lane:6");   // f.lane(), f.set_lane(5) (a copy), Flags.NONE
+type Fixed16 = Fixed(16);                       // 1.5 is 98304; + - * / and compares; Fixed16.of(n), x.floor()
+type Offset  = Distinct(int);                   // Offset + int is an Offset; Offset - Offset is an int
+```
+
+`fast.vn` uses `Range` for its weekday and month numbers, and builds byte for byte the same.
+
 **Exceptions**: a tag lists the values a throw carries. `throw[oops](x)` throws, and
 `throw_ref(e)` throws an `exnref` again. A `try_table` is a block with catch clauses, written
 before its body; each jumps to an outer label with what it carries:

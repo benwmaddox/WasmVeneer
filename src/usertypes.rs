@@ -76,6 +76,24 @@ fn vt(t: Ty) -> Vt {
 }
 
 /// `e as t` as source text, with parentheses only when `e` needs them.
+/// "a Offset" to "an Offset" in a message: type names are filled in after the word "a".
+fn articles(msg: String) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg.as_str();
+    while let Some(i) = rest.find(" a ") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 3..];
+        if after.starts_with(['A', 'E', 'I', 'O', 'U']) {
+            out.push_str(" an ");
+        } else {
+            out.push_str(" a ");
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 fn cast_text(e: &Expr, t: Ty) -> String {
     let text = crate::print::expr_text(e);
     match e {
@@ -96,11 +114,11 @@ fn is_float_lit(e: &Expr) -> bool {
 
 impl Lower {
     fn err<T>(&self, msg: impl Into<String>) -> R<T> {
-        Err(match self.func.as_str() {
+        Err(articles(match self.func.as_str() {
             "" => msg.into(),
             "build" => format!("in a build block: {}", msg.into()),
             f => format!("in fn {f}: {}", msg.into()),
-        })
+        }))
     }
 
     fn info(&self, n: &str) -> &Info {
@@ -140,14 +158,14 @@ impl Lower {
         let check = has_check.then(|| {
             (
                 Expr::Call(format!("{t}:check"), vec![Expr::Var(name.clone())]),
-                format!(
+                articles(format!(
                     "{}{text} is not a {t}: its check is false",
                     match self.func.as_str() {
                         "" => String::new(),
                         "build" => "in a build block: ".to_string(),
                         f => format!("in fn {f}: "),
                     }
-                ),
+                )),
             )
         });
         self.made.push(Item::Const(Const {
@@ -443,10 +461,25 @@ impl Lower {
                 ));
             };
             let full = format!("{t}.{method}");
-            if !self.sigs.contains_key(&full) {
+            let Some(sig) = self.sigs.get(&full).cloned() else {
                 return self.err(format!("{t} has no method {method}"));
-            }
+            };
             *name = full;
+            // the receiver is done; the rest as for any call (lowering one twice would see it half changed)
+            if sig.params.len() != args.len() {
+                return self.err(format!("{t}.{method} takes {} values", sig.params.len()));
+            }
+            for (a, p) in args.iter_mut().zip(&sig.params).skip(1) {
+                if user(*p).is_some() {
+                    self.expr(a, env, Some(*p))?;
+                } else {
+                    self.plain(a, env)?;
+                }
+            }
+            return Ok(match sig.results.as_slice() {
+                [t] => vt(*t),
+                _ => Vt::Plain,
+            });
         } else if let Some((left, right)) = name.split_once('.') {
             // `Lane.check(x)`, `Lane.unchecked(x)`, `Fixed16.floor(x)`
             if let Some((&t, info)) = self.types.get_key_value(left) {
@@ -880,10 +913,16 @@ pub fn lower(m: &mut Module) -> R<HashSet<String>> {
         }
         l.types.insert(name, info);
         // inside its members a type is its stored value: they are how the type is made
-        items.extend(funcs.into_iter().map(Item::Func));
+        // check and from first (a const's value goes through them while compiling), then the consts, then the
+        // operators and methods, which may use a const: each must come before its uses
+        let (making, using): (Vec<Func>, Vec<Func>) = funcs
+            .into_iter()
+            .partition(|f| f.name.contains(":check") || f.name.contains(":from"));
+        items.extend(making.into_iter().map(Item::Func));
         for c in consts {
             items.push(Item::Const(c));
         }
+        items.extend(using.into_iter().map(Item::Func));
     }
     // (the signatures so far are the members': the functions written outside types come next)
     let members: HashSet<String> = l.sigs.keys().cloned().collect();

@@ -11,17 +11,18 @@
 //
 // The tables are worked out while compiling (by the `build` blocks below) and end up as data in the module.
 export memory 11, 11;
+use "std/types";
 
 // ---------------------------------------------------------------------------
 // Where things are in memory
 
+// A weekday, 0 (Monday) to 6, kept in one byte, and a month number, 1 to 12. Checked while compiling: the
+// tables below can only be given one of these.
+type Day = Range(0, 6, uint8);
+type MonthNumber = Range(1, 12);
+
 // A month's slot in the month table: its three-letter name (as loaded, with 0 in the fourth byte) and number.
-record Month { int name; int month; }
-// A weekday, 0 (Monday) to 6, kept in one byte. Checked while compiling: a slot can only be given a Day.
-type Day {
-  stored uint8;
-  check(int v) : bool { v >= 0 && v <= 6 }
-}
+record Month { int name; MonthNumber month; }
 
 // A weekday's slot: its three-letter name, its weekday (0 is Monday), the length of its full name, and the rest of
 // the full name and its comma. RFC 850 spells the weekday out, and this lets one eight-byte compare check the rest.
@@ -147,7 +148,7 @@ fn month_slot(int name) : int { MONTHS + i32.shr_u(name * 26596, 28) * Month.siz
 // Where a weekday name goes in the weekday table; the same idea, with 8 slots.
 fn weekday_slot(int name) : int { WEEKDAYS + i32.shr_u(name * 2522, 29) * Weekday.size }
 
-fn put_month(int name, int month) {
+fn put_month(int name, MonthNumber month) {
   int slot = month_slot(name);
   if i32.load8_u(slot) != EMPTY { unreachable; }   // two names in one slot: the multiplier needs changing
   Month[slot].name = name;
@@ -297,7 +298,7 @@ fn seconds_of_day(int at) : int {
 // The month (1 to 12) a three-letter name gives, or 0.
 fn month_of(int name) : int {
   int slot = month_slot(name);
-  int month = Month[slot].month;
+  int month = Month[slot].month as int;
   if Month[slot].name != name { month = 0; }
   month
 }

@@ -14,6 +14,9 @@ pub fn parse(src: &str) -> Result<Module, String> {
         elems: 0,
         records: HashMap::new(),
         user_types: HashMap::new(),
+        templates: HashMap::new(),
+        used: vec![],
+        stored_here: None,
     };
     p.module()
 }
@@ -30,6 +33,58 @@ struct Parser {
     /// The types defined in source so far (`type Lane { ... }`), by name: the name as `Ty::User` holds it, and
     /// the word for its stored type (`uint8`, say), which a record field of the type is stored as.
     user_types: HashMap<String, (&'static str, String)>,
+    /// Types with parameters (`type Range(int lo, int hi) { ... }`), by name.
+    templates: HashMap<String, Template>,
+    /// The libraries `use` has brought in, so each comes in once.
+    used: Vec<String>,
+    /// Inside a type's body: its stored type, which the word `stored` names there.
+    stored_here: Option<Ty>,
+}
+
+/// A type with parameters: what each parameter is, and the body's tokens, which an instance gets with the
+/// arguments put in (see `Parser::instance`).
+#[derive(Clone)]
+struct Template {
+    params: Vec<TemplateParam>,
+    body: Vec<Token>,
+}
+
+#[derive(Clone)]
+struct TemplateParam {
+    /// `int` (any value worked out while compiling), `text` (a string) or `type`
+    kind: String,
+    name: String,
+    default: Option<Vec<Token>>,
+}
+
+/// The libraries `use` can bring in, built into the compiler.
+const LIBRARIES: &[(&str, &str)] = &[("std/types", include_str!("../std/types.vn"))];
+
+/// The words of a `for f in words("a b:3 c")` in a type with parameters: each name, its place, its width (after
+/// a colon, else 1) and where it starts (the widths before it added up).
+fn template_words(text: &[u8]) -> Result<Vec<(String, usize, u64, u64)>, String> {
+    let text = std::str::from_utf8(text).map_err(|_| "words(...) takes text".to_string())?;
+    let mut out = vec![];
+    let mut at = 0u64;
+    for (i, w) in text.split_whitespace().enumerate() {
+        let (name, width) = match w.split_once(':') {
+            Some((n, k)) => (
+                n,
+                k.parse::<u64>()
+                    .map_err(|_| format!("`{w}`: the width after : is a number"))?,
+            ),
+            None => (w, 1),
+        };
+        let mut cs = name.chars();
+        if !cs.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+            || !cs.all(|c| c.is_alphanumeric() || c == '_')
+        {
+            return Err(format!("`{name}` in words(...) is not a name"));
+        }
+        out.push((name.to_string(), i, width, at));
+        at += width;
+    }
+    Ok(out)
 }
 
 /// A field of a `record`: where it sits from the record's start, and how it is read and written.
@@ -243,6 +298,7 @@ impl Parser {
             }
             (Tok::Ident(s), _) => Ty::from_name(s)
                 .or_else(|| self.user_types.get(s).map(|t| Ty::User(t.0)))
+                .or_else(|| self.stored_here.filter(|_| s == "stored"))
                 .map(|t| (t, 1)),
             _ => None,
         }
@@ -328,6 +384,29 @@ impl Parser {
             }
             if self.is_kw("layout") && matches!(self.peek_at(1), Tok::Punct("{")) {
                 items.extend(self.layout()?);
+                continue;
+            }
+            // `use "std/types";`: a library built into the compiler, read here as if written here
+            if self.is_kw("use") && matches!(self.peek_at(1), Tok::Str(_)) {
+                self.use_library()?;
+                continue;
+            }
+            // `type Range(int lo, int hi) { ... }`: a type with parameters
+            if self.is_kw("type")
+                && matches!(self.peek_at(1), Tok::Ident(_))
+                && matches!(self.peek_at(2), Tok::Punct("("))
+            {
+                self.template()?;
+                continue;
+            }
+            // `type Lane = Range(0, 64);`: an instance, which becomes `type Lane { ... }` right here
+            if self.is_kw("type")
+                && matches!(self.peek_at(1), Tok::Ident(_))
+                && matches!(self.peek_at(2), Tok::Punct("="))
+                && matches!(self.peek_at(3), Tok::Ident(t) if self.templates.contains_key(t))
+                && matches!(self.peek_at(4), Tok::Punct("("))
+            {
+                self.instance()?;
                 continue;
             }
             // `type Lane { ... }`: a type defined in source (`type X = ...` is a wasm type)
@@ -438,6 +517,7 @@ impl Parser {
         self.expect_punct(";")?;
         let leaked: &'static str = Box::leak(name.clone().into_boxed_str());
         self.user_types.insert(name.clone(), (leaked, word));
+        self.stored_here = Some(stored);
         let mut members = vec![];
         while !self.eat_punct("}") {
             if self.is_kw("check") && matches!(self.peek_at(1), Tok::Punct("(")) {
@@ -495,11 +575,251 @@ impl Parser {
                 ));
             }
         }
+        self.stored_here = None;
         Ok(UserType {
             name,
             stored,
             members,
         })
+    }
+
+    /// The tokens up to the `}` that closes the `{` just read, which is consumed; nested braces included.
+    fn braced_tokens(&mut self) -> R<Vec<Token>> {
+        let mut depth = 0;
+        let mut out = vec![];
+        loop {
+            match self.peek() {
+                Tok::Eof => return self.err("this `{` is never closed"),
+                Tok::Punct("{") => depth += 1,
+                Tok::Punct("}") if depth == 0 => {
+                    self.next();
+                    return Ok(out);
+                }
+                Tok::Punct("}") => depth -= 1,
+                _ => {}
+            }
+            out.push(self.toks[self.pos].clone());
+            self.next();
+        }
+    }
+
+    /// Tokens up to a `,` or `)` outside brackets (not consumed): one argument.
+    fn arg_tokens(&mut self) -> R<Vec<Token>> {
+        let mut depth = 0;
+        let mut out = vec![];
+        loop {
+            match self.peek() {
+                Tok::Eof => return self.err("expected `)`"),
+                Tok::Punct("(") | Tok::Punct("[") => depth += 1,
+                Tok::Punct(")") | Tok::Punct(",") if depth == 0 => return Ok(out),
+                Tok::Punct(")") | Tok::Punct("]") => depth -= 1,
+                _ => {}
+            }
+            out.push(self.toks[self.pos].clone());
+            self.next();
+        }
+    }
+
+    /// `type Range(int lo, int hi, type store = int) { ... }`: kept as tokens, for `instance` to fill in.
+    fn template(&mut self) -> R<()> {
+        self.next();
+        let name = self.ident()?;
+        if self.templates.contains_key(&name) || self.user_types.contains_key(&name) {
+            return self.err(format!("{name} is declared twice"));
+        }
+        self.expect_punct("(")?;
+        let mut params: Vec<TemplateParam> = vec![];
+        while !self.eat_punct(")") {
+            let kind = match self.peek().clone() {
+                Tok::Ident(k) if ["int", "text", "type"].contains(&k.as_str()) => {
+                    self.next();
+                    k
+                }
+                t => {
+                    return self.err(format!(
+                        "a parameter of a type is an int, a text or a type, not {}",
+                        describe(&t)
+                    ));
+                }
+            };
+            let pname = self.ident()?;
+            let default = if self.eat_punct("=") {
+                Some(self.arg_tokens()?)
+            } else {
+                None
+            };
+            params.push(TemplateParam {
+                kind,
+                name: pname,
+                default,
+            });
+            if !self.is_punct(")") {
+                self.expect_punct(",")?;
+            }
+        }
+        self.expect_punct("{")?;
+        let body = self.braced_tokens()?;
+        self.templates.insert(name, Template { params, body });
+        Ok(())
+    }
+
+    /// `type Lane = Range(0, 64);`, or with members of its own after it, `type Lane = Range(0, 64) { op + = stored; }`:
+    /// the template's body with the arguments put in for its parameters, `Self` for the new type, and each
+    /// `for` written out, put in place of this as `type Lane { ... }` and then read as one.
+    fn instance(&mut self) -> R<()> {
+        let start = self.pos;
+        let here = self.toks[start].clone();
+        self.next();
+        let name = self.ident()?;
+        self.expect_punct("=")?;
+        let tname = self.ident()?;
+        let t = self.templates[&tname].clone();
+        self.expect_punct("(")?;
+        let mut given: Vec<Option<Vec<Token>>> = vec![None; t.params.len()];
+        let mut k = 0;
+        while !self.eat_punct(")") {
+            // `first: 1` names the parameter
+            let slot = if let (Tok::Ident(n), Tok::Punct(":")) =
+                (self.peek().clone(), self.peek_at(1).clone())
+            {
+                let Some(i) = t.params.iter().position(|p| p.name == n) else {
+                    return self.err(format!("{tname} has no parameter {n}"));
+                };
+                self.next();
+                self.next();
+                i
+            } else {
+                if k >= t.params.len() {
+                    return self.err(format!("{tname} takes {} values", t.params.len()));
+                }
+                k += 1;
+                k - 1
+            };
+            let arg = self.arg_tokens()?;
+            if arg.is_empty() {
+                return self.err("expected a value");
+            }
+            given[slot] = Some(arg);
+            if !self.is_punct(")") {
+                self.expect_punct(",")?;
+            }
+        }
+        let extra = if self.eat_punct("{") {
+            self.braced_tokens()?
+        } else {
+            self.expect_punct(";")?;
+            vec![]
+        };
+        let end = self.pos;
+        // the value for each parameter, as the tokens to put in
+        let mut values: HashMap<String, Vec<Token>> = HashMap::new();
+        for (p, g) in t.params.iter().zip(given) {
+            let Some(toks) = g.or(p.default.clone()) else {
+                return self.err(format!("{tname} needs a value for {}", p.name));
+            };
+            let one = toks.len() == 1;
+            let ok = match p.kind.as_str() {
+                "text" => one && matches!(toks[0].tok, Tok::Str(_)),
+                "type" => one && matches!(&toks[0].tok, Tok::Ident(_)),
+                _ => true,
+            };
+            if !ok {
+                return self.err(format!(
+                    "{}'s {} is a {}: {}",
+                    tname,
+                    p.name,
+                    p.kind,
+                    if p.kind == "text" {
+                        "a string in quotes"
+                    } else {
+                        "one type word, such as int or uint8"
+                    }
+                ));
+            }
+            let mut v = toks;
+            if p.kind == "int" && !one {
+                // (an expression stays one value wherever it goes)
+                let mut wrapped = vec![Token {
+                    tok: Tok::Punct("("),
+                    ..v[0].clone()
+                }];
+                wrapped.append(&mut v);
+                wrapped.push(Token {
+                    tok: Tok::Punct(")"),
+                    ..here.clone()
+                });
+                v = wrapped;
+            }
+            values.insert(p.name.clone(), v);
+        }
+        let mut body: Vec<Token> = vec![];
+        for tok in t.body.iter().chain(extra.iter()) {
+            match &tok.tok {
+                Tok::Ident(n) if values.contains_key(n) => body.extend(values[n].iter().cloned()),
+                Tok::Ident(n) if n == "Self" => body.push(Token {
+                    tok: Tok::Ident(name.clone()),
+                    ..tok.clone()
+                }),
+                Tok::Ident(n) if n.starts_with("Self.") => body.push(Token {
+                    tok: Tok::Ident(format!("{name}{}", &n[4..])),
+                    ..tok.clone()
+                }),
+                _ => body.push(tok.clone()),
+            }
+        }
+        let body = expand_fors(&body)
+            .map_err(|e| format!("{}:{}: in {name} = {tname}(...): {e}", here.line, here.col))?;
+        let mut out = vec![
+            Token {
+                tok: Tok::Ident("type".into()),
+                ..here.clone()
+            },
+            Token {
+                tok: Tok::Ident(name),
+                ..here.clone()
+            },
+            Token {
+                tok: Tok::Punct("{"),
+                ..here.clone()
+            },
+        ];
+        out.extend(body);
+        out.push(Token {
+            tok: Tok::Punct("}"),
+            ..here.clone()
+        });
+        self.toks.splice(start..end, out);
+        self.pos = start;
+        Ok(())
+    }
+
+    /// `use "std/types";`: the library's tokens put in place of this, once.
+    fn use_library(&mut self) -> R<()> {
+        let start = self.pos;
+        self.next();
+        let Tok::Str(path) = self.next() else {
+            unreachable!()
+        };
+        let path = String::from_utf8_lossy(&path).to_string();
+        self.expect_punct(";")?;
+        let end = self.pos;
+        if self.used.contains(&path) {
+            self.toks.drain(start..end);
+            self.pos = start;
+            return Ok(());
+        }
+        let Some((_, src)) = LIBRARIES.iter().find(|l| l.0 == path) else {
+            return self.err(format!(
+                "no library {path}: the libraries are {}",
+                LIBRARIES.iter().map(|l| l.0).collect::<Vec<_>>().join(", ")
+            ));
+        };
+        let mut toks = lex(src).map_err(|e| format!("in library {path}: {e}"))?;
+        toks.retain(|t| t.tok != Tok::Eof);
+        self.used.push(path);
+        self.toks.splice(start..end, toks);
+        self.pos = start;
+        Ok(())
     }
 
     /// A function after its name: params, results, then the body with its leading declarations.
@@ -608,6 +928,28 @@ impl Parser {
         let at = self.expr()?;
         self.expect_punct("]")?;
         self.expect_punct(".")?;
+        // `Entry[p].flags.lane()`: the field is `flags`, and `.lane()` a method on it (split from the one name the
+        // lexer made of `flags.lane`)
+        if let Tok::Ident(n) = self.peek().clone()
+            && let Some((field, rest)) = n.split_once('.')
+        {
+            let t = self.toks[self.pos].clone();
+            let parts = [
+                Token {
+                    tok: Tok::Ident(field.to_string()),
+                    ..t.clone()
+                },
+                Token {
+                    tok: Tok::Punct("."),
+                    ..t.clone()
+                },
+                Token {
+                    tok: Tok::Ident(rest.to_string()),
+                    ..t
+                },
+            ];
+            self.toks.splice(self.pos..self.pos + 1, parts);
+        }
         let field = self.ident()?;
         match fields.into_iter().find(|f| f.name == field) {
             Some(f) => Ok((f, at)),
@@ -1669,6 +2011,28 @@ impl Parser {
             && !crate::instr::is_special(&name)
             && !matches!(self.peek_at(1), Tok::Punct("["))
         {
+            // `Flags.NONE.set_lane(5)`: one name from the lexer, which is the member (`Flags.NONE`, or `x.lane` on a
+            // local) and then methods, which `unary` reads after it
+            if name.matches('.').count() > 1 {
+                let cut = name.match_indices('.').nth(1).unwrap().0;
+                let t = self.toks[self.pos].clone();
+                let parts = [
+                    Token {
+                        tok: Tok::Ident(name[..cut].to_string()),
+                        ..t.clone()
+                    },
+                    Token {
+                        tok: Tok::Punct("."),
+                        ..t.clone()
+                    },
+                    Token {
+                        tok: Tok::Ident(name[cut + 1..].to_string()),
+                        ..t
+                    },
+                ];
+                self.toks.splice(self.pos..self.pos + 1, parts);
+                return self.primary();
+            }
             self.next();
             return Ok(if self.is_punct("(") {
                 Expr::Call(name, self.args()?)
@@ -1930,4 +2294,97 @@ fn describe(t: &Tok) -> String {
         Tok::Punct(p) => format!("'{p}'"),
         Tok::Eof => "end of file".to_string(),
     }
+}
+
+/// Writes out each `for f in words("...") { ... }` in a type's body: the inside once per word, with `f.name`
+/// (also inside a longer name: `set_f.name`), `f.index`, `f.width` and `f.at` put in (see `template_words`).
+/// `words("...").count` and `words("...").width` become the number of words and their widths added up.
+fn expand_fors(toks: &[Token]) -> Result<Vec<Token>, String> {
+    let num = |v: u64, like: &Token| Token {
+        tok: Tok::Num {
+            text: v.to_string(),
+            float: false,
+            suffix: None,
+        },
+        ..like.clone()
+    };
+    let mut out: Vec<Token> = vec![];
+    let mut i = 0;
+    while i < toks.len() {
+        let t = &toks[i];
+        let at = |k: usize| toks.get(i + k).map(|t| &t.tok);
+        // words("...").count / .width
+        if let (
+            Tok::Ident(w),
+            Some(Tok::Punct("(")),
+            Some(Tok::Str(text)),
+            Some(Tok::Punct(")")),
+            Some(Tok::Punct(".")),
+            Some(Tok::Ident(what)),
+        ) = (&t.tok, at(1), at(2), at(3), at(4), at(5))
+            && w == "words"
+            && (what == "count" || what == "width")
+        {
+            let ws = template_words(text)?;
+            let v = if what == "count" {
+                ws.len() as u64
+            } else {
+                ws.iter().map(|w| w.2).sum()
+            };
+            out.push(num(v, t));
+            i += 6;
+            continue;
+        }
+        if let (
+            Tok::Ident(kw),
+            Some(Tok::Ident(var)),
+            Some(Tok::Ident(inw)),
+            Some(Tok::Ident(w)),
+            Some(Tok::Punct("(")),
+            Some(Tok::Str(text)),
+            Some(Tok::Punct(")")),
+            Some(Tok::Punct("{")),
+        ) = (&t.tok, at(1), at(2), at(3), at(4), at(5), at(6), at(7))
+            && kw == "for"
+            && inw == "in"
+            && w == "words"
+        {
+            // the inside, up to the matching }
+            let mut depth = 0;
+            let mut j = i + 8;
+            let inner_start = j;
+            loop {
+                match toks.get(j).map(|t| &t.tok) {
+                    None => return Err("a `for` here is never closed".into()),
+                    Some(Tok::Punct("{")) => depth += 1,
+                    Some(Tok::Punct("}")) if depth == 0 => break,
+                    Some(Tok::Punct("}")) => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            let inner = expand_fors(&toks[inner_start..j])?;
+            for (name, index, width, start) in template_words(text)? {
+                for tok in &inner {
+                    match &tok.tok {
+                        Tok::Ident(n) if *n == format!("{var}.index") => {
+                            out.push(num(index as u64, tok))
+                        }
+                        Tok::Ident(n) if *n == format!("{var}.width") => out.push(num(width, tok)),
+                        Tok::Ident(n) if *n == format!("{var}.at") => out.push(num(start, tok)),
+                        Tok::Ident(n) if n.contains(&format!("{var}.name")) => out.push(Token {
+                            tok: Tok::Ident(n.replace(&format!("{var}.name"), &name)),
+                            ..tok.clone()
+                        }),
+                        _ => out.push(tok.clone()),
+                    }
+                }
+            }
+            i = j + 1;
+            continue;
+        }
+        out.push(t.clone());
+        i += 1;
+    }
+    Ok(out)
 }

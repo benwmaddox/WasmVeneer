@@ -1,0 +1,71 @@
+// Types with parameters, for `use "std/types";`. Each is written in the language itself: an instance such as
+// `type Lane = Range(0, 64);` is this body with the values put in, checked while compiling and gone in the wasm.
+
+// A whole number from lo to hi. Only == and != come with it; add more where they make sense:
+// `type Lane = Range(0, 64) { op + = stored; }`.
+type Range(int lo, int hi, type store = int) {
+  stored store;
+  check(stored v) : bool { v >= lo && v <= hi }
+  op < = stored;
+  op <= = stored;
+  op > = stored;
+  op >= = stored;
+  const Self MIN = lo;
+  const Self MAX = hi;
+}
+
+// Named values numbered from first: `type Month = Enum(uint8, "Jan Feb Mar", first: 1);` gives Month.Jan (1),
+// Month.Feb (2), Month.Mar (3), and Month.count (3).
+type Enum(type store, text names, int first = 0) {
+  stored store;
+  check(stored v) : bool { v >= first && v < first + words(names).count }
+  for w in words(names) { const Self w.name = first + w.index; }
+  const int count = words(names).count;
+}
+
+// Bit fields in one number: `type Flags = Bits(uint8, "ready:1 lane:6");` gives `f.ready()` and `f.lane()`, and
+// `f.set_lane(5)`, a copy with that field changed. The fields start at bit 0, in order; a value too wide for its
+// field is cut to fit.
+type Bits(type store, text fields) {
+  stored store;
+  check(stored v) : bool { v >= 0 && v < (1 << words(fields).width) }
+  for f in words(fields) {
+    fn f.name(Self self) : int { (self >> f.at) & ((1 << f.width) - 1) }
+    fn set_f.name(Self self, int v) : Self {
+      (self & ((((1 << f.width) - 1) << f.at) ^ -1)) | ((v & ((1 << f.width) - 1)) << f.at)
+    }
+  }
+  const Self NONE = 0;
+}
+
+// A fixed-point number with `bits` bits after the point, in an int: `type Fixed16 = Fixed(16);`, then
+// `Fixed16 x = 1.5;`. Literals are turned into it while compiling; `Fixed16.of(n)` makes one from a whole
+// number at run time, and `x.floor()` gives the whole part.
+type Fixed(int bits) {
+  stored int;
+  from(double d) : int { (d * ((1 << bits) as double)) as int }
+  op + = stored;
+  op - = stored;
+  op < = stored;
+  op <= = stored;
+  op > = stored;
+  op >= = stored;
+  op *(Self a, Self b) : Self { ((a as long * b as long) >> (bits as long)) as int }
+  op /(Self a, Self b) : Self { (((a as long) << (bits as long)) / (b as long)) as int }
+  fn of(int v) : Self { v << bits }
+  fn floor(Self self) : int { self >> bits }
+}
+
+// A number that must not be mixed with plain numbers by mistake, such as an address: `type Offset =
+// Distinct(int);`. Adding or taking away a plain number gives another one; the difference of two is a plain
+// number; anything else is an error.
+type Distinct(type store) {
+  stored store;
+  op +(Self a, stored b) : Self { a + b }
+  op -(Self a, Self b) : stored { a - b }
+  op -(Self a, stored b) : Self { a - b }
+  op < = stored;
+  op <= = stored;
+  op > = stored;
+  op >= = stored;
+}

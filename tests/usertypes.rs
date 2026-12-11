@@ -175,3 +175,108 @@ fn build_blocks_are_checked() {
     );
     assert!(build("fn put(Lane l) { i32.store(0, l as int); }\nbuild { put(7); }").is_ok());
 }
+
+const STD: &str = r#"
+use "std/types";
+type Lane = Range(0, 64) { op + = stored; }
+type Month = Enum(uint8, "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec", first: 1);
+type Flags = Bits(uint8, "ready:1 lane:6");
+type Fixed16 = Fixed(16);
+type Offset = Distinct(int);
+record Entry { Month month; Flags flags; }
+export memory 1;
+"#;
+
+fn std_build(body: &str) -> Result<Vec<u8>, String> {
+    compile_source(&format!("{STD}\n{body}"), Mode::Optimize)
+}
+
+fn std_fails(body: &str, part: &str) {
+    match std_build(body) {
+        Ok(_) => panic!("expected an error with {part:?} for:\n{body}"),
+        Err(e) => assert!(e.contains(part), "expected {part:?} in: {e}"),
+    }
+}
+
+/// The library's types, used together; the answer is worked out by hand in the comment.
+#[test]
+fn std_types_work() {
+    let wasm = std_build(
+        "export fn f(int x) : int {
+           Lane b = Lane.check(x) + 12;                 // 15
+           Month m = Month.Mar;                         // 3
+           Flags fl = Flags.NONE.set_lane(5).set_ready(1);
+           Fixed16 h = 1.5;
+           Offset p = Offset.unchecked(100);
+           Offset q = p + 8;
+           Entry[q as int].month = Month.Dec;
+           Entry[q as int].flags = fl;
+           (b as int) + (m as int) * 100 + Entry[q as int].flags.lane() * 1000   // 5
+             + (h * Fixed16.of(4)).floor() * 10000                              // 6
+             + (q - p) * 100000 + Month.count * 1000000                         // 8, 12
+         }",
+    )
+    .unwrap();
+    assert_eq!(
+        run_i32(&wasm, "f", 3),
+        Ok(15 + 300 + 5000 + 60000 + 800000 + 12000000)
+    );
+}
+
+#[test]
+fn std_types_check() {
+    std_fails(
+        "export fn t() : int { Month m = 13; 0 }",
+        "13 is not a Month",
+    );
+    std_fails("export fn t() : int { Month m = 0; 0 }", "0 is not a Month");
+    std_fails("export fn t() : int { Lane a = 65; 0 }", "65 is not a Lane");
+    std_fails(
+        "export fn t() : int { Flags f = 128; 0 }",
+        "128 is not a Flags",
+    );
+    std_fails(
+        "export fn t() : int { Offset p = Offset.unchecked(4); (p * 2) as int }",
+        "Offset has no `*` for an Offset and a plain number",
+    );
+    std_fails(
+        "export fn t() : int { Month m = Month.Feb; (m + 1) as int }",
+        "Month has no `+`",
+    );
+}
+
+#[test]
+fn template_errors() {
+    let e = compile_source("use \"std/types\";\ntype T = Range(1);", Mode::Optimize).unwrap_err();
+    assert!(e.contains("Range needs a value for hi"), "{e}");
+    let e = compile_source("use \"std/nope\";", Mode::Optimize).unwrap_err();
+    assert!(e.contains("no library std/nope"), "{e}");
+    let e =
+        compile_source("use \"std/types\";\ntype T = Enum(int, 3);", Mode::Optimize).unwrap_err();
+    assert!(e.contains("Enum's names is a text"), "{e}");
+    // `use` twice brings the library in once
+    assert!(
+        compile_source(
+            "use \"std/types\";\nuse \"std/types\";\ntype L = Range(0, 3);",
+            Mode::Optimize
+        )
+        .is_ok()
+    );
+}
+
+/// A type with parameters can be written in a program too, with `for` over words.
+#[test]
+fn own_template() {
+    let src = r#"
+type Codes(text names, int step) {
+  stored int;
+  check(int v) : bool { v >= 0 && v < words(names).count * step && v % step == 0 }
+  for w in words(names) { const Self w.name = w.index * step; fn is_w.name(Self self) : bool { self == Self.w.name } }
+}
+type Op = Codes("add sub mul", 4);
+export fn t(int x) : int { Op o = Op.mul; (o as int) + (o.is_mul() as int) * 100 + (Op.check(x).is_sub() as int) * 1000 }
+"#;
+    let wasm = compile_source(src, Mode::Optimize).unwrap();
+    assert_eq!(run_i32(&wasm, "t", 4), Ok(8 + 100 + 1000));
+    assert!(run_i32(&wasm, "t", 5).is_err());
+}
