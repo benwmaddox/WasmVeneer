@@ -732,11 +732,14 @@ impl Lower {
             }) = s
                 && params.is_empty()
             {
+                // (only when the branch that goes on leaves what the condition reads as it was)
                 let then_exits = exits(then);
                 let els_exits = els.as_ref().is_some_and(exits);
-                if then_exits && !els_exits {
+                let read = names_read(cond);
+                let keeps = |b: &Block| assigned_in(b).is_disjoint(&read);
+                if then_exits && !els_exits && els.as_ref().is_none_or(keeps) {
                     self.learn(cond, false, env);
-                } else if els_exits && !then_exits {
+                } else if els_exits && !then_exits && keeps(then) {
                     self.learn(cond, true, env);
                 }
             }
@@ -1489,9 +1492,31 @@ fn check_range(f: &Func) -> (Option<Span>, bool) {
     let Some(tail) = &f.body.tail else {
         return (None, false);
     };
-    let mut range = w.range();
-    let mut whole = f.body.stmts.is_empty() && f.locals.is_empty();
     let p = &f.params[0].name;
+    // Only a check that is one expression says its range: statements, a branch or a return inside, or a change to
+    // v, could let through values the comparisons do not.
+    let mut plain = f.body.stmts.is_empty() && f.locals.is_empty();
+    crate::comptime::each_expr_node(tail, &mut |node| {
+        if matches!(
+            node,
+            crate::comptime::Node::Stmt(_)
+                | crate::comptime::Node::Expr(
+                    Expr::If { .. }
+                        | Expr::Block { .. }
+                        | Expr::Loop { .. }
+                        | Expr::BrIf { .. }
+                        | Expr::BrOn { .. }
+                        | Expr::Tee(..)
+                )
+        ) {
+            plain = false;
+        }
+    });
+    if !plain {
+        return (None, false);
+    }
+    let mut range = w.range();
+    let mut whole = true;
     let mut parts = vec![&**tail];
     while let Some(e) = parts.pop() {
         match e {
@@ -2051,4 +2076,15 @@ fn counter(body: &Block, cond: &Expr, n: &str) -> Option<bool> {
         (_, 0, _) => Some(true),
         _ => None,
     }
+}
+
+/// The locals an expression reads.
+fn names_read(e: &Expr) -> HashSet<String> {
+    let mut out = HashSet::new();
+    crate::comptime::each_expr_node(e, &mut |node| {
+        if let crate::comptime::Node::Expr(Expr::Var(n)) = node {
+            out.insert(n.clone());
+        }
+    });
+    out
 }

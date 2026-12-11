@@ -527,6 +527,15 @@ fn plain_numbers_not_proved() {
             "Lane l = x * x; l as int",
             "what values it has is not known here",
         ),
+        // the branch that goes on changes what the condition read, so the condition says nothing after it
+        (
+            "if x < 0 || x > 64 { return 0; } else { x = x + 100; } Lane l = x; l as int",
+            "can be any number",
+        ),
+        (
+            "if x >= 0 && x <= 64 { x = x + 100; } else { return 0; } Lane l = x; l as int",
+            "can be any number",
+        ),
     ] {
         let e = proof(body).unwrap_err();
         assert!(e.contains(part), "{body}: expected {part:?} in: {e}");
@@ -535,4 +544,15 @@ fn plain_numbers_not_proved() {
             "{e}"
         );
     }
+}
+
+/// A check that can return early gives no range: here 100 passes Odd's check, so an Odd is not 0 to 64.
+#[test]
+fn check_with_return_gives_no_range() {
+    let src = format!(
+        "{PROOFS}\ntype Odd {{ stored int; check(int v) : bool {{ if v == 100 {{ return true; }} v >= 0 && v <= 64 }} }}\n\
+         export fn t(int x) : int {{ Odd a = 100; Lane b = a as int; b as int }}"
+    );
+    let e = compile_source(&src, Mode::Optimize).unwrap_err();
+    assert!(e.contains("where a Lane is expected"), "{e}");
 }
