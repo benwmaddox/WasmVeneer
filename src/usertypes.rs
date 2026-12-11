@@ -1699,6 +1699,7 @@ pub fn lower_noting(m: &mut Module) -> R<(HashSet<String>, Notes)> {
                 proofs: vec![],
                 never_fail: vec![],
                 accesses: vec![],
+                ranges: HashMap::new(),
             },
         ));
     }
@@ -2162,6 +2163,11 @@ pub fn lower_noting(m: &mut Module) -> R<(HashSet<String>, Notes)> {
             proofs: l.notes,
             never_fail: l.never_fail,
             accesses: l.accesses,
+            ranges: l
+                .types
+                .iter()
+                .filter_map(|(n, i)| Some((n.to_string(), i.range?)))
+                .collect(),
         },
     ))
 }
@@ -2174,6 +2180,8 @@ pub struct Notes {
     pub never_fail: Vec<String>,
     /// each read and write of memory at run time (see `crate::reach`)
     pub accesses: Vec<Access>,
+    /// each type defined in source that has a range: its range
+    pub ranges: HashMap<String, Span>,
 }
 
 /// Puts every member call in place (operators, methods, `T.check`, and any member a member calls) and removes

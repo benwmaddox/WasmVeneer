@@ -309,6 +309,9 @@ fn report_on(
         for n in reach::lines(&mentions, &lowered.accesses, &consts) {
             line(&mut out, &n);
         }
+        for n in reach::field_lines(&parser::records(src)?, &lowered.ranges) {
+            line(&mut out, &n);
+        }
         for n in opt::export_hints(&m) {
             line(&mut out, &n);
         }

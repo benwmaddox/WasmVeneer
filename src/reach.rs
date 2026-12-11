@@ -258,3 +258,47 @@ pub fn lines(mentions: &Mentions, accesses: &[Access], kept: &[(String, Ty, i128
     }
     out
 }
+
+/// The report's lines for record fields of a type with a range kept in more bytes than the range needs:
+/// `record Month { int name; MonthNumber month; }` with MonthNumber 1 to 12 in 4 bytes, where 1 would do.
+/// Only what the types say is used, so nothing has to be seen at run time; the writer decides (a narrower
+/// field moves the fields after it, and the record's size, which tables are laid out by).
+pub fn field_lines(
+    records: &[crate::parser::RecordInfo],
+    ranges: &HashMap<String, crate::usertypes::Span>,
+) -> Vec<String> {
+    let mut out = vec![];
+    for r in records {
+        let size: u32 = r.fields.iter().map(|f| f.1).sum();
+        for (field, bytes, user) in &r.fields {
+            let Some(t) = user else { continue };
+            let Some(&(lo, hi)) = ranges.get(*t) else {
+                continue;
+            };
+            // the narrowest word that holds lo to hi
+            let fits = [
+                ("uint8", 1, 0, 255),
+                ("int8", 1, -128, 127),
+                ("uint16", 2, 0, 65535),
+                ("int16", 2, -32768, 32767),
+                ("int", 4, -2147483648, 2147483647),
+                ("uint", 4, 0, 4294967295),
+            ]
+            .into_iter()
+            .find(|w| w.2 <= lo && hi <= w.3);
+            if let Some((word, need, ..)) = fits
+                && need < *bytes
+            {
+                out.push(format!(
+                    "record {}: field {field} is a {t} ({lo} to {hi}) kept in {bytes} bytes, where {word} would hold \
+                     it in {need}: {} would be {} bytes instead of {size}. Storing {t} as {word} does this for every \
+                     field of that type",
+                    r.name,
+                    r.name,
+                    size - bytes + need
+                ));
+            }
+        }
+    }
+    out
+}

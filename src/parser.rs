@@ -29,6 +29,21 @@ pub struct TestInfo {
 
 /// Like `parse`, keeping the tests: each a function (see `TestInfo`), not exported.
 pub fn parse_with_tests(src: &str) -> Result<(Module, Vec<TestInfo>), String> {
+    parse_all(src).map(|(m, tests, _)| (m, tests))
+}
+
+/// A `record`'s fields, for the report: each one's name, bytes, and the type defined in source it holds, if any.
+pub struct RecordInfo {
+    pub name: String,
+    pub fields: Vec<(String, u32, Option<&'static str>)>,
+}
+
+/// The records `src` declares (they make no item of their own), in the order written.
+pub fn records(src: &str) -> Result<Vec<RecordInfo>, String> {
+    parse_all(src).map(|r| r.2)
+}
+
+fn parse_all(src: &str) -> Result<(Module, Vec<TestInfo>, Vec<RecordInfo>), String> {
     let toks = lex(src)?;
     let mut p = Parser {
         toks,
@@ -48,7 +63,19 @@ pub fn parse_with_tests(src: &str) -> Result<(Module, Vec<TestInfo>), String> {
         asserts: None,
     };
     let m = p.module()?;
-    Ok((m, p.tests))
+    let mut records: Vec<RecordInfo> = p
+        .records
+        .into_iter()
+        .map(|(name, fields)| RecordInfo {
+            name,
+            fields: fields
+                .into_iter()
+                .map(|f| (f.name, f.size, f.user))
+                .collect(),
+        })
+        .collect();
+    records.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok((m, p.tests, records))
 }
 
 struct Parser {

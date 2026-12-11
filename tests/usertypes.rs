@@ -991,3 +991,24 @@ export fn f(int x, int k) : int {
     // SCRATCH is reached through p, whose value is not known: no line, though one read is at SCRATCH + 1
     assert!(!report.contains("SCRATCH is"), "{report}");
 }
+
+/// The report says when a record field of a type with a range is kept in more bytes than the range needs.
+#[test]
+fn report_fields_wider_than_their_range() {
+    let src = "use \"std/types\";
+type MonthNumber = Range(1, 12);
+type Day = Range(0, 6, uint8);
+record Month { int name; MonthNumber month; Day first; }
+export memory 1;
+export fn f(int p) : int { Month[p].month as int + Month[p].first as int }";
+    let report = wasmveneer::report(src, wasmveneer::Goal::Balanced).unwrap();
+    assert!(
+        report.contains(
+            "record Month: field month is a MonthNumber (1 to 12) kept in 4 bytes, where uint8 would hold it in 1: \
+             Month would be 6 bytes instead of 9"
+        ),
+        "{report}"
+    );
+    // already as narrow as it can be
+    assert!(!report.contains("field first"), "{report}");
+}
