@@ -13,7 +13,7 @@ fn instance(wasm: &[u8]) -> (wasmi::Store<()>, wasmi::Instance) {
 }
 
 const SRC: &str = "
-export memory 1;
+export memory 2;
 record Weekday { int name; uint8 weekday; uint16 len; long rest; uint flags; int8 small; }
 layout {
   MONTHS: 128;
@@ -129,5 +129,43 @@ fn record_and_layout_still_names() {
             .call(&mut store, (2, 3))
             .unwrap(),
         5
+    );
+}
+
+/// A region's `.size` and `.end`, and the checks made once addresses are known: each region fits in the memory,
+/// and no data runs from one region past its end.
+#[test]
+fn layout_sizes_and_checks() {
+    let wasm = compile_source(
+        "export memory 1;\nlayout { TABLE: 28; INPUT at 4096: 1024; }\nbuild { i32.store(TABLE + 24, 7); }\n\
+         export fn f() : int { INPUT.size + INPUT.end * 10 + TABLE.end * 100000 }\n",
+        Mode::Optimize,
+    )
+    .unwrap();
+    let (mut store, inst) = instance(&wasm);
+    assert_eq!(
+        inst.get_typed_func::<(), i32>(&store, "f")
+            .unwrap()
+            .call(&mut store, ())
+            .unwrap(),
+        1024 + 5120 * 10 + 28 * 100000
+    );
+    let e = compile_source(
+        "export memory 1;\nlayout { TABLE: 28; INPUT at 4096: 1024; }\nbuild { i64.store(TABLE + 24, -1L); }\n",
+        Mode::Optimize,
+    )
+    .unwrap_err();
+    assert!(
+        e.contains("layout: data at 24 to 32 runs past the end of TABLE (0 to 28), into bytes no region holds"),
+        "{e}"
+    );
+    let e = compile_source(
+        "export memory 1;\nlayout { INPUT at 65000: 1024; }\n",
+        Mode::Optimize,
+    )
+    .unwrap_err();
+    assert!(
+        e.contains("layout: INPUT is 65000 to 66024, past the memory's 65536 bytes (1 page)"),
+        "{e}"
     );
 }

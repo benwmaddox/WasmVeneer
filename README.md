@@ -249,6 +249,11 @@ layout {
 }
 ```
 
+`INPUT.size` and `INPUT.end` (the address just past it) are consts too. Once the addresses are
+worked out, the compiler checks that each region fits in the first memory (its max, when it has
+one), and that no data, written with `data` or by a `build` block, starts in a region and runs on
+into bytes no region holds. (Zero bytes need no data, so a stray write of zeros is not seen.)
+
 **Records** name the fields of something kept in memory. Fields follow one another with no
 padding, so a record is exactly as written. `Weekday[p].rest` reads a field and
 `Weekday[p].rest = r;` writes it: each is one load or store with the field's offset in

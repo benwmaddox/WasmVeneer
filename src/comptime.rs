@@ -107,7 +107,79 @@ pub fn resolve_keeping(m: &mut Module) -> Result<Vec<(String, Ty, i128)>, String
             "{n} is used above `const {n}`: a const can be used only below where it is declared"
         ));
     }
+    check_layout(m, &kept)?;
     Ok(kept)
+}
+
+/// A layout's regions, once their addresses are known: each fits in the first memory, and no data (written
+/// with `data` or by a `build` block) that starts in a region runs on into bytes no region holds.
+fn check_layout(m: &Module, kept: &[(String, Ty, i128)]) -> Result<(), String> {
+    let value = |n: &str| kept.iter().find(|k| k.0 == n).map(|k| k.2);
+    let regions: Vec<(&str, i128, i128)> = kept
+        .iter()
+        .filter_map(|(n, _, start)| {
+            let end = value(&format!("{n}.end"))?;
+            value(&format!("{n}.size"))?;
+            Some((n.as_str(), *start, end))
+        })
+        .collect();
+    if regions.is_empty() {
+        return Ok(());
+    }
+    let memory = m.items.iter().find_map(|i| match i {
+        Item::Memory(mem) => Some(mem),
+        _ => None,
+    });
+    if let Some(mem) = memory {
+        // (as large as it can grow, when a max is given: the code or the host may grow it to fit)
+        let page = 1i128 << mem.page_size_log2.unwrap_or(16);
+        let pages = mem.max.unwrap_or(mem.min);
+        let bytes = pages as i128 * page;
+        for (n, start, end) in &regions {
+            if *end > bytes {
+                return Err(format!(
+                    "layout: {n} is {start} to {end}, past the memory's {bytes} bytes ({pages} page{}): make the \
+                     memory larger (or give it a max it can grow to), or the region smaller",
+                    if pages == 1 { "" } else { "s" }
+                ));
+            }
+        }
+    }
+    let first = memory.map(|mem| mem.name.as_str());
+    for item in &m.items {
+        let Item::Data(d) = item else { continue };
+        let Some((mem, Expr::Lit(LitVal::Int(at), _))) = &d.active else {
+            continue;
+        };
+        if Some(mem.as_str()) != first || d.bytes.is_empty() {
+            continue;
+        }
+        // (one build block may fill regions that follow one another, so data may run on into the next region,
+        // but not into bytes no region holds)
+        let (at, end) = (*at, *at + d.bytes.len() as i128);
+        let inside = |p: i128| regions.iter().find(|r| p >= r.1 && p < r.2);
+        let Some(&(first, start, stop)) = inside(at) else {
+            continue;
+        };
+        let mut p = stop;
+        let mut last = (first, start, stop);
+        while p < end {
+            match inside(p) {
+                Some(&r) => {
+                    last = r;
+                    p = r.2;
+                }
+                None => {
+                    let (n, s, e) = last;
+                    return Err(format!(
+                        "layout: data at {at} to {end} runs past the end of {n} ({s} to {e}), into bytes no region \
+                         holds"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The names of the consts, checked: each is new, and no other name in the module is the

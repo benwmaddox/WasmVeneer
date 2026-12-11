@@ -2,7 +2,7 @@
 
 use crate::ast::*;
 use crate::lexer::{Tok, Token, lex};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub fn parse(src: &str) -> Result<Module, String> {
     let toks = lex(src)?;
@@ -13,6 +13,7 @@ pub fn parse(src: &str) -> Result<Module, String> {
         datas: 0,
         elems: 0,
         records: HashMap::new(),
+        regions: HashSet::new(),
         user_types: HashMap::new(),
         templates: HashMap::new(),
         used: vec![],
@@ -30,6 +31,8 @@ struct Parser {
     memories: u32,
     datas: u32,
     elems: u32,
+    /// The layouts' regions so far, whose `.size` and `.end` read their consts.
+    regions: HashSet<String>,
     /// The `record`s declared so far, by name: their fields in order.
     records: HashMap<String, Vec<RecordField>>,
     /// The types defined in source so far (`type Lane { ... }`), by name: the name as `Ty::User` holds it, and
@@ -1060,8 +1063,10 @@ impl Parser {
     }
 
     /// `layout { MONTHS: 128; INPUT at 1024: 65536; VECTORS align 16: 64; }`: regions of memory, each a const
-    /// `int` holding where it starts. A region follows the one before it (the first starts at 0), moved up to a
-    /// multiple of `align`, or starts `at` an address, which must not fall inside the region before it.
+    /// `int` holding where it starts, with `NAME.size` and `NAME.end` (where the next byte after it is). A region
+    /// follows the one before it (the first starts at 0), moved up to a multiple of `align`, or starts `at` an
+    /// address, which must not fall inside the region before it. (`lib.rs` checks, once the consts are worked
+    /// out, that they fit in the memory and that no data runs from one region into another.)
     fn layout(&mut self) -> R<Vec<Item>> {
         self.next();
         self.expect_punct("{")?;
@@ -1116,6 +1121,19 @@ impl Parser {
                 value,
                 check,
             }));
+            items.push(Item::Const(Const {
+                name: format!("{name}.size"),
+                ty: Ty::Int,
+                value: size.clone(),
+                check: None,
+            }));
+            items.push(Item::Const(Const {
+                name: format!("{name}.end"),
+                ty: Ty::Int,
+                value: bin(BinOp::Add, Expr::Var(name.clone()), size.clone()),
+                check: None,
+            }));
+            self.regions.insert(name.clone());
             before = Some((name, size));
         }
         Ok(items)
@@ -2236,6 +2254,14 @@ impl Parser {
                 Some(u) => Expr::Call(format!("claim:{u}"), vec![read]),
                 None => read,
             });
+        }
+        // `INPUT.size`, `INPUT.end`: a layout region's
+        if let Tok::Ident(name) = self.peek().clone()
+            && let Some((region, "size" | "end")) = name.split_once('.')
+            && self.regions.contains(region)
+        {
+            self.next();
+            return Ok(Expr::Var(name));
         }
         // `Weekday.size`: a record's size in bytes
         if let Tok::Ident(name) = self.peek().clone()
