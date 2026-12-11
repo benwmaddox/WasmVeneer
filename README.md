@@ -288,7 +288,8 @@ int n = (a + b) as int;      // back to a plain number, always with `as`
 ```
 
 - A value of a type comes only from a literal or const (through `from`, with `check` run while
-  compiling), another value of the type, `T.check(x)` or `T.unchecked(x)`.
+  compiling), another value of the type, a plain number the compiler can show passes the check
+  (below), `T.check(x)` or `T.unchecked(x)`.
 - A type has only the operators it lists, plus `==` and `!=` between two of its values: `a * b`
   on Lanes is an error until the type has `op * = stored;` or a written `op *`. A written operator
   can mix types (`op +(Offset a, int b) : Offset`), and one with one param is `-x` or `!x`.
@@ -298,6 +299,26 @@ int n = (a + b) as int;      // back to a plain number, always with `as`
 - Params, results, locals, consts and record fields can be of a type (a field is stored as the
   type's stored word); globals and imports cannot yet. Build blocks follow the same rules.
 - `x.method()` works on any expression of a type: `(q * r).floor()`.
+
+A plain number is taken as a value of a type, with no test when it runs, when every value it can
+have passes the type's check. The compiler works out a range for each number, from literals,
+masks, `%`, shifts, byte loads, what a local was last given, and the if-guards, early returns and
+`while` conditions around it:
+
+```
+Lane a = x & 63;                                // 0 to 63
+Day d = i32.load8_u(p) % 7;                     // 0 to 6
+if x < 0 || x > 64 { return 0; }
+Lane b = x;                                     // 0 to 64 here
+int i = 0;
+while i < 64 { Lane c = i; i = i + 1; }         // 0 to 63: i only grows from 0 and stays below 64
+Lane e = x & 127;     // error: `x & 127` can be any number from 0 to 127, and a Lane is from 0 to 64
+```
+
+A check made of comparisons with literals (`v >= 0 && v <= 64`, as `Range`, `Enum` and `Bits`
+write) gives its range outright; any other check is run on every value of the number's range while
+compiling, up to 65,536 of them. In a `while`, a local keeps the bound it had before the loop when
+no assignment in the body can take it past that bound, or overflow; each assignment is checked.
 
 A type can also be written as text, with a `from(text s)` that works out the value while compiling:
 

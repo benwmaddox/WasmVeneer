@@ -435,3 +435,104 @@ export fn t(int unused) : int {
     .unwrap_err();
     assert!(e.contains("text has no method has"), "{e}");
 }
+
+const PROOFS: &str = r#"
+use "std/types";
+type Lane = Range(0, 64);
+type Day = Range(0, 6, uint8);
+type NotThirteen { stored int; check(int v) : bool { v >= 0 && v != 13 } }
+record Slot { int at; uint8 b; }
+export memory 1;
+"#;
+
+fn proof(body: &str) -> Result<Vec<u8>, String> {
+    compile_source(
+        &format!("{PROOFS}\nexport fn t(int x) : int {{ {body} }}"),
+        Mode::Optimize,
+    )
+}
+
+/// A plain number is taken as a value of a type, with no test when it runs, when every value it can have passes
+/// the type's check.
+#[test]
+fn plain_numbers_proved() {
+    for body in [
+        "Lane l = x & 63; l as int",
+        "Lane l = i32.shr_u(x, 26); l as int",
+        "Lane l = i32.rem_u(x, 65); l as int",
+        "Lane l = (x & 31) + (x & 31); l as int",
+        "int k = x & 7; Lane l = k * 8; l as int",
+        "Day d = i32.load8_u(x) % 7; d as int",
+        "if x >= 0 && x <= 64 { Lane l = x; return l as int; } 0",
+        "if x < 0 || x > 64 { return 0; } Lane l = x; l as int",
+        "if i32.lt_u(x, 65) { Lane l = x; return l as int; } 0",
+        "if x == 5 { Lane l = x; return l as int; } 0",
+        "Lane l = if x > 0 { 3 } else { 4 }; l as int",
+        "int s = 0; int i = 0; while i < 64 { Lane l = i; s = s + (l as int); i = i + 1; } s",
+        "int i = 64; while i > 0 { i = i - 1; Lane l = i; } i",
+        "int i = 0; while i < 64 { Lane l = i; i = i + (x & 3) + 1; } i",
+        // a check that is not only comparisons: tried on each of the 8 values while compiling
+        "NotThirteen n = x & 7; n as int",
+    ] {
+        let wasm = proof(body).unwrap_or_else(|e| panic!("{body}: {e}"));
+        assert!(
+            !wasmveneer::to_wat(&wasm).unwrap().contains("unreachable"),
+            "{body}: a test was left"
+        );
+    }
+    let wasm = proof(
+        "int s = 0; int i = 0; while i < 64 { Lane l = i; s = s + (l as int); i = i + 1; } s",
+    )
+    .unwrap();
+    assert_eq!(run_i32(&wasm, "t", 0), Ok(63 * 64 / 2));
+}
+
+#[test]
+fn plain_numbers_not_proved() {
+    for (body, part) in [
+        (
+            "Lane l = x & 127; l as int",
+            "`x & 127` can be any number from 0 to 127, and a Lane is from 0 to 64",
+        ),
+        ("Lane l = x % 65; l as int", "from -64 to 64"),
+        (
+            "if x > 64 { return 0; } Lane l = x; l as int",
+            "from -2147483648 to 64",
+        ),
+        (
+            "if x <= 64 { x = x + 1; Lane l = x; return l as int; } 0",
+            "to 65",
+        ),
+        (
+            "Day d = Slot[x].b; d as int",
+            "from 0 to 255, and a Day is from 0 to 6",
+        ),
+        (
+            "int i = 0; while i <= 64 { i = i + 1; Lane l = i; } 0",
+            "from 1 to 65",
+        ),
+        (
+            "int i = 0; while i < 64 { Lane l = i; i = i + x; } 0",
+            "from -2147483648 to 63",
+        ),
+        (
+            "int i = 0; while i < 64 { i = i + 1; i = i + 1; Lane l = i; } 0",
+            "from 2 to 65",
+        ),
+        (
+            "NotThirteen n = x & 15; n as int",
+            "not all of those are NotThirteens",
+        ),
+        (
+            "Lane l = x * x; l as int",
+            "what values it has is not known here",
+        ),
+    ] {
+        let e = proof(body).unwrap_err();
+        assert!(e.contains(part), "{body}: expected {part:?} in: {e}");
+        assert!(
+            e.contains("write Lane.check(x)") || e.contains("check(x)"),
+            "{e}"
+        );
+    }
+}

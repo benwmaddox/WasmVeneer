@@ -633,13 +633,13 @@ fn each_expr_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
     f(e);
 }
 
-enum Node<'a> {
+pub(crate) enum Node<'a> {
     Stmt(&'a Stmt),
     Expr(&'a Expr),
 }
 
 /// Read-only walk for the name checks: every statement and expression in a block.
-fn each_node<'a>(b: &'a Block, f: &mut dyn FnMut(Node<'a>)) {
+pub(crate) fn each_node<'a>(b: &'a Block, f: &mut dyn FnMut(Node<'a>)) {
     for s in &b.stmts {
         f(Node::Stmt(s));
         match s {
@@ -670,7 +670,7 @@ fn each_node<'a>(b: &'a Block, f: &mut dyn FnMut(Node<'a>)) {
     }
 }
 
-fn each_expr_node<'a>(e: &'a Expr, f: &mut dyn FnMut(Node<'a>)) {
+pub(crate) fn each_expr_node<'a>(e: &'a Expr, f: &mut dyn FnMut(Node<'a>)) {
     f(Node::Expr(e));
     match e {
         Expr::Lit(..) | Expr::Var(_) => {}

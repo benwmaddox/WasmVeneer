@@ -48,6 +48,11 @@ struct Info {
     ops: Vec<(String, String)>,
     /// `from(text s)`: its function, which takes the text's address and length
     text_from: Option<String>,
+    /// What the check's comparisons allow (see `check_range`), and whether that is all the check tests
+    range: Option<Span>,
+    range_whole: bool,
+    /// the type of the check's param
+    check_ty: Ty,
 }
 
 /// Where a string goes while compiling, for a `from(text s)` to read: the end of the first memory, which the
@@ -71,6 +76,15 @@ fn text_room(m: &Module) -> Result<u64, String> {
 struct Lower {
     /// see `text_room`
     text_at: Result<u64, String>,
+    /// What is known of each local's value here (see `prove`): from if-guards, early returns and what was
+    /// last given to it.
+    facts: HashMap<String, Span>,
+    /// Functions made to try a check on every value of a range (see `prove`), removed with the members.
+    tries: Vec<String>,
+    /// Inside a `while`: counters taken to keep the bound they had before it (see `Stmt::While` in `stmt`), with
+    /// that bound and whether they only go up; set `broken` when one does not.
+    assume: Vec<(String, i128, bool)>,
+    broken: HashSet<String>,
     types: HashMap<&'static str, Info>,
     sigs: HashMap<String, Sig>,
     /// consts by name and their type (plain consts are `Vt::Lit`)
@@ -286,7 +300,7 @@ impl Lower {
     }
 
     /// Makes `e`, of type `got`, fit where `want` is expected (None: anything). Gives the type it then has.
-    fn fit(&mut self, e: &mut Expr, got: Vt, want: Option<Ty>) -> R<Vt> {
+    fn fit(&mut self, e: &mut Expr, got: Vt, want: Option<Ty>, env: &HashMap<String, Ty>) -> R<Vt> {
         let Some(want) = want else { return Ok(got) };
         match (got, user(want)) {
             (Vt::User(a), Some(b)) if a == b => Ok(got),
@@ -298,11 +312,10 @@ impl Lower {
                 "`{}` is a {a}, where a {b} is expected",
                 crate::print::expr_text(e)
             )),
-            (Vt::Plain, Some(b)) => self.err(format!(
-                "`{}` is a plain number, where a {b} is expected: write {b}.check(x), which traps when x is not \
-                 one, or {b}.unchecked(x), which trusts you",
-                crate::print::expr_text(e)
-            )),
+            (Vt::Plain, Some(b)) => {
+                self.prove(e, b, env)?;
+                Ok(Vt::User(b))
+            }
             (Vt::User(a), None) => self.err(format!(
                 "`{}` is a {a}, where a {} is expected: write `{}`",
                 crate::print::expr_text(e),
@@ -315,7 +328,7 @@ impl Lower {
 
     fn expr(&mut self, e: &mut Expr, env: &mut HashMap<String, Ty>, want: Option<Ty>) -> R<Vt> {
         let got = self.expr_inner(e, env, want)?;
-        self.fit(e, got, want)
+        self.fit(e, got, want, env)
     }
 
     fn expr_inner(
@@ -407,8 +420,8 @@ impl Lower {
                         _ => false,
                     };
                     if takes(ta, ps[0]) && takes(tb, ps[1]) {
-                        self.fit(a, ta, Some(ps[0]))?;
-                        self.fit(b, tb, Some(ps[1]))?;
+                        self.fit(a, ta, Some(ps[0]), env)?;
+                        self.fit(b, tb, Some(ps[1]), env)?;
                         let a = std::mem::replace(&mut **a, Expr::Lit(LitVal::Int(0), None));
                         let b = std::mem::replace(&mut **b, Expr::Lit(LitVal::Int(0), None));
                         let result = self.sigs[&f].results.first().map_or(Vt::Plain, |t| vt(*t));
@@ -420,8 +433,8 @@ impl Lower {
                 let allowed = info.ops_stored.contains(sym) || matches!(op, BinOp::Eq | BinOp::Ne);
                 if allowed && same(ta) && same(tb) {
                     let ty = Some(Ty::User(n));
-                    self.fit(a, ta, ty)?;
-                    self.fit(b, tb, ty)?;
+                    self.fit(a, ta, ty, env)?;
+                    self.fit(b, tb, ty, env)?;
                     return Ok(if compare { Vt::Plain } else { Vt::User(n) });
                 }
                 let show = |t: Vt| match t {
@@ -489,15 +502,30 @@ impl Lower {
                     Some([t]) => Some(*t).filter(|t| user(*t).is_some()),
                     _ => want.filter(|t| user(*t).is_some()),
                 };
+                // each branch knows how the condition came out
+                forget(&mut self.facts, &assigned_in_expr(cond));
+                let saved = self.facts.clone();
+                if params.is_empty() {
+                    self.learn(cond, true, env);
+                }
                 let t1 = self.block(then, env, want)?;
+                self.facts = saved.clone();
                 let want = want.or(match t1 {
                     Vt::User(n) => Some(Ty::User(n)),
                     _ => None,
                 });
+                if params.is_empty() {
+                    self.learn(cond, false, env);
+                }
                 let t2 = match els {
                     Some(b) => self.block(b, env, want)?,
                     None => Vt::Plain,
                 };
+                self.facts = saved;
+                forget(&mut self.facts, &assigned_in(then));
+                if let Some(b) = els {
+                    forget(&mut self.facts, &assigned_in(b));
+                }
                 Ok(match want {
                     Some(t) => vt(t),
                     None if t1 == Vt::Lit && t2 == Vt::Lit => Vt::Lit,
@@ -524,6 +552,8 @@ impl Lower {
                     [t] => Some(*t).filter(|t| user(*t).is_some()),
                     _ => want.filter(|t| user(*t).is_some()),
                 };
+                // (a loop's later turns see what its body assigned)
+                forget(&mut self.facts, &assigned_in(body));
                 let t = self.block(body, env, want)?;
                 Ok(match want {
                     Some(w) => vt(w),
@@ -676,19 +706,48 @@ impl Lower {
     }
 
     fn block(&mut self, b: &mut Block, env: &mut HashMap<String, Ty>, want: Option<Ty>) -> R<Vt> {
+        // what is learned inside holds only inside: a branch out of the block skips what comes after it
+        let saved = self.facts.clone();
         for s in &mut b.stmts {
             self.stmt(s, env)?;
-        }
-        match &mut b.tail {
-            Some(t) => {
-                if want.is_some() {
-                    self.expr(t, env, want)
-                } else {
-                    self.expr(t, env, None)
+            // (`(x := e)` inside it; an assignment itself says what it gave)
+            let mut changed = assigned_in(&Block {
+                stmts: vec![s.clone()],
+                tail: None,
+            });
+            if let Stmt::Assign(n, _) = s {
+                changed.remove(n.as_str());
+            }
+            if let Stmt::Local(l) = s {
+                changed.remove(l.name.as_str());
+            }
+            forget(&mut self.facts, &changed);
+            // after `if x > 64 { return 0; }`, x is at most 64
+            if let Stmt::Expr(Expr::If {
+                cond,
+                then,
+                els,
+                params,
+                ..
+            }) = s
+                && params.is_empty()
+            {
+                let then_exits = exits(then);
+                let els_exits = els.as_ref().is_some_and(exits);
+                if then_exits && !els_exits {
+                    self.learn(cond, false, env);
+                } else if els_exits && !then_exits {
+                    self.learn(cond, true, env);
                 }
             }
-            None => Ok(Vt::Plain),
         }
+        let got = match &mut b.tail {
+            Some(t) => self.expr(t, env, want),
+            None => Ok(Vt::Plain),
+        };
+        self.facts = saved;
+        forget(&mut self.facts, &assigned_in(b));
+        got
     }
 
     fn stmt(&mut self, s: &mut Stmt, env: &mut HashMap<String, Ty>) -> R<()> {
@@ -708,6 +767,7 @@ impl Lower {
                     }
                     None => self.plain(e, env)?,
                 }
+                self.remember(n, e, env);
             }
             Stmt::Let(names, e) => {
                 let t = self.expr(e, env, None)?;
@@ -726,10 +786,60 @@ impl Lower {
                     }
                 }
                 env.insert(l.name.clone(), l.ty);
+                match &l.init {
+                    Some(e) => self.remember(&l.name.clone(), &e.clone(), env),
+                    None => {
+                        self.facts.remove(&l.name);
+                    }
+                }
             }
             Stmt::While { cond, body, .. } => {
-                self.plain(cond, env)?;
-                self.block(body, env, None)?;
+                // A later turn sees what the body assigned, so that is forgotten; the condition holds at the start
+                // of each turn. A counter the body only adds to (`i = i + 1`) keeps the lower bound it had before
+                // the loop, as long as no addition can overflow: the body is walked taking that, and walked again
+                // without the counters for which an addition could.
+                let before = self.facts.clone();
+                let original = body.clone();
+                let mut changed = assigned_in(body);
+                changed.extend(assigned_in_expr(cond));
+                let mut counters = vec![];
+                for n in &changed {
+                    if let (Some(f), Some(up)) = (before.get(n), counter(body, cond, n)) {
+                        counters.push((n.clone(), if up { f.0 } else { f.1 }, up));
+                    }
+                }
+                loop {
+                    *body = original.clone();
+                    self.facts = before.clone();
+                    forget(&mut self.facts, &changed);
+                    let outer = (self.assume.len(), std::mem::take(&mut self.broken));
+                    for (n, bound, up) in &counters {
+                        let w = env
+                            .get(n)
+                            .and_then(|t| Width::of(*t))
+                            .expect("a counter has a width");
+                        let r = w.range();
+                        self.facts
+                            .insert(n.clone(), if *up { (*bound, r.1) } else { (r.0, *bound) });
+                        self.assume.push((n.clone(), *bound, *up));
+                    }
+                    let mut c = cond.clone();
+                    self.plain(&mut c, env)?;
+                    let saved = self.facts.clone();
+                    self.learn(&c, true, env);
+                    self.block(body, env, None)?;
+                    self.facts = saved;
+                    let broken = std::mem::replace(&mut self.broken, outer.1);
+                    self.assume.truncate(outer.0);
+                    if counters.iter().any(|c| broken.contains(&c.0)) {
+                        counters.retain(|c| !broken.contains(&c.0));
+                        continue;
+                    }
+                    *cond = c;
+                    break;
+                }
+                self.facts = before;
+                forget(&mut self.facts, &changed);
             }
             Stmt::Return(Some(e)) => {
                 let want = self
@@ -762,6 +872,7 @@ impl Lower {
     /// Checks a function written outside any type, against the rules in the module comment.
     fn func(&mut self, f: &mut Func) -> R<()> {
         self.func = f.name.clone();
+        self.facts.clear();
         let mut env: HashMap<String, Ty> = HashMap::new();
         for p in &f.params {
             env.insert(p.name.clone(), p.ty);
@@ -777,6 +888,9 @@ impl Lower {
                 }
             }
             env.insert(l.name.clone(), l.ty);
+            // a local with no value given starts at 0
+            let init = l.init.clone().unwrap_or(Expr::Lit(LitVal::Int(0), None));
+            self.remember(&l.name, &init, &env);
         }
         let want = match f.results.as_slice() {
             [t] => Some(*t).filter(|t| user(*t).is_some()),
@@ -930,6 +1044,10 @@ pub fn lower(m: &mut Module) -> R<HashSet<String>> {
         count: 0,
         func: String::new(),
         text_at: text_room(m),
+        facts: HashMap::new(),
+        tries: vec![],
+        assume: vec![],
+        broken: HashSet::new(),
     };
     // The members become functions where the type was declared, so consts after it can call them.
     let mut items: Vec<Item> = vec![];
@@ -947,6 +1065,9 @@ pub fn lower(m: &mut Module) -> R<HashSet<String>> {
             ops_stored: HashSet::new(),
             ops: vec![],
             text_from: None,
+            range: None,
+            range_whole: false,
+            check_ty: t.stored,
         };
         let mut funcs: Vec<Func> = vec![];
         let mut consts: Vec<Const> = vec![];
@@ -963,6 +1084,10 @@ pub fn lower(m: &mut Module) -> R<HashSet<String>> {
                         return Err(format!("{name} has two checks"));
                     }
                     info.has_check = true;
+                    info.check_ty = f.params[0].ty;
+                    let (range, whole) = check_range(&f);
+                    info.range = range;
+                    info.range_whole = whole;
                     // `T.check(x)`: the value, after a test that traps when the check fails
                     funcs.push(Func {
                         export: None,
@@ -1208,6 +1333,8 @@ pub fn lower(m: &mut Module) -> R<HashSet<String>> {
         return Err(m);
     }
     m.items = out;
+    let mut members = members;
+    members.extend(l.tries);
     Ok(members)
 }
 
@@ -1223,4 +1350,705 @@ pub fn inline_members(m: &mut Module, names: &HashSet<String>) -> R<()> {
     m.items
         .retain(|i| !matches!(i, Item::Func(f) if names.contains(&f.name)));
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Proving a plain number is a value of a type
+//
+// `Lane l = x & 63;` needs no `Lane.check`: x & 63 is always 0 to 63, and every one of those passes Lane's check.
+// Each number gets a range it must be in (a span): from literals, masks, %, shifts, byte loads, what a local was
+// last given, and the if-guards and early returns around it. When every value in the span passes the check, the
+// number is taken as it is, with no test when it runs.
+//
+// A check made of comparisons with literals (`v >= 0 && v <= 64`, as Range, Enum and Bits write) says its range
+// outright. Any other check is tried on every value of the span while compiling, up to TRY_LIMIT of them.
+
+/// The values a number can have, both ends included.
+type Span = (i128, i128);
+
+/// The most values a check is tried on while compiling.
+const TRY_LIMIT: i128 = 1 << 16;
+
+/// How wide a number is and whether it is signed: what its span must stay within (beyond that it wraps, and the
+/// span says nothing).
+#[derive(Clone, Copy)]
+struct Width {
+    bits: u32,
+    signed: bool,
+}
+
+impl Width {
+    fn of(t: Ty) -> Option<Width> {
+        Some(match t {
+            Ty::Bool | Ty::Int => Width {
+                bits: 32,
+                signed: true,
+            },
+            Ty::UInt => Width {
+                bits: 32,
+                signed: false,
+            },
+            Ty::Long => Width {
+                bits: 64,
+                signed: true,
+            },
+            Ty::ULong => Width {
+                bits: 64,
+                signed: false,
+            },
+            _ => return None,
+        })
+    }
+
+    fn range(self) -> Span {
+        if self.signed {
+            (-(1i128 << (self.bits - 1)), (1i128 << (self.bits - 1)) - 1)
+        } else {
+            (0, (1i128 << self.bits) - 1)
+        }
+    }
+
+    /// `s`, if it stays within this width.
+    fn fit(self, s: Span) -> Option<Span> {
+        let r = self.range();
+        (s.0 >= r.0 && s.1 <= r.1).then_some(s)
+    }
+}
+
+fn meet(a: Span, b: Span) -> Span {
+    (a.0.max(b.0), a.1.min(b.1))
+}
+
+fn show_span(s: Span) -> String {
+    if s.0 == s.1 {
+        format!("{}", s.0)
+    } else {
+        format!("from {} to {}", s.0, s.1)
+    }
+}
+
+/// The block always ends by leaving: a return, a branch out, or a trap.
+fn exits(b: &Block) -> bool {
+    b.tail.is_none()
+        && matches!(
+            b.stmts
+                .iter()
+                .rev()
+                .find(|s| !matches!(s, Stmt::Comment(_))),
+            Some(
+                Stmt::Return(_)
+                    | Stmt::Br(..)
+                    | Stmt::BrTable(..)
+                    | Stmt::Break(_)
+                    | Stmt::Continue(_)
+                    | Stmt::Unreachable
+            )
+        )
+}
+
+/// The names given a new value anywhere in a block: assigned, or declared again.
+fn assigned_in(b: &Block) -> HashSet<String> {
+    let mut out = HashSet::new();
+    crate::comptime::each_node(b, &mut |node| note_assigned(node, &mut out));
+    out
+}
+
+fn assigned_in_expr(e: &Expr) -> HashSet<String> {
+    let mut out = HashSet::new();
+    crate::comptime::each_expr_node(e, &mut |node| note_assigned(node, &mut out));
+    out
+}
+
+fn note_assigned(node: crate::comptime::Node, out: &mut HashSet<String>) {
+    use crate::comptime::Node;
+    match node {
+        Node::Stmt(Stmt::Assign(n, _)) | Node::Expr(Expr::Tee(n, _)) => {
+            out.insert(n.clone());
+        }
+        Node::Stmt(Stmt::Local(l)) => {
+            out.insert(l.name.clone());
+        }
+        Node::Stmt(Stmt::Let(ns, _)) => out.extend(ns.iter().cloned()),
+        Node::Expr(
+            Expr::If { params, .. } | Expr::Block { params, .. } | Expr::Loop { params, .. },
+        ) => out.extend(params.iter().map(|p| p.name.clone())),
+        _ => {}
+    }
+}
+
+fn forget(facts: &mut HashMap<String, Span>, names: &HashSet<String>) {
+    facts.retain(|n, _| !names.contains(n));
+}
+
+/// The range a check's comparisons allow, and whether they are all it tests. `v >= 0 && v <= 64` is 0 to 64,
+/// whole; `v >= 0 && v % 4 == 0` is 0 and up, not whole (the rest is tried value by value).
+fn check_range(f: &Func) -> (Option<Span>, bool) {
+    let Some(w) = Width::of(f.params[0].ty) else {
+        return (None, false);
+    };
+    let Some(tail) = &f.body.tail else {
+        return (None, false);
+    };
+    let mut range = w.range();
+    let mut whole = f.body.stmts.is_empty() && f.locals.is_empty();
+    let p = &f.params[0].name;
+    let mut parts = vec![&**tail];
+    while let Some(e) = parts.pop() {
+        match e {
+            Expr::Binary(BinOp::AndAlso, a, b) => {
+                parts.push(a);
+                parts.push(b);
+            }
+            Expr::Lit(LitVal::Int(1), Some(Ty::Bool)) => {}
+            Expr::Binary(op, a, b) => {
+                let (op, c) = match (&**a, &**b) {
+                    (Expr::Var(n), c) if n == p => (*op, c),
+                    (c, Expr::Var(n)) if n == p => (flip(*op), c),
+                    _ => {
+                        whole = false;
+                        continue;
+                    }
+                };
+                let Some((c, c2)) = literal_span(c, w) else {
+                    whole = false;
+                    continue;
+                };
+                if c != c2 {
+                    whole = false;
+                    continue;
+                }
+                match op {
+                    BinOp::Lt => range.1 = range.1.min(c - 1),
+                    BinOp::Le => range.1 = range.1.min(c),
+                    BinOp::Gt => range.0 = range.0.max(c + 1),
+                    BinOp::Ge => range.0 = range.0.max(c),
+                    BinOp::Eq => range = meet(range, (c, c)),
+                    _ => whole = false,
+                }
+            }
+            Expr::Op { name, args, .. }
+                if matches!(
+                    name.as_str(),
+                    "i32.lt_u" | "i32.le_u" | "i64.lt_u" | "i64.le_u"
+                ) && matches!(&args[0], Expr::Var(n) if n == p) =>
+            {
+                match literal_span(&args[1], w) {
+                    Some((c, c2)) if c == c2 && c >= 0 => {
+                        let top = if name.ends_with("lt_u") { c - 1 } else { c };
+                        range = meet(range, (0, top));
+                    }
+                    _ => whole = false,
+                }
+            }
+            _ => whole = false,
+        }
+    }
+    (Some(range), whole)
+}
+
+/// `a op b` written the other way round: `c < v` is `v > c`.
+fn flip(op: BinOp) -> BinOp {
+    match op {
+        BinOp::Lt => BinOp::Gt,
+        BinOp::Le => BinOp::Ge,
+        BinOp::Gt => BinOp::Lt,
+        BinOp::Ge => BinOp::Le,
+        o => o,
+    }
+}
+
+/// The negation of a comparison: !(x < c) is x >= c.
+fn negate(op: BinOp) -> Option<BinOp> {
+    Some(match op {
+        BinOp::Lt => BinOp::Ge,
+        BinOp::Le => BinOp::Gt,
+        BinOp::Gt => BinOp::Le,
+        BinOp::Ge => BinOp::Lt,
+        BinOp::Eq => BinOp::Ne,
+        BinOp::Ne => BinOp::Eq,
+        _ => return None,
+    })
+}
+
+/// The span of arithmetic on literals alone.
+fn literal_span(e: &Expr, w: Width) -> Option<Span> {
+    let facts = HashMap::new();
+    let env = HashMap::new();
+    let types = HashMap::new();
+    let sigs = HashMap::new();
+    Known {
+        facts: &facts,
+        env: &env,
+        types: &types,
+        sigs: &sigs,
+    }
+    .span(e, w)
+}
+
+/// What `span` reads: the facts and types of locals, and the types defined in source.
+struct Known<'a> {
+    facts: &'a HashMap<String, Span>,
+    env: &'a HashMap<String, Ty>,
+    types: &'a HashMap<&'static str, Info>,
+    sigs: &'a HashMap<String, Sig>,
+}
+
+impl Known<'_> {
+    /// The type of a plain expression, where it can be seen without working it all out.
+    fn ty_of(&self, e: &Expr) -> Option<Ty> {
+        let t = match e {
+            Expr::Lit(LitVal::Int(_), t) => t.unwrap_or(Ty::Int),
+            Expr::Var(n) => *self.env.get(n)?,
+            Expr::Cast(_, t) => *t,
+            Expr::Unary(UnOp::Not, _) => Ty::Bool,
+            Expr::Unary(_, a) | Expr::Tee(_, a) => self.ty_of(a)?,
+            Expr::Binary(op, a, b) => match op {
+                BinOp::Eq
+                | BinOp::Ne
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+                | BinOp::AndAlso
+                | BinOp::OrElse => Ty::Bool,
+                _ => self.ty_of(a).or_else(|| self.ty_of(b))?,
+            },
+            Expr::Op { name, .. } => match name.split_once('.')?.0 {
+                "i32" => Ty::Int,
+                "i64" => Ty::Long,
+                _ => return None,
+            },
+            Expr::Call(n, _) => match self.sigs.get(n)?.results.as_slice() {
+                [t] => *t,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(match t {
+            Ty::User(n) => self.types.get(n)?.stored,
+            t => t,
+        })
+    }
+
+    /// The values `e` can have, worked out as a number of width `w`; None: anything.
+    fn span(&self, e: &Expr, w: Width) -> Option<Span> {
+        let two = |a: &Expr, b: &Expr| (self.span(a, w), self.span(b, w));
+        let s = match e {
+            Expr::Lit(LitVal::Int(v), _) => (*v, *v),
+            Expr::Var(n) => match self.env.get(n)? {
+                Ty::User(t) => self.types.get(t)?.range?,
+                Ty::Bool => (0, 1),
+                t => {
+                    let r = Width::of(*t)?.range();
+                    self.facts.get(n).map_or(r, |f| meet(*f, r))
+                }
+            },
+            Expr::Tee(_, x) => self.span(x, w)?,
+            Expr::Unary(UnOp::Not, _) => (0, 1),
+            Expr::Unary(UnOp::Neg, x) => {
+                let a = self.span(x, w)?;
+                (-a.1, -a.0)
+            }
+            Expr::Cast(x, t) => {
+                let from = Width::of(self.ty_of(x)?)?;
+                let a = self.span(x, from)?;
+                // a long made an int keeps its value only when it fits; an int made a uint only when not negative
+                Width::of(*t)?.fit(a)?
+            }
+            Expr::Binary(op, a, b) => match op {
+                BinOp::Eq
+                | BinOp::Ne
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+                | BinOp::AndAlso
+                | BinOp::OrElse => (0, 1),
+                BinOp::Add => {
+                    let (a, b) = two(a, b);
+                    let (a, b) = (a?, b?);
+                    (a.0 + b.0, a.1 + b.1)
+                }
+                BinOp::Sub => {
+                    let (a, b) = two(a, b);
+                    let (a, b) = (a?, b?);
+                    (a.0 - b.1, a.1 - b.0)
+                }
+                BinOp::Mul => {
+                    let (a, b) = two(a, b);
+                    let (a, b) = (a?, b?);
+                    let c = [a.0 * b.0, a.0 * b.1, a.1 * b.0, a.1 * b.1];
+                    (*c.iter().min().unwrap(), *c.iter().max().unwrap())
+                }
+                BinOp::And => match two(a, b) {
+                    (Some(a), Some(b)) if a.0 >= 0 && b.0 >= 0 => (0, a.1.min(b.1)),
+                    (Some(a), _) if a.0 >= 0 => (0, a.1),
+                    (_, Some(b)) if b.0 >= 0 => (0, b.1),
+                    _ => return None,
+                },
+                BinOp::Or | BinOp::Xor => match two(a, b) {
+                    (Some(a), Some(b)) if a.0 >= 0 && b.0 >= 0 => {
+                        let top = ((a.1.max(b.1) + 1) as u128).next_power_of_two() as i128 - 1;
+                        (0, top)
+                    }
+                    _ => return None,
+                },
+                BinOp::Rem => {
+                    let (a, b) = two(a, b);
+                    let b = b?;
+                    if b.0 <= 0 {
+                        return None;
+                    }
+                    let m = b.1 - 1;
+                    match a {
+                        Some(a) if a.0 >= 0 => (0, a.1.min(m)),
+                        _ if !w.signed => (0, m),
+                        _ => (-m, m),
+                    }
+                }
+                BinOp::Div => {
+                    let (a, b) = two(a, b);
+                    let (a, b) = (a?, b?);
+                    if b.0 <= 0 {
+                        return None;
+                    }
+                    let c = [a.0 / b.0, a.0 / b.1, a.1 / b.0, a.1 / b.1];
+                    (*c.iter().min().unwrap(), *c.iter().max().unwrap())
+                }
+                BinOp::Shl | BinOp::Shr => {
+                    let (a, k) = two(a, b);
+                    let (a, k) = (a?, k?);
+                    if k.0 != k.1 || k.0 < 0 || k.0 >= w.bits as i128 {
+                        return None;
+                    }
+                    let k = k.0 as u32;
+                    if *op == BinOp::Shl {
+                        (a.0 << k, a.1 << k)
+                    } else {
+                        (a.0 >> k, a.1 >> k)
+                    }
+                }
+            },
+            Expr::Op { name, args, .. } => {
+                let (pre, op) = name.split_once('.')?;
+                let bits: u32 = match pre {
+                    "i32" => 32,
+                    "i64" => 64,
+                    _ => return None,
+                };
+                match op {
+                    "load8_u" => (0, 255),
+                    "load8_s" => (-128, 127),
+                    "load16_u" => (0, 65535),
+                    "load16_s" => (-32768, 32767),
+                    "load32_u" => (0, (1 << 32) - 1),
+                    "load32_s" => (-(1 << 31), (1 << 31) - 1),
+                    "clz" | "ctz" | "popcnt" => (0, bits as i128),
+                    "eqz" | "eq" | "ne" | "lt_s" | "lt_u" | "le_s" | "le_u" | "gt_s" | "gt_u"
+                    | "ge_s" | "ge_u" => (0, 1),
+                    "and" => self.span(
+                        &Expr::Binary(
+                            BinOp::And,
+                            Box::new(args[0].clone()),
+                            Box::new(args[1].clone()),
+                        ),
+                        w,
+                    )?,
+                    "rem_u" => {
+                        let b = self.span(&args[1], w)?;
+                        if b.0 <= 0 {
+                            return None;
+                        }
+                        match self.span(&args[0], w) {
+                            Some(a) if a.0 >= 0 => (0, a.1.min(b.1 - 1)),
+                            _ => (0, b.1 - 1),
+                        }
+                    }
+                    "shr_u" => {
+                        let k = self.span(&args[1], w)?;
+                        if k.0 != k.1 || k.0 <= 0 || k.0 >= bits as i128 {
+                            return None;
+                        }
+                        let k = k.0 as u32;
+                        match self.span(&args[0], w) {
+                            Some(a) if a.0 >= 0 => (a.0 >> k, a.1 >> k),
+                            _ => (0, ((1i128 << bits) - 1) >> k),
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            Expr::If {
+                then,
+                els: Some(els),
+                params,
+                ..
+            } if params.is_empty() => {
+                let a = self.span(then.tail.as_deref()?, w)?;
+                let b = self.span(els.tail.as_deref()?, w)?;
+                (a.0.min(b.0), a.1.max(b.1))
+            }
+            _ => return None,
+        };
+        w.fit(s)
+    }
+}
+
+impl Lower {
+    fn known<'a>(&'a self, env: &'a HashMap<String, Ty>) -> Known<'a> {
+        Known {
+            facts: &self.facts,
+            env,
+            types: &self.types,
+            sigs: &self.sigs,
+        }
+    }
+
+    /// After `n = e`: n holds what e can hold.
+    fn remember(&mut self, n: &str, e: &Expr, env: &HashMap<String, Ty>) {
+        let span = env
+            .get(n)
+            .and_then(|t| Width::of(*t))
+            .and_then(|w| self.known(env).span(e, w));
+        if let Some((_, bound, up)) = self.assume.iter().rev().find(|a| a.0 == n) {
+            let kept = span.is_some_and(|s| if *up { s.0 >= *bound } else { s.1 <= *bound });
+            if !kept {
+                self.broken.insert(n.to_string());
+            }
+        }
+        match span {
+            Some(s) => self.facts.insert(n.to_string(), s),
+            None => self.facts.remove(n),
+        };
+    }
+
+    /// What holds when `cond` came out `holds`: `x >= 0 && x <= 64` true, or `x < 0 || x > 64` false, says x is
+    /// 0 to 64. Only comparisons of a local with something whose span is known count.
+    fn learn(&mut self, cond: &Expr, holds: bool, env: &HashMap<String, Ty>) {
+        match cond {
+            Expr::Unary(UnOp::Not, x) => self.learn(x, !holds, env),
+            Expr::Binary(BinOp::AndAlso, a, b) if holds => {
+                self.learn(a, true, env);
+                self.learn(b, true, env);
+            }
+            Expr::Binary(BinOp::OrElse, a, b) if !holds => {
+                self.learn(a, false, env);
+                self.learn(b, false, env);
+            }
+            Expr::Binary(op, a, b) => {
+                let Some(op) = (if holds { Some(*op) } else { negate(*op) }) else {
+                    return;
+                };
+                if let Expr::Var(n) = &**a {
+                    self.narrow(n, op, b, env);
+                }
+                if let Expr::Var(n) = &**b {
+                    self.narrow(n, flip(op), a, env);
+                }
+            }
+            // `i32.lt_u(x, 65)`: x is 0 to 64, since a negative x is a large unsigned one
+            Expr::Op { name, args, .. }
+                if holds
+                    && matches!(
+                        name.as_str(),
+                        "i32.lt_u" | "i32.le_u" | "i64.lt_u" | "i64.le_u"
+                    ) =>
+            {
+                if let Expr::Var(n) = &args[0]
+                    && let Some(w) = env.get(n).and_then(|t| Width::of(*t))
+                    && let Some(c) = self.known(env).span(&args[1], w)
+                    && c.0 >= 0
+                {
+                    let top = if name.ends_with("lt_u") { c.1 - 1 } else { c.1 };
+                    let r = self.facts.get(n).copied().unwrap_or(w.range());
+                    self.facts.insert(n.clone(), meet(r, (0, top)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `n op e` holds: narrow what n can be.
+    fn narrow(&mut self, n: &str, op: BinOp, e: &Expr, env: &HashMap<String, Ty>) {
+        let Some(w) = env.get(n).and_then(|t| Width::of(*t)) else {
+            return;
+        };
+        let Some(c) = self.known(env).span(e, w) else {
+            return;
+        };
+        let r = self.facts.get(n).copied().unwrap_or(w.range());
+        let r = match op {
+            BinOp::Lt => meet(r, (r.0, c.1 - 1)),
+            BinOp::Le => meet(r, (r.0, c.1)),
+            BinOp::Gt => meet(r, (c.0 + 1, r.1)),
+            BinOp::Ge => meet(r, (c.0, r.1)),
+            BinOp::Eq => meet(r, c),
+            _ => return,
+        };
+        self.facts.insert(n.to_string(), r);
+    }
+
+    /// A plain number where a `t` is expected: taken when every value it can have passes t's check (see the top
+    /// of this section), else an error saying how to make one.
+    fn prove(&mut self, e: &mut Expr, t: &'static str, env: &HashMap<String, Ty>) -> R<()> {
+        let text = crate::print::expr_text(e);
+        let info = &self.types[t];
+        let how = format!(
+            "write {t}.check(x), which traps when x is not one, or {t}.unchecked(x), which trusts you"
+        );
+        if !info.has_check {
+            return self.err(format!(
+                "`{text}` is a plain number, where a {t} is expected: {how}"
+            ));
+        }
+        let (range, whole, check_ty) = (info.range, info.range_whole, info.check_ty);
+        let Some(w) = Width::of(check_ty) else {
+            return self.err(format!(
+                "`{text}` is a plain number, where a {t} is expected: {how}"
+            ));
+        };
+        let Some(span) = self.known(env).span(e, w) else {
+            return self.err(format!(
+                "`{text}` is a plain number, where a {t} is expected, and what values it has is not known here: {how}"
+            ));
+        };
+        if let Some(r) = range
+            && (span.0 < r.0 || span.1 > r.1)
+        {
+            return self.err(format!(
+                "`{text}` can be any number {}, and a {t} is {}{}: {how}",
+                show_span(span),
+                if whole { "" } else { "within " },
+                show_span(r)
+            ));
+        }
+        if whole {
+            return Ok(());
+        }
+        let count = span.1 - span.0 + 1;
+        if count > TRY_LIMIT {
+            return self.err(format!(
+                "`{text}` can be any number {}: too many values to try {t}'s check on while compiling \
+                 (at most {TRY_LIMIT}); {how}",
+                show_span(span)
+            ));
+        }
+        // Try the check on each value, while compiling: a function that does, and a const whose check calls it.
+        let k = self.count;
+        self.count += 1;
+        let fname = format!("{t}:try{k}");
+        let ty = check_ty;
+        let lit = |v: i128| Expr::Lit(LitVal::Int(v), Some(ty));
+        let var = |n: &str| Expr::Var(n.to_string());
+        let bin = |op, a: Expr, b: Expr| Expr::Binary(op, Box::new(a), Box::new(b));
+        let try_all = Func {
+            export: None,
+            name: fname.clone(),
+            ty: None,
+            params: vec![],
+            results: vec![Ty::Bool],
+            locals: vec![
+                Local {
+                    ty,
+                    name: "v".into(),
+                    init: Some(lit(span.0)),
+                },
+                Local {
+                    ty: Ty::Int,
+                    name: "left".into(),
+                    init: Some(Expr::Lit(LitVal::Int(count), None)),
+                },
+            ],
+            body: Block {
+                stmts: vec![Stmt::While {
+                    label: None,
+                    cond: bin(BinOp::Gt, var("left"), Expr::Lit(LitVal::Int(0), None)),
+                    body: Block {
+                        stmts: vec![
+                            Stmt::Expr(Expr::If {
+                                label: None,
+                                params: vec![],
+                                cond: Box::new(Expr::Unary(
+                                    UnOp::Not,
+                                    Box::new(Expr::Call(format!("{t}:check"), vec![var("v")])),
+                                )),
+                                results: None,
+                                ty: None,
+                                then: Block {
+                                    stmts: vec![Stmt::Return(Some(Expr::Lit(
+                                        LitVal::Int(0),
+                                        Some(Ty::Bool),
+                                    )))],
+                                    tail: None,
+                                },
+                                els: None,
+                            }),
+                            Stmt::Assign("v".into(), bin(BinOp::Add, var("v"), lit(1))),
+                            Stmt::Assign(
+                                "left".into(),
+                                bin(BinOp::Sub, var("left"), Expr::Lit(LitVal::Int(1), None)),
+                            ),
+                        ],
+                        tail: None,
+                    },
+                }],
+                tail: Some(Box::new(Expr::Lit(LitVal::Int(1), Some(Ty::Bool)))),
+            },
+        };
+        let name = format!("lit:{t}:{k}");
+        let message = format!(
+            "{}`{text}` can be any number {}, and not all of those are {t}s: {how}",
+            match self.func.as_str() {
+                "" => String::new(),
+                "build" => "in a build block: ".to_string(),
+                f => format!("in fn {f}: "),
+            },
+            show_span(span)
+        );
+        self.made.push(Item::Func(try_all));
+        self.made.push(Item::Const(Const {
+            name: name.clone(),
+            ty: Ty::Bool,
+            value: Expr::Call(fname.clone(), vec![]),
+            check: Some((Expr::Var(name), articles(message))),
+        }));
+        self.tries.push(fname);
+        Ok(())
+    }
+}
+
+/// Whether a loop's changes to `n` look like counting up (`n = n + 1`, Some(true)) or down (`n = n - 1`,
+/// Some(false)), and so which bound from before the loop to try keeping. Any assignment can stay; whether each
+/// keeps the bound (and cannot overflow) is checked as the body is walked (see `remember`). None: n is also
+/// changed some other way, such as `(n := e)`.
+fn counter(body: &Block, cond: &Expr, n: &str) -> Option<bool> {
+    if assigned_in_expr(cond).contains(n) {
+        return None;
+    }
+    let (mut downs, mut assigns, mut other) = (0, 0, 0);
+    crate::comptime::each_node(body, &mut |node| {
+        use crate::comptime::Node;
+        match node {
+            Node::Stmt(Stmt::Assign(m, e)) if m == n => {
+                assigns += 1;
+                if matches!(e, Expr::Binary(BinOp::Sub, a, _) if matches!(&**a, Expr::Var(v) if v == n))
+                {
+                    downs += 1;
+                }
+            }
+            node => {
+                let mut one = HashSet::new();
+                note_assigned(node, &mut one);
+                if one.contains(n) {
+                    other += 1;
+                }
+            }
+        }
+    });
+    match (assigns, downs, other) {
+        (0, _, _) | (_, _, 1..) => None,
+        (a, d, _) if d == a => Some(false),
+        (_, 0, _) => Some(true),
+        _ => None,
+    }
 }
