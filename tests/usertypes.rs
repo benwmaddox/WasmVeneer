@@ -364,3 +364,74 @@ fn strings_without_from_text() {
     .unwrap_err();
     assert!(e.contains("declare a memory"), "{e}");
 }
+
+/// The text methods: is, starts, ends (each also _any_case) and byte.
+#[test]
+fn text_methods() {
+    let src = r#"export memory 1;
+
+// A month, 1 to 12, written as its name: "Mar" or "March", in any case.
+type Month {
+  stored uint8;
+  check(int v) : bool { v >= 1 && v <= 12 }
+  from(text s) : int {
+    if s.is_any_case("Jan") || s.is_any_case("January") { return 1; }
+    if s.is_any_case("Feb") || s.is_any_case("February") { return 2; }
+    if s.is_any_case("Mar") || s.is_any_case("March") { return 3; }
+    if s.is_any_case("Apr") || s.is_any_case("April") { return 4; }
+    if s.is_any_case("May") { return 5; }
+    if s.is_any_case("Jun") || s.is_any_case("June") { return 6; }
+    if s.is_any_case("Jul") || s.is_any_case("July") { return 7; }
+    if s.is_any_case("Aug") || s.is_any_case("August") { return 8; }
+    if s.is_any_case("Sep") || s.is_any_case("September") { return 9; }
+    if s.is_any_case("Oct") || s.is_any_case("October") { return 10; }
+    if s.is_any_case("Nov") || s.is_any_case("November") { return 11; }
+    if s.is_any_case("Dec") || s.is_any_case("December") { return 12; }
+    0
+  }
+}
+
+type Ext {
+  stored int;
+  check(int v) : bool { v > 0 }
+  from(text s) : int {
+    if s.ends(".png") { return 1; }
+    if s.starts("img_") && s.byte(4) == "7" { return 2; }
+    if s.starts("Sept") { return 3; }
+    0
+  }
+}
+
+export fn t(int unused) : int {
+  Month a = "march";
+  Month b = "SEPTEMBER";
+  Month c = "May";
+  Ext x = "cat.png";
+  Ext y = "img_7";
+  Ext z = "September";
+  (a as int) * 10000 + (b as int) * 100 + (c as int) + (x as int) * 1000000 + (y as int) * 10000000 + (z as int) * 100000000
+}
+"#;
+    let wasm = compile_source(src, Mode::Optimize).unwrap();
+    assert_eq!(run_i32(&wasm, "t", 0), Ok(321030905));
+    let wat = wasmveneer::to_wat(&wasm).unwrap();
+    assert!(!wat.contains("i64.load"), "{wat}");
+    for (from, bad) in [
+        ("Month c = \"May\"", "\"Marc\""),
+        ("Month c = \"May\"", "\"Septembe\""),
+        ("Month c = \"May\"", "\"\""),
+        ("Month c = \"May\"", "\"[an\""),
+        ("Ext x = \"cat.png\"", "\"png\""),
+        ("Ext x = \"cat.png\"", "\"img_8\""),
+    ] {
+        let to = format!("{} = {bad}", from.split(" = ").next().unwrap());
+        let e = compile_source(&src.replace(from, &to), Mode::Optimize).unwrap_err();
+        assert!(e.contains(&format!("{bad} is not a")), "{e}");
+    }
+    let e = compile_source(
+        &src.replace("s.ends(\".png\")", "s.has(\".png\")"),
+        Mode::Optimize,
+    )
+    .unwrap_err();
+    assert!(e.contains("text has no method has"), "{e}");
+}

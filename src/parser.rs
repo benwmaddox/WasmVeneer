@@ -17,6 +17,7 @@ pub fn parse(src: &str) -> Result<Module, String> {
         templates: HashMap::new(),
         used: vec![],
         stored_here: None,
+        text_param: None,
     };
     p.module()
 }
@@ -39,6 +40,8 @@ struct Parser {
     used: Vec<String>,
     /// Inside a type's body: its stored type, which the word `stored` names there.
     stored_here: Option<Ty>,
+    /// Inside a `from(text s)`: the param's name, whose methods `text_method` writes out.
+    text_param: Option<String>,
 }
 
 /// A type with parameters: what each parameter is, and the body's tokens, which an instance gets with the
@@ -532,7 +535,10 @@ impl Parser {
                 ) && k == "text"
                 {
                     self.text_param(&param)?;
-                    members.push(Member::From(self.func_rest(format!("{name}:fromtext"))?));
+                    self.text_param = Some(param);
+                    let f = self.func_rest(format!("{name}:fromtext"));
+                    self.text_param = None;
+                    members.push(Member::From(f?));
                 } else {
                     members.push(Member::From(self.func_rest(format!("{name}:from"))?));
                 }
@@ -646,6 +652,79 @@ impl Parser {
             i += 1;
         }
         Ok(())
+    }
+
+    /// A method of the text in a `from(text s)`, with `(` next. Each compares with a string written in the source,
+    /// so it is written out here from that string's bytes, eight at a time:
+    ///
+    /// - `s.is("March")`: the text is exactly this; `s.starts("Mar")`, `s.ends("ber")`: it starts or ends so
+    /// - `s.is_any_case("march")` (and `starts_any_case`, `ends_any_case`): the same, with a letter matching it in
+    ///   either case
+    /// - `s.byte(i)`: its byte at i (0 past its end, for up to 16 bytes)
+    fn text_method(&mut self, p: &str, method: &str) -> R<Expr> {
+        let at = Expr::Var(p.to_string());
+        let len = Expr::Var(format!("{p}__len"));
+        let bin = |op, a: Expr, b: Expr| Expr::Binary(op, Box::new(a), Box::new(b));
+        let int = |v: i128| Expr::Lit(LitVal::Int(v), None);
+        self.expect_punct("(")?;
+        if method == "byte" {
+            let i = self.expr()?;
+            self.expect_punct(")")?;
+            return Ok(Expr::Op {
+                name: "i32.load8_u".into(),
+                imms: vec![],
+                keys: vec![],
+                args: vec![bin(BinOp::Add, at, i)],
+            });
+        }
+        let (kind, any_case) = match method.strip_suffix("_any_case") {
+            Some(k) => (k, true),
+            None => (method, false),
+        };
+        if !["is", "starts", "ends"].contains(&kind) {
+            return self.err(format!(
+                "text has no method {method}: it has is, starts, ends (each also _any_case) and byte"
+            ));
+        }
+        let Tok::Str(want) = self.next() else {
+            return self.err(format!("{p}.{method} takes a string in quotes"));
+        };
+        self.expect_punct(")")?;
+        let n = want.len() as i128;
+        let (fits, base) = match kind {
+            "is" => (bin(BinOp::Eq, len.clone(), int(n)), at),
+            "starts" => (bin(BinOp::Ge, len.clone(), int(n)), at),
+            _ => (
+                bin(BinOp::Ge, len.clone(), int(n)),
+                bin(BinOp::Sub, bin(BinOp::Add, at, len), int(n)),
+            ),
+        };
+        let mut test = fits;
+        for (k, chunk) in want.chunks(8).enumerate() {
+            let (mut value, mut keep, mut fold) = (0u64, 0u64, 0u64);
+            for (i, &b) in chunk.iter().enumerate() {
+                let letter = any_case && b.is_ascii_alphabetic();
+                value |= (if letter { b.to_ascii_lowercase() } else { b } as u64) << (8 * i);
+                keep |= 0xff << (8 * i);
+                fold |= (if letter { 0x20 } else { 0 }) << (8 * i);
+            }
+            let long = |v: u64| Expr::Lit(LitVal::Int(v as i64 as i128), Some(Ty::Long));
+            // (16 zero bytes follow the text, so this eight-byte load stays in memory)
+            let mut load = Expr::Op {
+                name: "i64.load".into(),
+                imms: vec![],
+                keys: vec![],
+                args: vec![bin(BinOp::Add, base.clone(), int(8 * k as i128))],
+            };
+            if fold != 0 {
+                load = bin(BinOp::Or, load, long(fold));
+            }
+            if keep != u64::MAX {
+                load = bin(BinOp::And, load, long(keep));
+            }
+            test = bin(BinOp::AndAlso, test, bin(BinOp::Eq, load, long(value)));
+        }
+        Ok(test)
     }
 
     /// The tokens up to the `}` that closes the `{` just read, which is consumed; nested braces included.
@@ -2070,6 +2149,18 @@ impl Parser {
             let size: u32 = fields.iter().map(|f| f.size).sum();
             self.next();
             return Ok(Expr::Lit(LitVal::Int(size as i128), None));
+        }
+        // `s.is("March")` in a `from(text s)`
+        if let Tok::Ident(name) = self.peek().clone()
+            && let Some(p) = &self.text_param
+            && let Some((left, method)) = name.split_once('.')
+            && left == p
+            && matches!(self.peek_at(1), Tok::Punct("("))
+        {
+            let p = p.clone();
+            let method = method.to_string();
+            self.next();
+            return self.text_method(&p, &method);
         }
         // `Lane.MAX`, `Lane.check(x)`, `x.floor()`: a dotted name that is no instruction names a member of a type
         // defined in source (usertypes::lower works out which)
