@@ -1,6 +1,6 @@
 //! Random programs against the range proofs (usertypes.rs, "Proving a plain number is a value of a type").
 //!
-//! Each program has guards, assignments, early returns and loops, and one place where a plain expression is given
+//! Each program has guards, assignments, early returns, loops with breaks and continues, and one place where a plain expression is given
 //! to a Range type. The compiler is asked what range it claims there (by giving it a type nothing fits, whose
 //! error names the range), then the program is built with exactly that range and run on many inputs: every value
 //! that reaches that place must be inside the range, or the proof was wrong.
@@ -71,6 +71,8 @@ struct Gen {
     placed: bool,
     /// loop depth: i is the outer counter, j the inner
     loops: usize,
+    /// The loops around the statement being written: each one's counter and step, innermost last.
+    steps: Vec<(&'static str, usize)>,
 }
 
 impl Gen {
@@ -176,6 +178,17 @@ impl Gen {
     }
 
     fn stmt(&mut self, depth: usize) -> String {
+        // inside a loop: leave it, start its next turn (stepping its counter first, so every loop ends), or step
+        // a counter early; these test what the walk forgets when a turn ends some other way than at the bottom
+        if let Some(&(c, step)) = self.steps.last()
+            && self.rng.chance(25)
+        {
+            return match self.rng.below(3) {
+                0 => format!("if {} {{ break; }}", self.cond(2)),
+                1 => format!("if {} {{ {c} = {c} + {step}; continue; }}", self.cond(2)),
+                _ => format!("{c} = {c} + {};", 1 + self.rng.below(3)),
+            };
+        }
         let pick = self
             .rng
             .below(if depth > 0 && self.loops < 2 { 9 } else { 7 });
@@ -220,7 +233,9 @@ impl Gen {
                     String::new()
                 };
                 let n = 1 + self.rng.below(3);
+                self.steps.push((c, step));
                 let inner = self.stmts(n, depth - 1).join(" ");
+                self.steps.pop();
                 self.loops -= 1;
                 format!("{start} while {c} < {limit} {{ {inner} {c} = {c} + {step}; }}")
             }
@@ -230,6 +245,7 @@ impl Gen {
     fn program(&mut self) -> String {
         self.placed = false;
         self.loops = 0;
+        self.steps.clear();
         let n = 1 + self.rng.below(4);
         let mut body = self.stmts(n, 2);
         if !self.placed {
@@ -281,6 +297,7 @@ fn range_proofs_hold_on_random_programs() {
             rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1),
             placed: false,
             loops: 0,
+            steps: vec![],
         };
         let src = g.program();
         // a range nothing fits makes the compiler say what range it claims

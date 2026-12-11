@@ -19,6 +19,10 @@ How the model follows the Rust, rule by rule:
 
 Not modeled: `|`, `^`, `<<` and `/`, which the random-program test in tests/proof_fuzz.rs covers against the
 real code; and casts between widths, long, uint, loads, calls, tees and `let`, which only unit tests cover.
+Labeled blocks and `br` to one are not modeled either (the Rust forgets, at a block's end, everything learned
+inside it). `exit` stands for return and unreachable; `brk` and `cont` for break and continue of the loop
+around them. A check the Rust settles by trying every value (`T:try{k}`) rests on `span` being sound, proved
+here, and on that trial run.
 
 Check with: lean proofs/Ranges.lean (Lean 4, no Mathlib).
 -/
