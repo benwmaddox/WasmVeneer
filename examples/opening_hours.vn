@@ -1,0 +1,133 @@
+// Opening hours: is the shop open now, and how long until it opens?
+//
+// A shop's week is a table of opening and closing times, written as text ("9:00", "17:30") and checked while
+// compiling. The host asks questions with plain numbers (a weekday 0 to 6, minutes after midnight) or with text
+// it wrote into memory ("13:45"). The types below say what each number means; the compiler proves the plain
+// numbers fit them from the guards around them, so the wasm tests nothing at run time that the code does not.
+
+use "std/types";
+
+export memory 1;
+
+// "H:MM" or "HH:MM" at p, len bytes long, as minutes after midnight; -1 when it is not a time. It comes first
+// because Clock's `from` uses it while compiling, and that sees only what is above it.
+fn read_clock(int p, int len) : int {
+  if len < 4 || len > 5 { return -1; }
+  int colon = len - 3;
+  if i32.load8_u(p + colon) != 58 { return -1; }
+  int h = 0;
+  int i = 0;
+  while i < colon {
+    int d = i32.load8_u(p + i) - 48;
+    if d < 0 || d > 9 { return -1; }
+    h = h * 10 + d;
+    i = i + 1;
+  }
+  int tens = i32.load8_u(p + colon + 1) - 48;
+  int ones = i32.load8_u(p + colon + 2) - 48;
+  if tens < 0 || tens > 5 || ones < 0 || ones > 9 { return -1; }
+  int minutes = h * 60 + tens * 10 + ones;
+  if minutes > 1440 { return -1; }
+  minutes
+}
+
+// A time of day in minutes after midnight. 1440 is the midnight that ends the day, so a shop open "until
+// midnight" closes at "24:00". Written as text while compiling, by the same parser the host's text goes through.
+type Clock = Range(0, 1440, uint16) {
+  from(text s) : int { read_clock(s, s.len) }
+}
+
+// The days of the week, Monday first. Written as text while compiling: "Mon", "monday", "TUE".
+type Weekday = Enum(uint8, "Mon Tue Wed Thu Fri Sat Sun") {
+  from(text s) : int {
+    if s.starts_any_case("mon") { return 0; }
+    if s.starts_any_case("tue") { return 1; }
+    if s.starts_any_case("wed") { return 2; }
+    if s.starts_any_case("thu") { return 3; }
+    if s.starts_any_case("fri") { return 4; }
+    if s.starts_any_case("sat") { return 5; }
+    if s.starts_any_case("sun") { return 6; }
+    -1
+  }
+}
+
+// One day's hours, kept in memory at weekday * 4. A day that opens and closes at the same time is closed.
+record DayHours { Clock opens; Clock closes; }
+
+fn set_hours(Weekday day, Clock opens, Clock closes) {
+  int p = (day as int) * DayHours.size;
+  DayHours[p].opens = opens;
+  DayHours[p].closes = closes;
+}
+
+// The shop's week. Each string is turned into a Weekday or a Clock while compiling, and a mistake such as
+// "17:75" or "Thurs" is a compile error, not a wrong table.
+build {
+  set_hours("Mon", "9:00", "17:30");
+  set_hours("Tue", "9:00", "17:30");
+  set_hours("Wed", "9:00", "17:30");
+  set_hours("Thu", "9:00", "20:00");
+  set_hours("Fri", "9:00", "17:30");
+  set_hours("Sat", "10:00", "14:00");
+  set_hours("Sun", "0:00", "0:00");
+}
+
+fn open_on(Weekday day, Clock now) : bool {
+  int p = (day as int) * DayHours.size;
+  now >= DayHours[p].opens && now < DayHours[p].closes
+}
+
+// Minutes the shop is open on a day.
+fn minutes_open(Weekday day) : int {
+  int p = (day as int) * DayHours.size;
+  (DayHours[p].closes as int) - (DayHours[p].opens as int)
+}
+
+// 1 when the shop is open on weekday `day` (0 is Monday) at `minute` after midnight, else 0.
+export fn is_open(int day, int minute) : int {
+  if day < 0 || day > 6 || minute < 0 || minute >= 1440 { return 0; }
+  Weekday d = day;            // proved: the guard leaves 0 to 6
+  Clock now = minute;         // proved: 0 to 1439
+  open_on(d, now) as int
+}
+
+// The same, with the time as text the host wrote at p: "13:45". -1 when it is not a time.
+export fn is_open_at(int day, int p, int len) : int {
+  int t = read_clock(p, len);
+  if t < 0 { return -1; }
+  if day < 0 || day > 6 || t >= 1440 { return 0; }
+  Weekday d = day;
+  Clock now = t;              // proved: past the two guards, t is 0 to 1439
+  open_on(d, now) as int
+}
+
+// Minutes until the shop next opens (0 when it is open now), looking a week ahead; -1 when it never opens.
+export fn minutes_until_open(int day, int minute) : int {
+  if day < 0 || day > 6 || minute < 0 || minute >= 1440 { return -1; }
+  Clock now = minute;
+  if open_on(day, now) { return 0; }
+  int ahead = 0;
+  while ahead < 8 {
+    Weekday d = (day + ahead) % 7;          // proved: day is 0 to 6 and ahead 0 to 7, so the sum % 7 is 0 to 6
+    int p = (d as int) * DayHours.size;
+    int opens = DayHours[p].opens as int;
+    int closes = DayHours[p].closes as int;
+    // today counts only if it opens later than now
+    if opens < closes && (ahead > 0 || opens > minute) {
+      return ahead * 1440 + opens - minute;
+    }
+    ahead = ahead + 1;
+  }
+  -1
+}
+
+// Minutes open in the whole week.
+export fn minutes_per_week() : int {
+  int total = 0;
+  int day = 0;
+  while day < 7 {
+    total = total + minutes_open(day);   // proved: day starts at 0, only goes up, and is below 7 here
+    day = day + 1;
+  }
+  total
+}

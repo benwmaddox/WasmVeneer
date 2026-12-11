@@ -387,6 +387,10 @@ type Offset  = Distinct(int);                   // Offset + int is an Offset; Of
 
 `fast.vn` uses `Range` for its weekday and month numbers, and builds byte for byte the same.
 
+[examples/opening_hours.vn](examples/opening_hours.vn) puts these together: a shop's week written
+as text (`set_hours("Thu", "9:00", "20:00")`, checked while compiling), and functions the host
+calls with plain numbers or text that become a `Weekday` and a `Clock` with no test at run time.
+
 **Exceptions**: a tag lists the values a throw carries. `throw[oops](x)` throws, and
 `throw_ref(e)` throws an `exnref` again. A `try_table` is a block with catch clauses, written
 before its body; each jumps to an outer label with what it carries:
