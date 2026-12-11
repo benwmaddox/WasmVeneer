@@ -22,7 +22,9 @@ real code; and casts between widths, long, uint, loads, calls, tees and `let`, w
 Labeled blocks and `br` to one are not modeled either (the Rust forgets, at a block's end, everything learned
 inside it). `exit` stands for return and unreachable; `brk` and `cont` for break and continue of the loop
 around them. A check the Rust settles by trying every value (`T:try{k}`) rests on `span` being sound, proved
-here, and on that trial run.
+here, and on that trial run. Calls are not modeled: a call's span is the range its function's result declares
+(`fn f() : int(0 to 9)`), which holds because each function's body is held to it the same way a `check` place
+is, return by return; the random-program test covers this with the real compiler.
 
 Check with: lean proofs/Ranges.lean (Lean 4, no Mathlib).
 -/

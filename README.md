@@ -297,7 +297,8 @@ int n = (a + b) as int;      // back to a plain number, always with `as`
   compiling (or inside `T.check`), so no member is left as a function.
 - Inside its members a type is its stored value: they are how it is made.
 - Params, results, locals, consts and record fields can be of a type (a field is stored as the
-  type's stored word); globals and imports cannot yet. Build blocks follow the same rules.
+  type's stored word); globals and imports cannot yet. Build blocks follow the same rules. An
+  exported function tests its typed params when it starts (see Ranges in signatures, below).
 - `x.method()` works on any expression of a type: `(q * r).floor()`.
 
 A plain number is taken as a value of a type, with no test when it runs, when every value it can
@@ -320,14 +321,43 @@ write) gives its range outright; any other check is run on every value of the nu
 compiling, up to 65,536 of them. In a `while`, a local keeps the bound it had before the loop when
 no assignment in the body can take it past that bound, or overflow; each assignment is checked.
 
+**Ranges in signatures.** A function's params and its result can say what range a plain number is
+in, with `int(lo to hi)` (also `uint`, `long`, `ulong`):
+
+```
+fn digit(int p) : int(-1 to 9) {                 // every value it returns is checked against this
+  int d = i32.load8_u(p) - 48;
+  if d < 0 || d > 9 { return -1; }
+  d
+}
+fn day_name(int(0 to 6) day) : int { ... }       // every call is checked against this
+
+int a = digit(p);                                // the caller knows: -1 to 9
+if a < 0 { return -1; }
+int h = a * 10;                                  // 0 to 90
+```
+
+The value stays a plain number (every operator works on it), and the wasm is the same as with no
+range written. The body is held to its result's range at each `return`, its last expression and
+`br 'fn v`; a `br_if` or `br_table` out of the function with a value, or a tail call to a function
+that gives something else, is refused. Each call is held to the params' ranges, and so is any
+assignment to a param.
+
+A caller the compiler cannot see is not held to anything: the host, or a `call_indirect` or
+`call_ref`. So a function that is exported, in a table, or taken with `ref.func` tests each param of
+a type or with a range when it starts, and traps on a wrong one. `export fn pick(int(0 to 6) d)`
+begins with `if d < 0 || d > 6 { unreachable; }`, and `export fn f(Weekday d)` with Weekday's check.
+A function only this module calls has no such test: its callers were checked. An import's params
+and result have no range, since the host gives any number.
+
 These rules are checked two ways. [proofs/Ranges.lean](proofs/Ranges.lean) models them (the
 operators, what conditions teach, ifs, exits and loops, on wasm's 32-bit ints) and proves in Lean
 that a program they accept never reaches a type's place with a number outside its range: run
 `lean proofs/Ranges.lean` (Lean 4, no other libraries). [tests/proof_fuzz.rs](tests/proof_fuzz.rs)
 compiles random programs with the real compiler, runs each accepted one on edge and random inputs,
 and fails if a number ever lands outside the range the compiler claimed; it also covers `|`, `^`, `<<`
-and `/`, which the model leaves out. Casts, `long`, loads and calls are in neither yet; unit tests
-in tests/usertypes.rs cover them. `PROOF_FUZZ=50000 cargo test --release --test
+and `/`, which the model leaves out, and calls to a function whose result has a range. Casts,
+`long` and loads are in neither yet; unit tests in tests/usertypes.rs cover them. `PROOF_FUZZ=50000 cargo test --release --test
 proof_fuzz` runs more programs than the default 1,500.
 
 A type can also be written as text, with a `from(text s)` that works out the value while compiling:

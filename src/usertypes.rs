@@ -95,6 +95,8 @@ struct Lower {
     count: usize,
     /// the function being checked, for errors
     func: String,
+    /// its result, when that is of a type or has a range: what `br 'fn v` must give too
+    result: Option<Ty>,
 }
 
 fn user(t: Ty) -> Option<&'static str> {
@@ -106,9 +108,116 @@ fn user(t: Ty) -> Option<&'static str> {
 
 fn vt(t: Ty) -> Vt {
     match t {
+        // (a number with a range is a plain number wherever it is used: the range is only what it is known to be)
+        Ty::User(n) if ranged(n).is_some() => Vt::Plain,
         Ty::User(n) => Vt::User(n),
         _ => Vt::Plain,
     }
+}
+
+/// The test at the start of a function that callers the compiler cannot see may call: for each param of a type
+/// with a check, or with a range, `if !(valid) { unreachable; }`, so a wrong value traps there instead of
+/// going on as one that fits. (`wasmveneer report` lists each.)
+fn guard(f: &mut Func, types: &HashMap<&'static str, Info>) {
+    let mut tests = vec![];
+    for p in &f.params {
+        let Ty::User(t) = p.ty else { continue };
+        let v = || Expr::Var(p.name.clone());
+        let bad = match ranged(t) {
+            Some((base, (lo, hi))) => {
+                let lit = |n: i128| Expr::Lit(LitVal::Int(n), Some(base));
+                Expr::Binary(
+                    BinOp::OrElse,
+                    Box::new(Expr::Binary(BinOp::Lt, Box::new(v()), Box::new(lit(lo)))),
+                    Box::new(Expr::Binary(BinOp::Gt, Box::new(v()), Box::new(lit(hi)))),
+                )
+            }
+            None if types[t].has_check => Expr::Unary(
+                UnOp::Not,
+                Box::new(Expr::Call(format!("{t}:check"), vec![v()])),
+            ),
+            None => continue,
+        };
+        tests.push(Stmt::Expr(Expr::If {
+            label: None,
+            params: vec![],
+            cond: Box::new(bad),
+            results: None,
+            ty: None,
+            then: Block {
+                stmts: vec![Stmt::Unreachable],
+                tail: None,
+            },
+            els: None,
+        }));
+    }
+    if tests.is_empty() {
+        return;
+    }
+    // (the locals' values come after the test: they may read the params)
+    for l in &mut f.locals {
+        if let Some(e) = l.init.take() {
+            tests.push(Stmt::Assign(l.name.clone(), e));
+        }
+    }
+    f.body.stmts.splice(0..0, tests);
+}
+
+/// `int(0 to 6)`, as the parser names a number with a range: its number type and its ends.
+fn ranged(n: &str) -> Option<(Ty, Span)> {
+    let (base, rest) = n.split_once('(')?;
+    let (lo, hi) = rest.strip_suffix(')')?.split_once(" to ")?;
+    Some((Ty::from_name(base)?, (lo.parse().ok()?, hi.parse().ok()?)))
+}
+
+/// The functions that can be called with numbers no proof has seen: exported ones (the host passes anything), the
+/// start function, and those in a table or taken with `ref.func` (`call_indirect` and `call_ref` are not checked).
+fn reached_from_outside(m: &Module) -> HashMap<String, &'static str> {
+    let mut out: HashMap<String, &'static str> = HashMap::new();
+    for item in &m.items {
+        match item {
+            Item::Func(f) if f.export.is_some() => {
+                out.insert(
+                    f.name.clone(),
+                    "is exported, so the host can pass any number",
+                );
+            }
+            Item::Export(x) if x.kind == ExportKind::Func => {
+                out.insert(
+                    x.target.clone(),
+                    "is exported, so the host can pass any number",
+                );
+            }
+            Item::Start(f) => {
+                out.insert(f.clone(), "is the start function");
+            }
+            Item::Elem(Elem {
+                items: ElemItems::Funcs(fs),
+                ..
+            }) => {
+                for f in fs {
+                    out.entry(f.clone())
+                        .or_insert("is in a table, so a call_indirect can pass any number");
+                }
+            }
+            _ => {}
+        }
+        // `ref.func[f]` anywhere: in code, a table's or global's value, or an element list
+        let mut copy = item.clone();
+        crate::comptime::each_item_expr_mut(&mut copy, &mut |e| {
+            if let Expr::Op { name, imms, .. } = e
+                && name == "ref.func"
+            {
+                for i in imms.iter() {
+                    if let Imm::Word(w) = i {
+                        out.entry(w.clone())
+                            .or_insert("is taken with ref.func, so a call_ref can pass any number");
+                    }
+                }
+            }
+        });
+    }
+    out
 }
 
 /// `e as t` as source text, with parentheses only when `e` needs them.
@@ -119,7 +228,8 @@ fn articles(msg: String) -> String {
     while let Some(i) = rest.find(" a ") {
         out.push_str(&rest[..i]);
         let after = &rest[i + 3..];
-        if after.starts_with(['A', 'E', 'I', 'O', 'U']) {
+        // (and "an int(0 to 6)", a number with a range)
+        if after.starts_with(['A', 'E', 'I', 'O', 'U']) || after.starts_with("int(") {
             out.push_str(" an ");
         } else {
             out.push_str(" a ");
@@ -302,6 +412,13 @@ impl Lower {
     /// Makes `e`, of type `got`, fit where `want` is expected (None: anything). Gives the type it then has.
     fn fit(&mut self, e: &mut Expr, got: Vt, want: Option<Ty>, env: &HashMap<String, Ty>) -> R<Vt> {
         let Some(want) = want else { return Ok(got) };
+        if let Some(n) = user(want)
+            && ranged(n).is_some()
+        {
+            // a number with a range is still a plain number: it only has to be shown to be in its range
+            self.prove(e, n, env)?;
+            return Ok(Vt::Plain);
+        }
         match (got, user(want)) {
             (Vt::User(a), Some(b)) if a == b => Ok(got),
             (Vt::Lit, Some(b)) => {
@@ -342,7 +459,9 @@ impl Lower {
             && let Some(bytes) = crate::parser::text_bytes(n)
         {
             let quoted = format!("\"{}\"", String::from_utf8_lossy(&bytes));
-            if let Some(Ty::User(t)) = want {
+            if let Some(Ty::User(t)) = want
+                && ranged(t).is_none()
+            {
                 if self.info(t).text_from.is_some() {
                     self.literal_text(e, t, &bytes)?;
                     return Ok(Vt::User(t));
@@ -860,6 +979,10 @@ impl Lower {
                     None => self.plain(e, env)?,
                 }
             }
+            Stmt::Br(l, Some(e)) if l == "fn" && self.result.is_some() => {
+                // `br 'fn v` returns v
+                self.expr(e, env, self.result)?;
+            }
             Stmt::Br(_, Some(e)) | Stmt::BrIf(_, e) => self.plain(e, env)?,
             Stmt::BrTable(_, _, v, e) => {
                 if let Some(v) = v {
@@ -873,6 +996,48 @@ impl Lower {
     }
 
     /// Checks a function written outside any type, against the rules in the module comment.
+    /// A function whose result is of a type, or has a range, leaves by `return`, its last expression, or
+    /// `br 'fn v`, each of which is checked; the other ways to leave with a value are refused rather than trusted.
+    fn leaves_typed(&self, body: &Block, t: Ty, results: &[Ty]) -> R<()> {
+        let name = match t {
+            Ty::User(n) => n,
+            _ => unreachable!(),
+        };
+        let mut bad = None;
+        crate::comptime::each_node(body, &mut |node| {
+            let why = match node {
+                crate::comptime::Node::Expr(Expr::BrIf { label, .. }) if label == "fn" => Some(
+                    "`br_if 'fn v if c` leaves it with v unchecked: write `if c { return v; }`",
+                ),
+                crate::comptime::Node::Stmt(Stmt::BrTable(ls, d, Some(_), _))
+                    if d == "fn" || ls.iter().any(|l| l == "fn") =>
+                {
+                    Some(
+                        "a `br_table` to 'fn leaves it with a value unchecked: branch to a block, then return",
+                    )
+                }
+                crate::comptime::Node::Expr(Expr::Op { name, imms, .. })
+                    if name.starts_with("return_call") =>
+                {
+                    // (a tail call to a function that gives the same is fine: that function's result was checked)
+                    let same = name == "return_call"
+                        && imms.iter().any(|i| matches!(i, Imm::Word(w) if self.sigs.get(w).is_some_and(|s| s.results == results)));
+                    (!same).then_some(
+                        "a tail call leaves it with what the callee gives, unchecked: call it, then return the value",
+                    )
+                }
+                _ => None,
+            };
+            if bad.is_none() {
+                bad = why;
+            }
+        });
+        match bad {
+            Some(why) => self.err(format!("its result is a {name}: {why}")),
+            None => Ok(()),
+        }
+    }
+
     fn func(&mut self, f: &mut Func) -> R<()> {
         self.func = f.name.clone();
         self.facts.clear();
@@ -899,7 +1064,13 @@ impl Lower {
             [t] => Some(*t).filter(|t| user(*t).is_some()),
             _ => None,
         };
-        let got = self.block(&mut f.body, &mut env, want)?;
+        if let Some(t) = want {
+            self.leaves_typed(&f.body, t, &f.results)?;
+        }
+        self.result = want;
+        let got = self.block(&mut f.body, &mut env, want);
+        self.result = None;
+        let got = got?;
         if want.is_none()
             && let Vt::User(n) = got
             && f.body.tail.is_some()
@@ -1035,9 +1206,30 @@ fn erase_func(f: &mut Func, types: &HashMap<&'static str, Info>) {
 /// `T:check`, `T:from`, `T:op+`, `T:checked` and `T.method`, for `inline_members` to put in place once consts are
 /// worked out.
 pub fn lower(m: &mut Module) -> R<HashSet<String>> {
-    if !m.items.iter().any(|i| matches!(i, Item::UserType(_))) {
+    let typed = |f: &Func| {
+        f.params
+            .iter()
+            .map(|p| p.ty)
+            .chain(f.results.iter().copied())
+            .any(|t| user(t).is_some())
+    };
+    if !m.items.iter().any(|i| match i {
+        Item::UserType(_) => true,
+        Item::Func(f) => typed(f),
+        // (refused below: an import gives plain wasm values)
+        Item::Import(i) => i
+            .params
+            .iter()
+            .map(|p| p.ty)
+            .chain(i.results.iter().copied())
+            .any(|t| user(t).is_some()),
+        _ => false,
+    }) {
         return Ok(HashSet::new());
     }
+    // A param of a type, or with a range, is a promise every caller is held to. A caller the compiler cannot see
+    // (the host, a call_indirect) is not, so such a function tests those params when it starts (see `guard`).
+    let outside = reached_from_outside(m);
     let mut l = Lower {
         types: HashMap::new(),
         sigs: HashMap::new(),
@@ -1046,6 +1238,7 @@ pub fn lower(m: &mut Module) -> R<HashSet<String>> {
         made: vec![],
         count: 0,
         func: String::new(),
+        result: None,
         text_at: text_room(m),
         facts: HashMap::new(),
         tries: vec![],
@@ -1193,6 +1386,33 @@ pub fn lower(m: &mut Module) -> R<HashSet<String>> {
     }
     // (the signatures so far are the members': the functions written outside types come next)
     let members: HashSet<String> = l.sigs.keys().cloned().collect();
+    // Numbers with a range, `int(0 to 6)`: a type whose check is exactly that range, and nothing else.
+    for item in &items {
+        if let Item::Func(f) = item {
+            for t in f
+                .params
+                .iter()
+                .map(|p| p.ty)
+                .chain(f.results.iter().copied())
+            {
+                if let Ty::User(n) = t
+                    && let Some((base, r)) = ranged(n)
+                {
+                    l.types.entry(n).or_insert(Info {
+                        stored: base,
+                        has_check: true,
+                        froms: vec![],
+                        ops_stored: HashSet::new(),
+                        ops: vec![],
+                        text_from: None,
+                        range: Some(r),
+                        range_whole: true,
+                        check_ty: base,
+                    });
+                }
+            }
+        }
+    }
     // Signatures and the types of consts and globals, as written.
     for item in &items {
         match item {
@@ -1212,10 +1432,23 @@ pub fn lower(m: &mut Module) -> R<HashSet<String>> {
                     .chain(i.results.iter().copied())
                     .any(|t| user(t).is_some())
                 {
-                    return Err(format!(
-                        "import {}: an import takes and gives plain wasm values, not types defined here",
-                        i.name
-                    ));
+                    let ranges = i
+                        .params
+                        .iter()
+                        .map(|p| p.ty)
+                        .chain(i.results.iter().copied())
+                        .any(|t| matches!(t, Ty::User(n) if ranged(n).is_some()));
+                    return Err(if ranges {
+                        format!(
+                            "import {}: the host can give any number, so an import's params and result have no range",
+                            i.name
+                        )
+                    } else {
+                        format!(
+                            "import {}: an import takes and gives plain wasm values, not types defined here",
+                            i.name
+                        )
+                    });
                 }
             }
             Item::Global(g) => {
@@ -1243,7 +1476,12 @@ pub fn lower(m: &mut Module) -> R<HashSet<String>> {
     let mut out: Vec<Item> = vec![];
     for mut item in items {
         match &mut item {
-            Item::Func(f) if !members.contains(&f.name) => l.func(f)?,
+            Item::Func(f) if !members.contains(&f.name) => {
+                l.func(f)?;
+                if outside.contains_key(&f.name) {
+                    guard(f, &l.types);
+                }
+            }
             Item::Func(_) => {
                 // a member's body works on stored values: it is how the type is made
             }
@@ -1662,7 +1900,11 @@ impl Known<'_> {
             Expr::Lit(LitVal::Int(v), _) => (*v, *v),
             Expr::Var(n) => {
                 let s = match self.env.get(n)? {
-                    Ty::User(t) => self.types.get(t)?.range?,
+                    // (what is known of it here, within what its type allows)
+                    Ty::User(t) => {
+                        let r = self.types.get(t)?.range?;
+                        self.facts.get(n).map_or(r, |f| meet(*f, r))
+                    }
                     Ty::Bool => (0, 1),
                     t => {
                         let r = Width::of(*t)?.range();
@@ -1677,6 +1919,11 @@ impl Known<'_> {
                 s
             }
             Expr::Tee(_, x) => self.span(x, w)?,
+            // a function whose result is of a type, or has a range, gives only those values: its body was shown to
+            Expr::Call(n, _) => match self.sigs.get(n)?.results.as_slice() {
+                [Ty::User(t)] => self.types.get(t)?.range?,
+                _ => return None,
+            },
             Expr::Unary(UnOp::Not, _) => (0, 1),
             Expr::Unary(UnOp::Neg, x) => {
                 let a = self.span(x, w)?;
@@ -1927,9 +2174,15 @@ impl Lower {
     fn prove(&mut self, e: &mut Expr, t: &'static str, env: &HashMap<String, Ty>) -> R<()> {
         let text = crate::print::expr_text(e);
         let info = &self.types[t];
-        let how = format!(
-            "write {t}.check(x), which traps when x is not one, or {t}.unchecked(x), which trusts you"
-        );
+        let how = match ranged(t) {
+            Some((_, r)) => format!(
+                "test it first, with an `if` that leaves only {} to {} (returning or branching away otherwise)",
+                r.0, r.1
+            ),
+            None => format!(
+                "write {t}.check(x), which traps when x is not one, or {t}.unchecked(x), which trusts you"
+            ),
+        };
         if !info.has_check {
             return self.err(format!(
                 "`{text}` is a plain number, where a {t} is expected: {how}"
@@ -1949,6 +2202,21 @@ impl Lower {
         if let Some(r) = range
             && (span.0 < r.0 || span.1 > r.1)
         {
+            if ranged(t).is_some() {
+                return self.err(if span.0 != span.1 {
+                    format!(
+                        "`{text}` can be any number {}, and only {} to {} can be given here: test it first, with \
+                         an `if` that returns or branches away for the rest",
+                        show_span(span),
+                        r.0,
+                        r.1
+                    )
+                } else if text == span.0.to_string() {
+                    format!("{text} is outside {} to {}, the range given here", r.0, r.1)
+                } else {
+                    format!("`{text}` is {}, outside {} to {}, the range given here", span.0, r.0, r.1)
+                });
+            }
             return self.err(format!(
                 "`{text}` can be any number {}, and a {t} is {}{}: {how}",
                 show_span(span),

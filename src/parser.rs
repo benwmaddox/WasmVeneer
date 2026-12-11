@@ -18,6 +18,7 @@ pub fn parse(src: &str) -> Result<Module, String> {
         used: vec![],
         stored_here: None,
         text_param: None,
+        ranged_here: false,
     };
     p.module()
 }
@@ -42,6 +43,8 @@ struct Parser {
     stored_here: Option<Ty>,
     /// Inside a `from(text s)`: the param's name, whose methods `text_method` writes out.
     text_param: Option<String>,
+    /// Reading a function's params and result, where a number may carry a range: `int(0 to 6) day`.
+    ranged_here: bool,
 }
 
 /// A type with parameters: what each parameter is, and the body's tokens, which an instance gets with the
@@ -317,9 +320,83 @@ impl Parser {
                 for _ in 0..n {
                     self.next();
                 }
+                if matches!(t, Ty::Int | Ty::UInt | Ty::Long | Ty::ULong)
+                    && self.is_punct("(")
+                    && matches!(self.peek_at(1), Tok::Num { .. } | Tok::Punct("-"))
+                {
+                    if !self.ranged_here {
+                        return self.err(format!(
+                            "a range such as {}(0 to 6) can be written only on a function's params and result",
+                            t.name()
+                        ));
+                    }
+                    return self.range_ty(t);
+                }
                 Ok(t)
             }
             None => self.err(format!("expected a type, found {}", describe(self.peek()))),
+        }
+    }
+
+    /// `(lo to hi)` after a number type: a plain number known to be from lo to hi, both included. It is a
+    /// `Ty::User` named as written, which usertypes.rs checks and then replaces by the number type.
+    fn range_ty(&mut self, t: Ty) -> R<Ty> {
+        self.expect_punct("(")?;
+        let lo = self.range_end()?;
+        if !self.eat_kw("to") {
+            return self.err(format!(
+                "expected `to` between a range's ends, as in {}(0 to 6), found {}",
+                t.name(),
+                describe(self.peek())
+            ));
+        }
+        let hi = self.range_end()?;
+        self.expect_punct(")")?;
+        let bits = if matches!(t, Ty::Int | Ty::UInt) {
+            32
+        } else {
+            64
+        };
+        let (min, max) = if matches!(t, Ty::Int | Ty::Long) {
+            (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+        } else {
+            (0, (1i128 << bits) - 1)
+        };
+        if lo > hi {
+            return self.err(format!(
+                "{}({lo} to {hi}) has no values: the first end is the lower",
+                t.name()
+            ));
+        }
+        if lo < min || hi > max {
+            return self.err(format!(
+                "{}({lo} to {hi}) goes past what an {} holds",
+                t.name(),
+                t.name()
+            ));
+        }
+        Ok(Ty::User(crate::ast::intern(&format!(
+            "{}({lo} to {hi})",
+            t.name()
+        ))))
+    }
+
+    /// One end of a range: a whole number, maybe negative.
+    fn range_end(&mut self) -> R<i128> {
+        let neg = self.eat_punct("-");
+        match self.next() {
+            Tok::Num {
+                text,
+                float: false,
+                suffix: None,
+            } => {
+                let v = parse_int_text(&text)?;
+                Ok(if neg { -v } else { v })
+            }
+            t => self.err(format!(
+                "expected a whole number for a range's end, found {}",
+                describe(&t)
+            )),
         }
     }
 
@@ -1300,8 +1377,22 @@ impl Parser {
         }
         if self.eat_kw("fn") {
             let name = self.ident()?;
-            let params = self.params()?;
-            let results = self.results()?;
+            // (a range on a number is written only here: `fn f(int(0 to 6) day) : int(-1 to 1440)`)
+            self.ranged_here = true;
+            let params = self.params();
+            let results = params.is_ok().then(|| self.results());
+            self.ranged_here = false;
+            let params = params?;
+            let results = results.unwrap()?;
+            if results.len() > 1
+                && results
+                    .iter()
+                    .any(|t| matches!(t, Ty::User(n) if n.contains('(')))
+            {
+                return self.err(
+                    "a range can be written on a function's result only when it gives one value",
+                );
+            }
             let ty = if self.eat_kw("as") {
                 Some(self.ident()?)
             } else {

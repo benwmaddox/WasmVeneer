@@ -556,3 +556,115 @@ fn check_with_return_gives_no_range() {
     let e = compile_source(&src, Mode::Optimize).unwrap_err();
     assert!(e.contains("where a Lane is expected"), "{e}");
 }
+
+// ---------------------------------------------------------------------------
+// Ranges in signatures: `fn f(int(0 to 6) day) : int(-1 to 1440)`
+
+fn ranged(src: &str) -> Result<Vec<u8>, String> {
+    compile_source(&format!("export memory 1;\n{src}"), Mode::Optimize)
+}
+
+fn ranged_fails(src: &str, part: &str) {
+    match ranged(src) {
+        Ok(_) => panic!("expected an error with {part:?} for:\n{src}"),
+        Err(e) => assert!(e.contains(part), "expected {part:?} in: {e}"),
+    }
+}
+
+/// The body is held to its result's range; callers learn it, and are held to the params' ranges. Values stay
+/// plain numbers, and the wasm is the same as with no ranges written.
+#[test]
+fn ranges_in_signatures() {
+    let typed = "fn clamp(int x) : int(0 to 100) { if x < 0 { return 0; } if x > 100 { br 'fn 100; } x }\n\
+                 fn pick(int(0 to 6) d) : int { d * 4 }\n\
+                 export fn f(int x) : int { int c = clamp(x); pick(c / 15) + pick(c % 7) }";
+    let wasm = ranged(typed).unwrap();
+    assert_eq!(run_i32(&wasm, "f", 50), Ok(3 * 4 + 1 * 4));
+    assert_eq!(run_i32(&wasm, "f", -5), Ok(0));
+    assert_eq!(run_i32(&wasm, "f", 1000), Ok(6 * 4 + 2 * 4));
+    let plain = typed
+        .replace("int(0 to 100)", "int")
+        .replace("int(0 to 6)", "int");
+    assert_eq!(wasm, ranged(&plain).unwrap());
+}
+
+#[test]
+fn ranges_in_signatures_check() {
+    // the body
+    ranged_fails(
+        "fn f(int x) : int(0 to 100) { x }",
+        "`x` can be any number from -2147483648 to 2147483647, and only 0 to 100 can be given here",
+    );
+    ranged_fails(
+        "fn f(int x) : int(0 to 100) { if x < 0 { return -1; } 0 }",
+        "-1 is outside 0 to 100",
+    );
+    ranged_fails(
+        "fn f(int x) : int(0 to 100) { br 'fn 101; }",
+        "101 is outside 0 to 100",
+    );
+    ranged_fails(
+        "fn f(int x) : int(0 to 100) { br_if 'fn x if x > 3; 0 }",
+        "`br_if 'fn v if c` leaves it with v unchecked",
+    );
+    ranged_fails(
+        "fn g() : int { 5 }\nfn f() : int(0 to 9) { return_call[g](); }",
+        "a tail call leaves it with what the callee gives",
+    );
+    // callers, and assignments to a param
+    ranged_fails(
+        "fn pick(int(0 to 6) d) : int { d }\nexport fn f(int x) : int { pick((x & 255) / 36) }",
+        "`(x & 255) / 36` can be any number from 0 to 7, and only 0 to 6 can be given here",
+    );
+    ranged_fails(
+        "fn f(int(0 to 6) d) : int { d = d + 1; d }",
+        "`d + 1` can be any number from 1 to 7",
+    );
+    // what a caller learns: 0 to 3 twice is 0 to 6
+    assert!(ranged("fn f() : int(0 to 3) { 2 }\nfn pick(int(0 to 6) d) : int { d }\nexport fn g() : int { pick(f() + f()) }").is_ok());
+    ranged_fails(
+        "import \"env\" \"h\" fn h() : int(0 to 3);",
+        "an import's params and result have no range",
+    );
+    // where a range can be written
+    ranged_fails("fn f() : int(5 to 1) { 5 }", "int(5 to 1) has no values");
+    ranged_fails(
+        "fn f() : int(0 to 4294967296) { 5 }",
+        "goes past what an int holds",
+    );
+    ranged_fails(
+        "fn f() : int { int(0 to 3) x = 1; x }",
+        "can be written only on a function's params and result",
+    );
+    ranged_fails(
+        "fn f() : (int(0 to 3), int) { (1, 2) }",
+        "only when it gives one value",
+    );
+}
+
+/// A caller the compiler cannot see (the host, a call_indirect) is not held to a param's type or range, so the
+/// function tests the param when it starts, and traps on a wrong one.
+#[test]
+fn exported_params_are_guarded() {
+    let wasm = ranged("export fn pick(int(0 to 6) d) : int { int e = d * 2; e }").unwrap();
+    assert_eq!(run_i32(&wasm, "pick", 6), Ok(12));
+    assert!(run_i32(&wasm, "pick", 7).is_err());
+    assert!(run_i32(&wasm, "pick", -1).is_err());
+    let wasm = compile_source(
+        &format!("{TYPES}\nexport memory 1;\nexport fn t(Lane l) : int {{ l as int }}"),
+        Mode::Optimize,
+    )
+    .unwrap();
+    assert_eq!(run_i32(&wasm, "t", 64), Ok(64));
+    assert!(run_i32(&wasm, "t", 65).is_err());
+    // a function only this module calls is not tested: its callers were
+    let inner =
+        ranged("fn pick(int(0 to 6) d) : int { d }\nexport fn f(int x) : int { pick(x & 3) }")
+            .unwrap();
+    let plain =
+        ranged("fn pick(int d) : int { d }\nexport fn f(int x) : int { pick(x & 3) }").unwrap();
+    assert_eq!(inner, plain);
+    // one in a table is
+    let wasm = ranged("table t : funcref[1];\nfn pick(int(0 to 6) d) : int { d }\nelem e = [pick];\nexport fn f(int x) : int { pick(x & 3) }").unwrap();
+    assert!(wasm.len() > plain.len());
+}

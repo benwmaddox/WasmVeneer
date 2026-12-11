@@ -73,6 +73,8 @@ struct Gen {
     loops: usize,
     /// The loops around the statement being written: each one's counter and step, innermost last.
     steps: Vec<(&'static str, usize)>,
+    /// When the checked place calls a function instead: its expression, for `fn h(...) : int(HLO to HHI)`
+    helper: Option<String>,
 }
 
 impl Gen {
@@ -157,6 +159,13 @@ impl Gen {
     fn check(&mut self) -> String {
         self.placed = true;
         let e = self.expr(3);
+        // sometimes the value comes from a function whose result has a range: the function's body is held to
+        // it, and the place learns it from the call
+        if self.rng.chance(30) {
+            self.helper = Some(e);
+            return "R r = h(x, y, i, j); if (r as int) < LO || (r as int) > HI { bad = 1; }"
+                .into();
+        }
         format!("R r = {e}; if (r as int) < LO || (r as int) > HI {{ bad = 1; }}")
     }
 
@@ -246,13 +255,18 @@ impl Gen {
         self.placed = false;
         self.loops = 0;
         self.steps.clear();
+        self.helper = None;
         let n = 1 + self.rng.below(4);
         let mut body = self.stmts(n, 2);
         if !self.placed {
             body.push(self.check());
         }
+        let helper = match &self.helper {
+            Some(e) => format!("fn h(int x, int y, int i, int j) : int(HLO to HHI) {{ {e} }}\n"),
+            None => String::new(),
+        };
         format!(
-            "use \"std/types\";\ntype R = Range(LO, HI);\nexport fn f(int x, int y) : int {{\n  int bad = 0;\n  int i = 0;\n  int j = 0;\n  {}\n  bad\n}}\n",
+            "use \"std/types\";\ntype R = Range(LO, HI);\n{helper}export fn f(int x, int y) : int {{\n  int bad = 0;\n  int i = 0;\n  int j = 0;\n  {}\n  bad\n}}\n",
             body.join("\n  ")
         )
     }
@@ -260,6 +274,23 @@ impl Gen {
 
 /// The range in an error such as "`x & 7` can be any number from 0 to 7, and an R is ...".
 fn claimed(e: &str) -> Option<(i64, i64)> {
+    // (for one value, a range in a signature says "`e` is 5, outside ..." or "5 is outside ...")
+    if let Some(before) = e
+        .split(" is outside ")
+        .next()
+        .filter(|_| e.contains(" is outside "))
+    {
+        let v: i64 = before
+            .rsplit([' ', ','])
+            .find(|w| !w.is_empty())?
+            .parse()
+            .ok()?;
+        return Some((v, v));
+    }
+    if let Some(after) = e.split("` is ").nth(1).filter(|a| a.contains(", outside ")) {
+        let v: i64 = after.split(',').next()?.parse().ok()?;
+        return Some((v, v));
+    }
     let rest = e.split("can be any number ").nth(1)?;
     let rest = rest.split(',').next()?;
     let nums: Vec<i64> = rest.split(' ').filter_map(|w| w.parse().ok()).collect();
@@ -287,19 +318,50 @@ fn run(wasm: &[u8], x: i32, y: i32) -> Option<i32> {
 
 #[test]
 fn range_proofs_hold_on_random_programs() {
+    // wasmi 2.0.5 uses native stack for each call a loop makes until the loop ends (here, until the fuel runs
+    // out), so a program calling a function in a long loop needs far more stack than a test thread has
+    std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(random_programs)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn random_programs() {
     let count: u64 = std::env::var("PROOF_FUZZ")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1500);
-    let (mut proved, mut unknown, mut refused) = (0, 0, 0);
+    let (mut proved, mut unknown, mut refused, mut calls) = (0, 0, 0, 0);
     for seed in 1..=count {
         let mut g = Gen {
             rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1),
             placed: false,
             loops: 0,
             steps: vec![],
+            helper: None,
         };
-        let src = g.program();
+        let mut src = g.program();
+        if src.contains("HLO") {
+            // what the compiler claims for the function's expression on its own, as its result's range
+            let probe = src
+                .replace("HLO to HHI", "2147483647 to 2147483647")
+                .replace("LO", "0")
+                .replace("HI", "0");
+            let (a, b) = match compile_source(&probe, Mode::Exact) {
+                Err(e) if e.contains("in fn h:") => match claimed(&e) {
+                    Some(r) => r,
+                    None => {
+                        unknown += 1;
+                        continue;
+                    }
+                },
+                // (h's expression is exactly 2147483647)
+                _ => (2147483647, 2147483647),
+            };
+            src = src.replace("HLO to HHI", &format!("{a} to {b}"));
+        }
         // a range nothing fits makes the compiler say what range it claims
         let ask = src
             .replace("Range(LO, HI)", "Range(2147483647, 2147483647)")
@@ -328,6 +390,9 @@ fn range_proofs_hold_on_random_programs() {
             continue;
         };
         proved += 1;
+        if built.contains("fn h(") {
+            calls += 1;
+        }
         let mut inputs: Vec<(i32, i32)> = vec![];
         for &a in EDGES {
             inputs.push((a as i32, g.rng.next() as i32));
@@ -347,7 +412,8 @@ fn range_proofs_hold_on_random_programs() {
         }
     }
     eprintln!(
-        "{count} programs: {proved} with a range claimed and checked, {unknown} with none, {refused} refused"
+        "{count} programs: {proved} with a range claimed and checked ({calls} through a call to a function \
+         whose result has a range), {unknown} with none, {refused} refused"
     );
     assert!(
         proved > count / 10,

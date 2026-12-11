@@ -124,11 +124,16 @@ fn mistakes() {
         "if minute < 0 || minute >= 1440 { return 0; }",
         "Weekday",
     );
-    // the upper guard left out: the compiler does not look inside read_clock, so all it knows of t is that it
-    // is not negative
+    // the -1 for "not a time" let through: read_clock's result says it can be -1
     fails(
-        "if t < 0 { return -1; }\n  if day < 0 || day > 6 || t >= 1440 { return 0; }",
-        "if day < 0 || day > 6 { return 0; }",
-        "Clock",
+        "  if t < 0 { return -1; }\n",
+        "",
+        "`t` can be any number from -1 to 1440",
+    );
+    // read_clock's range wrong: its body can return 1440
+    fails(
+        "fn read_clock(int p, int len) : int(-1 to 1440)",
+        "fn read_clock(int p, int len) : int(-1 to 1439)",
+        "from 0 to 1440, and only -1 to 1439 can be given here",
     );
 }
