@@ -524,6 +524,11 @@ impl Lower {
         env: &mut HashMap<String, Ty>,
         want: Option<Ty>,
     ) -> R<Vt> {
+        if let Expr::Call(n, _) = e
+            && n == crate::parser::MATCH
+        {
+            return self.match_on(e, env, want);
+        }
         if let Expr::Call(n, args) = e
             && args.is_empty()
             && let Some(bytes) = crate::parser::text_bytes(n)
@@ -762,6 +767,219 @@ impl Lower {
     }
 
     /// An expression whose value must be a plain number (a literal is one).
+    /// `match d { Sat, Sun => a; Fri => b; else => c; }` (see `parser::MATCH`) as a chain of ifs:
+    /// `if d == Weekday.Sat || d == Weekday.Sun { a } else if d == Weekday.Fri { b } else { c }`. With no
+    /// `else`, the arms must name every value d's type allows: the last arm then needs no test. Which values
+    /// those are comes from the type's check (`v >= 0 && v < 7`); the names' values are known only while
+    /// compiling, so a const made here checks there that the names are different and inside that range, and
+    /// that there are as many as the range holds.
+    fn match_on(&mut self, e: &mut Expr, env: &mut HashMap<String, Ty>, want: Option<Ty>) -> R<Vt> {
+        let Expr::Call(_, args) = std::mem::replace(e, Expr::Lit(LitVal::Int(0), None)) else {
+            unreachable!()
+        };
+        let mut args = args.into_iter();
+        let mut on = args.next().expect("the value matched");
+        let text = crate::print::expr_text(&on);
+        let t = match self.expr(&mut on, env, None)? {
+            Vt::User(t) if ranged(t).is_none() => t,
+            _ => {
+                return self.err(format!(
+                    "match `{text}`: match takes a value of a type defined with `type`, whose arms name its values"
+                ));
+            }
+        };
+        if !plain_twice(&on) {
+            return self.err(format!(
+                "match `{text}`: each arm tests the value, so it must be one that can be worked out again (no \
+                 calls or stores): put it in a local first"
+            ));
+        }
+        let names_of_t = |l: &Self| {
+            let mut v: Vec<String> = l
+                .consts
+                .iter()
+                .filter(|(n, vt)| **vt == Vt::User(t) && n.starts_with(&format!("{t}.")))
+                .map(|(n, _)| n[t.len() + 1..].to_string())
+                .collect();
+            v.sort();
+            v
+        };
+        // the arms: the names each tests (none for `else`), and its block
+        let mut arms: Vec<(Vec<String>, Block)> = vec![];
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut has_else = false;
+        for arm in args {
+            let Expr::Call(_, mut parts) = arm else {
+                unreachable!()
+            };
+            let Some(Expr::If { then, .. }) = parts.pop() else {
+                unreachable!()
+            };
+            let mut names = vec![];
+            for p in parts {
+                let Expr::Var(n) = p else { unreachable!() };
+                if self.consts.get(&format!("{t}.{n}")) != Some(&Vt::User(t)) {
+                    return self.err(format!(
+                        "match on {t}: {n} is not one of {t}'s names, which are {}",
+                        names_of_t(self).join(", ")
+                    ));
+                }
+                if !seen.insert(n.clone()) {
+                    return self.err(format!("match on {t}: {n} is in two arms"));
+                }
+                names.push(n);
+            }
+            has_else |= names.is_empty();
+            arms.push((names, then));
+        }
+        if !has_else {
+            let Some((lo, hi)) = self.info(t).range else {
+                return self.err(format!(
+                    "match on {t} with no `else`: {t}'s check does not say which values it allows (it is not \
+                     comparisons with literals), so the compiler cannot tell the arms cover them all: add an \
+                     `else` arm"
+                ));
+            };
+            let missing: Vec<String> = names_of_t(self)
+                .into_iter()
+                .filter(|n| !seen.contains(n))
+                .collect();
+            let count = (hi - lo + 1) as usize;
+            if missing.is_empty() && count > 256 {
+                return self.err(format!(
+                    "match on {t} with no `else`: {t}'s check allows {count} values, and the arms name {}: add an \
+                     `else` arm",
+                    seen.len()
+                ));
+            }
+            if seen.len() < count || !missing.is_empty() {
+                return self.err(format!(
+                    "match on {t} leaves out {}: add {}, or an `else` arm",
+                    if missing.is_empty() {
+                        format!(
+                            "{} of its {count} values, which have no names",
+                            count - seen.len()
+                        )
+                    } else {
+                        missing.join(", ")
+                    },
+                    if missing.len() == 1 || (missing.is_empty() && count - seen.len() == 1) {
+                        "it"
+                    } else {
+                        "them"
+                    }
+                ));
+            }
+            // as many names as values: they cover them all if no two are the same and each is in the range
+            let var = |n: &String| Expr::Var(format!("{t}.{n}"));
+            let lit = |v: i128| Expr::Lit(LitVal::Int(v), None);
+            let bin = |op, a, b| Expr::Binary(op, Box::new(a), Box::new(b));
+            let all: Vec<&String> = arms.iter().flat_map(|a| &a.0).collect();
+            let mut cond = Expr::Lit(LitVal::Int(1), Some(Ty::Bool));
+            for (i, a) in all.iter().enumerate() {
+                cond = bin(BinOp::AndAlso, cond, bin(BinOp::Ge, var(a), lit(lo)));
+                cond = bin(BinOp::AndAlso, cond, bin(BinOp::Le, var(a), lit(hi)));
+                for b in &all[i + 1..] {
+                    cond = bin(BinOp::AndAlso, cond, bin(BinOp::Ne, var(a), var(b)));
+                }
+            }
+            let name = format!("match:{t}:{}", self.count);
+            self.count += 1;
+            self.made.push(Item::Const(Const {
+                name,
+                ty: Ty::Bool,
+                value: Expr::Lit(LitVal::Int(1), Some(Ty::Bool)),
+                check: Some((
+                    cond,
+                    format!(
+                        "{}match on {t}: two of its names have the same value, or one is outside {lo} to {hi}, \
+                         so the arms do not cover every {t}: add an `else` arm",
+                        match self.func.as_str() {
+                            "" => String::new(),
+                            f => format!("in fn {f}: "),
+                        }
+                    ),
+                )),
+            }));
+        }
+        // each arm, as an if's branch is: knowing what was known before the match
+        let mut want = want.filter(|t| user(*t).is_some());
+        let saved = self.facts.clone();
+        let mut all_lit = true;
+        for (_, b) in arms.iter_mut() {
+            self.facts = saved.clone();
+            let got = self.block(b, env, want)?;
+            all_lit &= got == Vt::Lit;
+            if want.is_none()
+                && let Vt::User(n) = got
+            {
+                want = Some(Ty::User(n));
+            }
+        }
+        self.facts = saved;
+        for (_, b) in &arms {
+            forget(&mut self.facts, &assigned_in(b));
+        }
+        // the chain, from the last arm up: with no else, the last arm is what is left
+        let test = |names: &[String]| {
+            names
+                .iter()
+                .map(|n| {
+                    Expr::Binary(
+                        BinOp::Eq,
+                        Box::new(on.clone()),
+                        Box::new(Expr::Var(format!("{t}.{n}"))),
+                    )
+                })
+                .reduce(|a, b| Expr::Binary(BinOp::OrElse, Box::new(a), Box::new(b)))
+                .expect("an arm with names")
+        };
+        let (_, mut rest) = arms.pop().expect("an arm");
+        for (names, then) in arms.into_iter().rev() {
+            rest = Block {
+                stmts: vec![],
+                tail: Some(Box::new(Expr::If {
+                    label: None,
+                    params: vec![],
+                    cond: Box::new(test(&names)),
+                    results: None,
+                    ty: None,
+                    then,
+                    els: Some(rest),
+                })),
+            };
+        }
+        // (one arm only: its block, as the tail of an if that is always true)
+        *e = match rest.tail.take() {
+            Some(t) if rest.stmts.is_empty() && matches!(*t, Expr::If { .. }) => *t,
+            tail => {
+                rest.tail = tail;
+                Expr::If {
+                    label: None,
+                    params: vec![],
+                    cond: Box::new(Expr::Lit(LitVal::Int(1), None)),
+                    results: None,
+                    ty: None,
+                    then: rest,
+                    els: Some(Block {
+                        stmts: vec![Stmt::Expr(Expr::Op {
+                            name: "unreachable".into(),
+                            imms: vec![],
+                            keys: vec![],
+                            args: vec![],
+                        })],
+                        tail: None,
+                    }),
+                }
+            }
+        };
+        Ok(match want {
+            Some(t) => vt(t),
+            None if all_lit => Vt::Lit,
+            None => Vt::Plain,
+        })
+    }
+
     fn plain(&mut self, e: &mut Expr, env: &mut HashMap<String, Ty>) -> R<()> {
         let t = self.expr(e, env, None)?;
         if let Vt::User(n) = t {

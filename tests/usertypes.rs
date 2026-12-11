@@ -772,3 +772,55 @@ fn character_literals() {
     assert_eq!(run_i32(&wasm, "f", 1), Ok(120));
     assert_eq!(run_i32(&wasm, "f", 0), Ok(97 + 48 * 1000 + 10 * 1000000));
 }
+
+const MATCH_TYPES: &str = "use \"std/types\";\ntype Weekday = Enum(uint8, \"Mon Tue Wed Thu Fri Sat Sun\");\n\
+    type T { stored int; check(stored v) : bool { v >= 0 && v < 3 } const T A = 0; const T B = 0; const T C = 2; }\n";
+
+/// `match` on a type's named values: complete with no `else` (the last arm untested), or with one; and the
+/// arms that leave a value out, name one twice, or are not its names.
+#[test]
+fn match_on_names() {
+    let src = format!(
+        "{MATCH_TYPES}export fn f(int x) : int {{ if x < 0 || x > 6 {{ return -1; }} Weekday d = x;\n\
+         match d {{ Sat, Sun => 0; Fri => 360; Mon, Tue, Wed, Thu => 480; }} }}\n\
+         export fn g(int x) : int {{ int r = 0; Weekday d = Weekday.check(x);\n\
+         match d {{ Sat, Sun => {{ r = 1; }} else => {{ r = 2; }} }} r }}\n"
+    );
+    for mode in [Mode::Exact, Mode::Optimize] {
+        let wasm = compile_source(&src, mode).unwrap();
+        let got: Vec<i32> = (-1..8).map(|x| run_i32(&wasm, "f", x).unwrap()).collect();
+        assert_eq!(got, [-1, 480, 480, 480, 480, 360, 0, 0, -1]);
+        assert_eq!(run_i32(&wasm, "g", 6), Ok(1));
+        assert_eq!(run_i32(&wasm, "g", 2), Ok(2));
+    }
+    let fails = |body: &str, part: &str| {
+        let e = compile_source(&format!("{MATCH_TYPES}{body}"), Mode::Optimize).unwrap_err();
+        assert!(e.contains(part), "expected {part:?} in: {e}");
+    };
+    let w = "export fn f(int x) : int { Weekday d = Weekday.check(x); match d { ";
+    fails(
+        &format!("{w}Sat, Sun => 0; Mon, Tue, Thu, Fri => 480; }} }}"),
+        "match on Weekday leaves out Wed: add it, or an `else` arm",
+    );
+    fails(
+        &format!("{w}Sat, Sun => 0; else => 1; Mon => 2; }} }}"),
+        "`else` is the last arm of a match",
+    );
+    fails(
+        &format!("{w}Sat, Sun => 0; Sat => 1; else => 2; }} }}"),
+        "match on Weekday: Sat is in two arms",
+    );
+    fails(
+        &format!("{w}Saturday => 0; else => 1; }} }}"),
+        "Saturday is not one of Weekday's names, which are Fri, Mon, Sat, Sun, Thu, Tue, Wed",
+    );
+    fails(
+        "export fn f(int x) : int { match x { Sat => 0; else => 1; } }",
+        "match takes a value of a type defined with `type`",
+    );
+    // T's A and B are both 0: three names, but 1 has none, which only shows once their values are known
+    fails(
+        "export fn f(int x) : int { T d = T.check(x); match d { A, B => 0; C => 1; } }",
+        "match on T: two of its names have the same value, or one is outside 0 to 2",
+    );
+}

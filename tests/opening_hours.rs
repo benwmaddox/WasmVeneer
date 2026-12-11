@@ -95,6 +95,14 @@ fn answers() {
             .get_typed_func::<(), i32>(&shop.store, "minutes_per_week")
             .unwrap();
         assert_eq!(f.call(&mut shop.store, ()).unwrap(), 4 * 510 + 660 + 240);
+        let f = shop
+            .inst
+            .get_typed_func::<i32, i32>(&shop.store, "staff_needed")
+            .unwrap();
+        let staff: Vec<i32> = (-1..8)
+            .map(|d| f.call(&mut shop.store, d).unwrap())
+            .collect();
+        assert_eq!(staff, [0, 2, 2, 2, 3, 3, 4, 0, 0]);
     }
 }
 
@@ -135,5 +143,11 @@ fn mistakes() {
         "fn read_clock(text s) : int(-1 to 1440)",
         "fn read_clock(text s) : int(-1 to 1439)",
         "from 0 to 1440, and only -1 to 1439 can be given here",
+    );
+    // a weekday left out of the match
+    fails(
+        "    Sat => 4;\n",
+        "",
+        "match on Weekday leaves out Sat: add it, or an `else` arm",
     );
 }

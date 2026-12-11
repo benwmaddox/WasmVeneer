@@ -1831,7 +1831,9 @@ impl Parser {
             let blocklike = self.is_kw("if")
                 || self.is_kw("block")
                 || self.is_kw("loop")
-                || self.is_kw("try_table");
+                || self.is_kw("try_table")
+                || (self.is_kw("match")
+                    && matches!(self.peek_at(1), Tok::Ident(_) | Tok::Punct("(")));
             let e = if blocklike {
                 self.primary()?
             } else {
@@ -2135,6 +2137,10 @@ impl Parser {
         if self.eat_kw("if") {
             return self.if_rest();
         }
+        // `match d { ... }`: only a word where a value follows it (`match + 1` is a variable named match)
+        if self.is_kw("match") && matches!(self.peek_at(1), Tok::Ident(_) | Tok::Punct("(")) {
+            return self.match_rest();
+        }
         for (w, kind) in [
             ("br_on_null", 0),
             ("br_on_non_null", 1),
@@ -2359,6 +2365,61 @@ impl Parser {
         }
     }
 
+    /// After `match`: `d { Sat, Sun => 0; Fri => { ... } else => 8; }`. Each arm names values of d's type
+    /// (written without the type's name) and gives an expression and `;`, or a block.
+    fn match_rest(&mut self) -> R<Expr> {
+        self.next();
+        if self.user_types.is_empty() {
+            return self.err("match works on a value of a type defined with `type`, which this module has none of");
+        }
+        let on = self.expr()?;
+        self.expect_punct("{")?;
+        let mut args = vec![on];
+        let mut seen_else = false;
+        while !self.eat_punct("}") {
+            if seen_else {
+                return self.err("`else` is the last arm of a match");
+            }
+            let mut arm = vec![];
+            if self.eat_kw("else") {
+                seen_else = true;
+            } else {
+                loop {
+                    arm.push(Expr::Var(self.ident()?));
+                    if !self.eat_punct(",") {
+                        break;
+                    }
+                }
+            }
+            self.expect_punct("=>")?;
+            let body = if matches!(self.peek(), Tok::Punct("{")) {
+                self.block()?
+            } else {
+                let e = self.expr()?;
+                self.expect_punct(";")?;
+                Block {
+                    stmts: vec![],
+                    tail: Some(Box::new(e)),
+                }
+            };
+            // (held in an `if` with no condition of its own: usertypes.rs takes the block out)
+            arm.push(Expr::If {
+                label: None,
+                params: vec![],
+                cond: Box::new(Expr::Lit(LitVal::Int(1), None)),
+                results: None,
+                ty: None,
+                then: body,
+                els: None,
+            });
+            args.push(Expr::Call(MATCH_ARM.into(), arm));
+        }
+        if args.len() == 1 {
+            return self.err("a match needs at least one arm");
+        }
+        Ok(Expr::Call(MATCH.into(), args))
+    }
+
     fn if_rest(&mut self) -> R<Expr> {
         let label = if let Tok::Label(_) = self.peek() {
             Some(self.label()?)
@@ -2527,6 +2588,11 @@ pub const TEXT: &str = "text";
 /// `s.byte(i)` as `Expr::Call(TEXT_BYTE, [s, s__len, i, 0])`, and `s.last(k)` with k and 1: usertypes.rs makes
 /// each a load, with a test that it is inside the text unless that is proved.
 pub const TEXT_BYTE: &str = "textbyte:";
+/// `match d { Sat, Sun => 0; else => 1; }` as the parser leaves it, for usertypes.rs, which knows d's type:
+/// `Expr::Call(MATCH, [d, arm, ...])`, each arm an `Expr::Call(MATCH_ARM, [names as Vars..., body])` (no names
+/// for `else`), the body an `Expr::If` whose `then` is the arm's block.
+pub const MATCH: &str = "match:";
+pub const MATCH_ARM: &str = "matcharm:";
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()

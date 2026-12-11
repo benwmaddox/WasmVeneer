@@ -138,3 +138,17 @@ export fn minutes_per_week() : int {
   }
   total
 }
+
+// Staff needed on a day. The match names every weekday, so leaving one out (or adding a day to Weekday) is a
+// compile error, not a day that quietly gets nothing; and because the names cover them all, the last arm needs
+// no test.
+export fn staff_needed(int day) : int {
+  if day < 0 || day > 6 { return 0; }
+  Weekday d = day;
+  match d {
+    Mon, Tue, Wed => 2;
+    Thu, Fri => 3;      // late opening Thursday, payday Friday
+    Sat => 4;
+    Sun => 0;           // closed
+  }
+}

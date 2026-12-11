@@ -435,6 +435,24 @@ type Fixed16 = Fixed(16);                       // 1.5 is 98304; + - * / and com
 type Offset  = Distinct(int);                   // Offset + int is an Offset; Offset - Offset is an int
 ```
 
+**Match.** `match` tests a value of such a type against its names, written without the type's
+name. Each arm gives an expression and `;`, or a block:
+
+```
+int staff = match d {
+  Mon, Tue, Wed => 2;
+  Thu, Fri => 3;
+  Sat => 4;
+  else => 0;
+};
+```
+
+With no `else`, the arms must name every value the type's check allows (for `Enum`, every name),
+and leaving one out is an error that says which: `match on Weekday leaves out Sun`. The compiler
+checks this from the check's range (`v >= 0 && v < 7`), so it also knows the last arm needs no
+test. The match is a chain of ifs (`if d == 5 || d == 6 { ... } else ...`), and the value is
+tested once per arm, so it must be one that can be worked out again: a local, not a call.
+
 `fast.vn` uses `Range` for its weekday and month numbers, and builds byte for byte the same.
 
 [examples/opening_hours.vn](examples/opening_hours.vn) puts these together: a shop's week written
