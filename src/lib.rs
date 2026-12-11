@@ -294,6 +294,10 @@ fn report_on(
             "\nspeed: loops (after optimizing; one pass, loops inside it counted on their own):\n"
         });
         out.push_str(&loops::report(&m));
+        // (from the range facts, before optimizing: the loops as written)
+        for n in &lowered.passes {
+            line(&mut out, n);
+        }
     }
     if goal != Goal::Speed {
         out.push_str("\nsize:\n");

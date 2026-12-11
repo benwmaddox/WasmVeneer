@@ -1012,3 +1012,32 @@ export fn f(int p) : int { Month[p].month as int + Month[p].first as int }";
     // already as narrow as it can be
     assert!(!report.contains("field first"), "{report}");
 }
+
+/// The report gives the most passes a counting loop makes, from what is known before it; and none for a loop
+/// whose counter may not move on every pass.
+#[test]
+fn report_loop_passes() {
+    let src = "export memory 1;
+export fn f(int(0 to 6) d, int x) : int {
+  int n = 0;
+  int i = 2;
+  while i <= d { n = n + i; i = i + 2; }
+  int j = 0;
+  while j < 5 { if x > 3 { continue; } j = j + 1; }
+  int k = 0;
+  while k < 5 { if x > 3 { k = k + 1; } }
+  int z = 0;
+  while z < 0 { z = z + 1; }
+  n
+}";
+    let report = wasmveneer::report(src, wasmveneer::Goal::Balanced).unwrap();
+    for part in [
+        "fn f: `while i <= d` makes at most 3 passes each time it starts (i starts at 2, adds 2, and d is at most 6)",
+        "fn f: `while z < 0` never runs (z starts at 0)",
+    ] {
+        assert!(report.contains(part), "{part:?} missing from:\n{report}");
+    }
+    // a continue can skip the step, and a step inside an if may not run
+    assert!(!report.contains("`while j < 5`"), "{report}");
+    assert!(!report.contains("`while k < 5`"), "{report}");
+}

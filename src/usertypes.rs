@@ -82,6 +82,8 @@ struct Lower {
     loops: Vec<String>,
     /// Each read and write of memory at run time, and where it can land when that is known (see `crate::reach`).
     accesses: Vec<Access>,
+    /// Loops with a most number of passes the facts give, for the report (see `passes`).
+    passes: Vec<String>,
     /// see `text_room`
     text_at: Result<u64, String>,
     /// What is known of each local's value here (see `prove`): from if-guards, early returns and what was
@@ -1381,12 +1383,19 @@ impl Lower {
                         counters.push((n.clone(), if up { f.0 } else { f.1 }, up));
                     }
                 }
-                let noted = (self.notes.len(), self.never_fail.len(), self.accesses.len());
+                self.passes(cond, body, env);
+                let noted = (
+                    self.notes.len(),
+                    self.never_fail.len(),
+                    self.accesses.len(),
+                    self.passes.len(),
+                );
                 loop {
                     // (a walk that is tried again says what it found again)
                     self.notes.truncate(noted.0);
                     self.never_fail.truncate(noted.1);
                     self.accesses.truncate(noted.2);
+                    self.passes.truncate(noted.3);
                     *body = original.clone();
                     self.facts = before.clone();
                     forget(&mut self.facts, &changed);
@@ -1700,6 +1709,7 @@ pub fn lower_noting(m: &mut Module) -> R<(HashSet<String>, Notes)> {
                 never_fail: vec![],
                 accesses: vec![],
                 ranges: HashMap::new(),
+                passes: vec![],
             },
         ));
     }
@@ -1725,6 +1735,7 @@ pub fn lower_noting(m: &mut Module) -> R<(HashSet<String>, Notes)> {
         never_fail: vec![],
         loops: vec![],
         accesses: vec![],
+        passes: vec![],
     };
     // The members become functions where the type was declared, so consts after it can call them.
     let mut items: Vec<Item> = vec![];
@@ -2168,6 +2179,7 @@ pub fn lower_noting(m: &mut Module) -> R<(HashSet<String>, Notes)> {
                 .iter()
                 .filter_map(|(n, i)| Some((n.to_string(), i.range?)))
                 .collect(),
+            passes: l.passes,
         },
     ))
 }
@@ -2182,6 +2194,8 @@ pub struct Notes {
     pub accesses: Vec<Access>,
     /// each type defined in source that has a range: its range
     pub ranges: HashMap<String, Span>,
+    /// loops whose most number of passes the facts give
+    pub passes: Vec<String>,
 }
 
 /// Puts every member call in place (operators, methods, `T.check`, and any member a member calls) and removes
@@ -3070,6 +3084,114 @@ impl Lower {
     /// A plain number where a `t` is expected: taken when every value it can have passes t's check (see the top
     /// of this section), else an error saying how to make one.
     /// A line for the report, saying which function it is about.
+    /// Notes the most passes a counting loop can make each time it starts, when the facts before it give that:
+    /// `while i < n` where i only ever goes up by a fixed step, at least once a pass (a statement of the body
+    /// itself, with no `continue` to skip it), and n is not changed in the loop. From i's lowest start to n's
+    /// highest value, at that step. Nothing is changed: the report says it.
+    fn passes(&mut self, cond: &Expr, body: &Block, env: &HashMap<String, Ty>) {
+        if self.func.is_empty() || self.func == "build" || self.func.contains(':') {
+            return;
+        }
+        let (i, bound, inclusive) = match cond {
+            Expr::Binary(op @ (BinOp::Lt | BinOp::Le), a, b) => match &**a {
+                Expr::Var(i) => (i, &**b, *op == BinOp::Le),
+                _ => return,
+            },
+            Expr::Binary(op @ (BinOp::Gt | BinOp::Ge), a, b) => match &**b {
+                Expr::Var(i) => (i, &**a, *op == BinOp::Ge),
+                _ => return,
+            },
+            _ => return,
+        };
+        let changed = assigned_in(body);
+        if !names_read(bound).is_disjoint(&changed) || !assigned_in_expr(cond).is_empty() {
+            return;
+        }
+        // every change to i adds the same positive step; one of them is a statement of the body itself
+        let step_of = |e: &Expr| match e {
+            Expr::Binary(BinOp::Add, a, b) if matches!(&**a, Expr::Var(v) if v == i) => {
+                match &**b {
+                    Expr::Lit(LitVal::Int(c), _) if *c > 0 => Some(*c as i128),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let mut steps = vec![];
+        let mut other = false;
+        let mut skips = false;
+        crate::comptime::each_node(body, &mut |node| {
+            use crate::comptime::Node;
+            match node {
+                Node::Stmt(Stmt::Assign(m, e)) if m == i => match step_of(e) {
+                    Some(c) => steps.push(c),
+                    None => other = true,
+                },
+                Node::Stmt(Stmt::Continue(_)) => skips = true,
+                node => {
+                    let mut one = HashSet::new();
+                    note_assigned(node, &mut one);
+                    if one.contains(i.as_str()) {
+                        other = true;
+                    }
+                }
+            }
+        });
+        let top = body
+            .stmts
+            .iter()
+            .any(|s| matches!(s, Stmt::Assign(m, e) if m == i && step_of(e).is_some()));
+        let Some(&step) = steps.first() else { return };
+        if other || skips || !top || steps.iter().any(|c| *c != step) {
+            return;
+        }
+        let Some(w) = env.get(i).and_then(|t| Width::of(*t)) else {
+            return;
+        };
+        let known = self.known(env);
+        let (Some(start), Some(end)) = (known.span(&Expr::Var(i.clone()), w), known.span(bound, w))
+        else {
+            return;
+        };
+        // (i + step must not wrap past the top before the test fails)
+        let last = if inclusive { end.1 } else { end.1 - 1 };
+        if last + step > w.range().1 {
+            return;
+        }
+        let most = if last < start.0 {
+            0
+        } else {
+            (last - start.0) / step + 1
+        };
+        let from = if start.0 == start.1 {
+            format!("{} starts at {}", i, start.0)
+        } else {
+            format!("{} starts at {} or more", i, start.0)
+        };
+        let limit = match bound {
+            Expr::Lit(..) => String::new(),
+            b => format!(", and {} is at most {}", short(b), end.1),
+        };
+        let line = if most == 0 {
+            format!(
+                "fn {}: `while {}` never runs ({from}{limit})",
+                self.func,
+                short(cond)
+            )
+        } else {
+            format!(
+                "fn {}: `while {}` makes at most {most} pass{} each time it starts ({from}, adds {step}{limit})",
+                self.func,
+                short(cond),
+                if most == 1 { "" } else { "es" },
+            )
+        };
+        let line = self.in_loop(line);
+        if !self.passes.contains(&line) {
+            self.passes.push(line);
+        }
+    }
+
     /// Notes a read or write of memory at run time, with the bytes it can reach when what is known here says.
     fn access(
         &mut self,
