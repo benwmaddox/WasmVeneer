@@ -958,7 +958,7 @@ export fn f(int(0 to 6) x, int p, int len) : int {
     assert!(
         report.contains(
             "fn count: s.byte(i): not proved inside the text, so a length test is kept; \
-             inside `while i < 10`, so it runs on every pass"
+             inside `while i < 10`, frequency depends on control flow"
         ),
         "{report}"
     );

@@ -31,6 +31,12 @@ enum Vt {
     User(&'static str),
 }
 
+/// Keep the facts at the value of an arm until we know what type its siblings require.
+struct ArmValue {
+    got: Vt,
+    facts: HashMap<String, Span>,
+}
+
 /// A function's params and results as written (types defined in source included).
 #[derive(Clone)]
 struct Sig {
@@ -74,6 +80,9 @@ fn text_room(m: &Module) -> Result<u64, String> {
 }
 
 struct Lower {
+    rewrites: Rewrites,
+    /// Revisit erased, validated code after inlining, with rewrites enabled.
+    optimizing: bool,
     /// What was proved and what was left a test, for the report (see `lower_noting`).
     notes: Vec<String>,
     /// Tests in the source that always come out the same way here, for the report (see `decided`).
@@ -111,6 +120,34 @@ struct Lower {
     result: Option<Ty>,
 }
 
+impl Lower {
+    fn new(m: &Module, optimizing: bool) -> Self {
+        Self {
+            rewrites: Rewrites::default(),
+            optimizing,
+            types: HashMap::new(),
+            sigs: HashMap::new(),
+            consts: HashMap::new(),
+            values: HashMap::new(),
+            globals: HashMap::new(),
+            made: vec![],
+            count: 0,
+            func: String::new(),
+            result: None,
+            text_at: text_room(m),
+            facts: HashMap::new(),
+            tries: vec![],
+            assume: vec![],
+            broken: HashSet::new(),
+            notes: vec![],
+            never_fail: vec![],
+            loops: vec![],
+            accesses: vec![],
+            passes: vec![],
+        }
+    }
+}
+
 fn user(t: Ty) -> Option<&'static str> {
     match t {
         Ty::User(n) => Some(n),
@@ -129,14 +166,23 @@ fn vt(t: Ty) -> Vt {
     }
 }
 
+/// Wasm hosts supply i32 values. Canonicalize once where a bool enters the program.
+fn canonical_bool(value: Expr) -> Expr {
+    Expr::Unary(UnOp::Not, Box::new(Expr::Unary(UnOp::Not, Box::new(value))))
+}
+
 /// The test at the start of a function that callers the compiler cannot see may call: for each param of a type
 /// with a check, or with a range, `if !(valid) { unreachable; }`, so a wrong value traps there instead of
 /// going on as one that fits. (`wasmveneer report` lists each.)
 fn guard(f: &mut Func, types: &HashMap<&'static str, Info>) {
     let mut tests = vec![];
     for p in &f.params {
-        let Ty::User(t) = p.ty else { continue };
         let v = || Expr::Var(p.name.clone());
+        if p.ty == Ty::Bool {
+            tests.push(Stmt::Assign(p.name.clone(), canonical_bool(v())));
+            continue;
+        }
+        let Ty::User(t) = p.ty else { continue };
         let bad = match ranged(t) {
             // `v < lo || v > hi` as one unsigned compare, `!le_u(v - lo, hi - lo)` (a v below lo wraps around to
             // a large number): one test instead of two, in exact builds too, and the form the decompiler reads
@@ -406,7 +452,13 @@ impl Lower {
     fn literal_text(&mut self, e: &mut Expr, t: &'static str, bytes: &[u8]) -> R<()> {
         let info = &self.types[t];
         let (has_check, stored) = (info.has_check, info.stored);
-        let from = info.text_from.clone().expect("checked by the caller");
+        let quoted = format!("\"{}\"", String::from_utf8_lossy(bytes));
+        let Some(from) = info.text_from.clone() else {
+            return self.err(format!(
+                "{quoted} cannot be written as a {t}: give {t} a `from(text s) : {} {{ ... }}`",
+                stored.name()
+            ));
+        };
         let room = self.text_at.clone().or_else(|m| self.err(m))?;
         // the bytes, then 16 zero bytes, so a load of up to 16 bytes anywhere in the text stays in memory and
         // reads zeros past its end
@@ -450,7 +502,6 @@ impl Lower {
         };
         let name = format!("lit:{t}:{}", self.count);
         self.count += 1;
-        let quoted = format!("\"{}\"", String::from_utf8_lossy(bytes));
         let check = has_check.then(|| {
             (
                 Expr::Call(format!("{t}:check"), vec![Expr::Var(name.clone())]),
@@ -478,6 +529,27 @@ impl Lower {
     /// `e`, a literal or plain const (or arithmetic on them), as a value of type `t`: a const made for it whose
     /// value is `t`'s `from` of it and whose check is `t`'s `check`, both worked out while compiling.
     fn literal_as(&mut self, e: &mut Expr, t: &'static str) -> R<()> {
+        // When every arm is a literal the choice can still depend on a runtime value.
+        // Convert the literals separately and leave the choice in the function.
+        if let Expr::If {
+            then,
+            els: Some(els),
+            ..
+        } = e
+        {
+            for b in [then, els] {
+                if let Some(value) = &mut b.tail {
+                    self.literal_as(value, t)?;
+                }
+            }
+            return Ok(());
+        }
+        if let Expr::Call(n, args) = e
+            && args.is_empty()
+            && let Some(bytes) = crate::parser::text_bytes(n)
+        {
+            return self.literal_text(e, t, &bytes);
+        }
         let info = &self.types[t];
         let has_check = info.has_check;
         let stored = info.stored;
@@ -588,18 +660,11 @@ impl Lower {
             && args.is_empty()
             && let Some(bytes) = crate::parser::text_bytes(n)
         {
-            let quoted = format!("\"{}\"", String::from_utf8_lossy(&bytes));
             if let Some(Ty::User(t)) = want
                 && ranged(t).is_none()
             {
-                if self.info(t).text_from.is_some() {
-                    self.literal_text(e, t, &bytes)?;
-                    return Ok(Vt::User(t));
-                }
-                return self.err(format!(
-                    "{quoted} cannot be written as a {t}: give {t} a `from(text s) : {} {{ ... }}`",
-                    self.info(t).stored.name()
-                ));
+                self.literal_text(e, t, &bytes)?;
+                return Ok(Vt::User(t));
             }
             *e = text_number(&bytes).map_err(|m| self.err::<()>(m).unwrap_err())?;
             return Ok(Vt::Lit);
@@ -721,14 +786,36 @@ impl Lower {
                     _ => Ok(Vt::Plain),
                 }
             }
+            Expr::Call(_, args) if self.optimizing => {
+                for a in args {
+                    self.plain(a, env)?;
+                }
+                Ok(Vt::Plain)
+            }
             Expr::Call(..) => self.call(e, env),
             Expr::Op {
-                name, keys, args, ..
+                name,
+                imms,
+                keys,
+                args,
             } => {
                 for a in args.iter_mut() {
                     self.plain(a, env)?;
                 }
-                self.access(name, keys, args, env);
+                if self.optimizing {
+                    if imms.is_empty()
+                        && (name.contains(".load") || name.contains(".store"))
+                        && !keys.iter().any(|(k, _)| k == "offset")
+                        && let Some(Expr::Binary(BinOp::Add, a, b)) = args.first()
+                        && let Some((base, offset)) = self.known(env).offset(a, b)
+                    {
+                        keys.push(("offset".into(), Imm::Num(offset)));
+                        args[0] = base;
+                        self.rewrites.offsets += 1;
+                    }
+                } else {
+                    self.access(name, imms, keys, args, env);
+                }
                 Ok(Vt::Plain)
             }
             Expr::Tuple(args) => {
@@ -767,29 +854,23 @@ impl Lower {
                     self.decided(cond, env, false);
                     self.learn(cond, true, env);
                 }
-                let t1 = self.block(then, env, want)?;
+                let t1 = self.arm(then, env, want)?;
                 self.facts = saved.clone();
-                let want = want.or(match t1 {
-                    Vt::User(n) => Some(Ty::User(n)),
-                    _ => None,
-                });
                 if params.is_empty() {
                     self.learn(cond, false, env);
                 }
-                let t2 = match els {
-                    Some(b) => self.block(b, env, want)?,
-                    None => Vt::Plain,
+                let result = if let Some(b) = els {
+                    let t2 = self.arm(b, env, want)?;
+                    self.join_arms(&mut [(then, t1), (b, t2)], env, want)?
+                } else {
+                    want.map_or(Vt::Plain, vt)
                 };
                 self.facts = saved;
                 forget(&mut self.facts, &assigned_in(then));
                 if let Some(b) = els {
                     forget(&mut self.facts, &assigned_in(b));
                 }
-                Ok(match want {
-                    Some(t) => vt(t),
-                    None if t1 == Vt::Lit && t2 == Vt::Lit => Vt::Lit,
-                    None => Vt::Plain,
-                })
+                Ok(result)
             }
             Expr::Block {
                 params,
@@ -981,19 +1062,15 @@ impl Lower {
             format!("match on {t} `{text}`: names every {t}, so the last arm needs no test")
         });
         // each arm, as an if's branch is: knowing what was known before the match
-        let mut want = want.filter(|t| user(*t).is_some());
+        let want = want.filter(|t| user(*t).is_some());
         let saved = self.facts.clone();
-        let mut all_lit = true;
+        let mut values = Vec::with_capacity(arms.len());
         for (_, b) in arms.iter_mut() {
             self.facts = saved.clone();
-            let got = self.block(b, env, want)?;
-            all_lit &= got == Vt::Lit;
-            if want.is_none()
-                && let Vt::User(n) = got
-            {
-                want = Some(Ty::User(n));
-            }
+            let value = self.arm(b, env, want)?;
+            values.push((b, value));
         }
+        let result = self.join_arms(&mut values, env, want)?;
         self.facts = saved;
         for (_, b) in &arms {
             forget(&mut self.facts, &assigned_in(b));
@@ -1051,11 +1128,7 @@ impl Lower {
                 }
             }
         };
-        Ok(match want {
-            Some(t) => vt(t),
-            None if all_lit => Vt::Lit,
-            None => Vt::Plain,
-        })
+        Ok(result)
     }
 
     fn plain(&mut self, e: &mut Expr, env: &mut HashMap<String, Ty>) -> R<()> {
@@ -1278,6 +1351,43 @@ impl Lower {
     }
 
     fn block(&mut self, b: &mut Block, env: &mut HashMap<String, Ty>, want: Option<Ty>) -> R<Vt> {
+        Ok(self.arm(b, env, want)?.got)
+    }
+
+    /// An explicit target was already checked while lowering each arm. Otherwise any named
+    /// type determines the target for *every* value, including the arms written before it.
+    fn join_arms(
+        &mut self,
+        arms: &mut [(&mut Block, ArmValue)],
+        env: &HashMap<String, Ty>,
+        want: Option<Ty>,
+    ) -> R<Vt> {
+        if let Some(t) = want {
+            return Ok(vt(t));
+        }
+        let target = arms.iter().find_map(|(_, a)| match a.got {
+            Vt::User(n) => Some(Ty::User(n)),
+            _ => None,
+        });
+        let mut all_lit = true;
+        for (arm, value) in arms {
+            all_lit &= value.got == Vt::Lit;
+            if target.is_some()
+                && let Some(e) = &mut arm.tail
+            {
+                self.facts = std::mem::take(&mut value.facts);
+                self.fit(e, value.got, target, env)?;
+            }
+        }
+        Ok(target.map_or(if all_lit { Vt::Lit } else { Vt::Plain }, vt))
+    }
+
+    fn arm(
+        &mut self,
+        b: &mut Block,
+        env: &mut HashMap<String, Ty>,
+        want: Option<Ty>,
+    ) -> R<ArmValue> {
         // what is learned inside holds only inside: a branch out of the block skips what comes after it
         let saved = self.facts.clone();
         for s in &mut b.stmts {
@@ -1296,6 +1406,7 @@ impl Lower {
             forget(&mut self.facts, &changed);
             // after `if x > 64 { return 0; }`, x is at most 64
             if let Stmt::Expr(Expr::If {
+                label: None,
                 cond,
                 then,
                 els,
@@ -1317,12 +1428,20 @@ impl Lower {
             }
         }
         let got = match &mut b.tail {
+            // An inferred type may supply from(text). Keep the spelling until join_arms
+            // has seen its siblings. Plain strings are packed at the end of lowering.
+            Some(t)
+                if want.is_none()
+                    && matches!(&**t, Expr::Call(n, args) if args.is_empty() && crate::parser::text_bytes(n).is_some()) =>
+            {
+                Ok(Vt::Lit)
+            }
             Some(t) => self.expr(t, env, want),
             None => Ok(Vt::Plain),
         };
-        self.facts = saved;
+        let facts = std::mem::replace(&mut self.facts, saved);
         forget(&mut self.facts, &assigned_in(b));
-        got
+        Ok(ArmValue { got: got?, facts })
     }
 
     fn stmt(&mut self, s: &mut Stmt, env: &mut HashMap<String, Ty>) -> R<()> {
@@ -1383,12 +1502,15 @@ impl Lower {
                         counters.push((n.clone(), if up { f.0 } else { f.1 }, up));
                     }
                 }
-                self.passes(cond, body, env);
+                if !self.optimizing {
+                    self.passes(cond, body, env);
+                }
                 let noted = (
                     self.notes.len(),
                     self.never_fail.len(),
                     self.accesses.len(),
                     self.passes.len(),
+                    self.rewrites,
                 );
                 loop {
                     // (a walk that is tried again says what it found again)
@@ -1396,6 +1518,7 @@ impl Lower {
                     self.never_fail.truncate(noted.1);
                     self.accesses.truncate(noted.2);
                     self.passes.truncate(noted.3);
+                    self.rewrites = noted.4;
                     *body = original.clone();
                     self.facts = before.clone();
                     forget(&mut self.facts, &changed);
@@ -1413,7 +1536,7 @@ impl Lower {
                     let mut c = cond.clone();
                     self.plain(&mut c, env)?;
                     let saved = self.facts.clone();
-                    self.decided(&c, env, true);
+                    self.decided(&mut c, env, true);
                     self.learn(&c, true, env);
                     self.loops.push(format!("while {}", short(&c)));
                     let walked = self.block(body, env, None);
@@ -1507,9 +1630,9 @@ impl Lower {
         }
     }
 
-    fn func(&mut self, f: &mut Func) -> R<()> {
+    fn func(&mut self, f: &mut Func, entry: Option<&HashMap<String, Span>>) -> R<()> {
         self.func = f.name.clone();
-        self.facts.clear();
+        self.facts = entry.cloned().unwrap_or_default();
         let mut env: HashMap<String, Ty> = HashMap::new();
         for p in &f.params {
             env.insert(p.name.clone(), p.ty);
@@ -1675,36 +1798,44 @@ fn erase_func(f: &mut Func, types: &HashMap<&'static str, Info>) {
 /// `T:check`, `T:from`, `T:op+`, `T:checked` and `T.method`, for `inline_members` to put in place once consts are
 /// worked out.
 pub fn lower(m: &mut Module) -> R<HashSet<String>> {
-    lower_noting(m).map(|r| r.0)
+    lower_module(m, false).map(|r| r.0)
 }
 
 /// Like `lower`, and says what it proved and what it left a test for, one line each, for the report: each value
 /// given a type with no test, each byte read with or without its length test, each match, and each check added
 /// where a function starts. It also lists each if or while test that what is known there decides.
 pub fn lower_noting(m: &mut Module) -> R<(HashSet<String>, Notes)> {
+    lower_module(m, true)
+}
+
+pub(crate) fn lower_module(m: &mut Module, reporting: bool) -> R<(HashSet<String>, Notes)> {
     let typed = |f: &Func| {
         f.params
             .iter()
             .map(|p| p.ty)
             .chain(f.results.iter().copied())
-            .any(|t| user(t).is_some())
+            .any(|t| user(t).is_some() || t == Ty::Bool)
     };
-    if !m.items.iter().any(|i| match i {
-        Item::UserType(_) => true,
-        Item::Func(f) => typed(f),
-        // (refused below: an import gives plain wasm values)
-        Item::Import(i) => i
-            .params
-            .iter()
-            .map(|p| p.ty)
-            .chain(i.results.iter().copied())
-            .any(|t| user(t).is_some()),
+    // Ordinary integer code also has useful loop bounds and memory spans.
+    if !reporting
+        && !m.items.iter().any(|i| match i {
+            Item::UserType(_) => true,
+            Item::Func(f) => typed(f),
+            // (refused below: an import gives plain wasm values)
+            Item::Import(i) => i
+                .params
+                .iter()
+                .map(|p| p.ty)
+                .chain(i.results.iter().copied())
+                .any(|t| user(t).is_some() || t == Ty::Bool),
 
-        _ => false,
-    }) {
+            _ => false,
+        })
+    {
         return Ok((
             HashSet::new(),
             Notes {
+                entry: EntryRanges::new(),
                 proofs: vec![],
                 never_fail: vec![],
                 accesses: vec![],
@@ -1716,27 +1847,8 @@ pub fn lower_noting(m: &mut Module) -> R<(HashSet<String>, Notes)> {
     // A param of a type, or with a range, is a promise every caller is held to. A caller the compiler cannot see
     // (the host, a call_indirect) is not, so such a function tests those params when it starts (see `guard`).
     let outside = reached_from_outside(m);
-    let mut l = Lower {
-        types: HashMap::new(),
-        sigs: HashMap::new(),
-        consts: HashMap::new(),
-        values: HashMap::new(),
-        globals: HashMap::new(),
-        made: vec![],
-        count: 0,
-        func: String::new(),
-        result: None,
-        text_at: text_room(m),
-        facts: HashMap::new(),
-        tries: vec![],
-        assume: vec![],
-        broken: HashSet::new(),
-        notes: vec![],
-        never_fail: vec![],
-        loops: vec![],
-        accesses: vec![],
-        passes: vec![],
-    };
+    let mut entry = EntryRanges::new();
+    let mut l = Lower::new(m, false);
     // The members become functions where the type was declared, so consts after it can call them.
     let mut items: Vec<Item> = vec![];
     let mut op_count = 0;
@@ -1921,6 +2033,7 @@ pub fn lower_noting(m: &mut Module) -> R<(HashSet<String>, Notes)> {
         }
     }
     // Signatures and the types of consts and globals, as written.
+    let mut bool_imports = HashSet::new();
     for item in &items {
         match item {
             Item::Func(f) if !l.sigs.contains_key(&f.name) => {
@@ -1933,6 +2046,9 @@ pub fn lower_noting(m: &mut Module) -> R<(HashSet<String>, Notes)> {
                 );
             }
             Item::Import(i) => {
+                if i.results == [Ty::Bool] {
+                    bool_imports.insert(i.name.clone());
+                }
                 if !l.sigs.contains_key(&i.name) {
                     l.sigs.insert(
                         i.name.clone(),
@@ -1997,9 +2113,34 @@ pub fn lower_noting(m: &mut Module) -> R<(HashSet<String>, Notes)> {
     // Check each item in order, putting the consts made for its literals just before it.
     let mut out: Vec<Item> = vec![];
     for mut item in items {
+        // Make the conversion visible to range checking, including in `read() as int`.
+        if !bool_imports.is_empty() {
+            crate::comptime::each_item_expr_mut(&mut item, &mut |e| {
+                if let Expr::Call(n, _) = e
+                    && bool_imports.contains(n)
+                {
+                    let call = std::mem::replace(e, Expr::Lit(LitVal::Int(0), None));
+                    *e = canonical_bool(call);
+                }
+            });
+        }
         match &mut item {
             Item::Func(f) if !members.contains(&f.name) => {
-                l.func(f)?;
+                l.func(f, None)?;
+                // Only closed, checked numeric signatures are assumptions at
+                // entry. External functions must execute their guards first.
+                if !outside.contains_key(&f.name) {
+                    for p in &f.params {
+                        if let Ty::User(n) = p.ty
+                            && let Some((_, span)) = ranged(n)
+                        {
+                            entry
+                                .entry(f.name.clone())
+                                .or_default()
+                                .insert(p.name.clone(), span);
+                        }
+                    }
+                }
                 if outside.contains_key(&f.name) {
                     let checked: Vec<String> = f
                         .params
@@ -2171,6 +2312,7 @@ pub fn lower_noting(m: &mut Module) -> R<(HashSet<String>, Notes)> {
     Ok((
         members,
         Notes {
+            entry,
             proofs: l.notes,
             never_fail: l.never_fail,
             accesses: l.accesses,
@@ -2184,8 +2326,63 @@ pub fn lower_noting(m: &mut Module) -> R<(HashSet<String>, Notes)> {
     ))
 }
 
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Rewrites {
+    pub tests: usize,
+    pub offsets: usize,
+}
+
+/// Run the same flow analysis again after constants and inlined arguments
+/// have become visible. Only the optimized tree is changed. Entry guards
+/// are still present, so their facts apply only after the guard succeeds.
+pub(crate) fn optimize_ranges(m: &mut Module, entry: &EntryRanges) -> Rewrites {
+    use crate::comptime::{Node, each_expr_node, each_node};
+    let mut lower = Lower::new(m, true);
+    for item in &mut m.items {
+        let Item::Func(f) = item else { continue };
+        // Keep stack operands and assignments inside expressions intact.
+        // A string-keyed environment also cannot represent shadowed locals.
+        let mut names = HashSet::new();
+        let mut skip = f
+            .params
+            .iter()
+            .map(|p| &p.name)
+            .chain(f.locals.iter().map(|l| &l.name))
+            .any(|n| !names.insert(n.clone()));
+        let mut candidate = false;
+        let mut check = |node: Node| match node {
+            Node::Expr(Expr::Tee(..)) | Node::Stmt(Stmt::Let(..)) => skip = true,
+            Node::Stmt(Stmt::Local(l)) => skip |= !names.insert(l.name.clone()),
+            Node::Expr(
+                Expr::Block { params, .. } | Expr::Loop { params, .. } | Expr::If { params, .. },
+            ) if !params.is_empty() => skip = true,
+            Node::Expr(Expr::If { .. }) | Node::Stmt(Stmt::While { .. }) => candidate = true,
+            Node::Expr(Expr::Op { name, .. })
+                if name.contains(".load") || name.contains(".store") =>
+            {
+                candidate = true
+            }
+            _ => {}
+        };
+        for e in f.locals.iter().filter_map(|l| l.init.as_ref()) {
+            each_expr_node(e, &mut check);
+        }
+        each_node(&f.body, &mut check);
+        if candidate && !skip {
+            let initial = entry.get(&f.name);
+            lower
+                .func(f, initial)
+                .expect("validated function with user types erased");
+        }
+    }
+    lower.rewrites
+}
+
+pub(crate) type EntryRanges = HashMap<String, HashMap<String, Span>>;
+
 /// What `lower_noting` says for the report.
 pub struct Notes {
+    pub(crate) entry: EntryRanges,
     /// what was proved, and each test the types kept
     pub proofs: Vec<String>,
     /// tests written in the source that always come out the same way, so they (or part of them) can go
@@ -2350,6 +2547,8 @@ fn fold(e: &Expr, values: &HashMap<String, i128>) -> Option<i128> {
 #[derive(Clone, Debug)]
 pub struct Access {
     pub func: String,
+    /// None denotes the default (first) memory.
+    pub memory: Option<String>,
     /// the address, with any `offset=` added in
     pub addr: Expr,
     /// the first and last byte it can touch, when that is known
@@ -2358,18 +2557,44 @@ pub struct Access {
     pub what: String,
 }
 
-enum Len {
+enum Len<'a> {
     Bytes(i128),
-    Expr(Expr),
+    Expr(&'a Expr),
 }
 
-/// The address an instruction reads or writes (its `offset=` added in) and how many bytes from there; None for
-/// one that touches no memory, or another memory than the first.
-fn access_of(name: &str, keys: &[(String, Imm)], args: &[Expr]) -> Option<(Expr, Len)> {
-    if keys.iter().any(|k| k.0.ends_with("mem")) {
-        return None;
+/// Visit each memory operand, including both sides of a copy. Natural alignment in the
+/// opcode table gives the actual width, independent of the instruction's alignment hint.
+fn access_of(
+    name: &str,
+    keys: &[(String, Imm)],
+    args: &[Expr],
+    mut visit: impl FnMut(Option<String>, Expr, Len<'_>),
+) {
+    let Some(row) = crate::instr::row(name).filter(|r| r.mem) else {
+        return;
+    };
+    let memory = |key: &str| {
+        keys.iter().find_map(|(k, v)| match v {
+            Imm::Word(m) if k == key => Some(m.clone()),
+            _ => None,
+        })
+    };
+    match (name, args) {
+        ("memory.copy", [dst, src, len]) => {
+            visit(memory("dst_mem"), dst.clone(), Len::Expr(len));
+            visit(memory("src_mem"), src.clone(), Len::Expr(len));
+            return;
+        }
+        ("memory.fill" | "memory.init", [dst, _, len]) | ("memory.discard", [dst, len]) => {
+            visit(memory("mem"), dst.clone(), Len::Expr(len));
+            return;
+        }
+        ("memory.size" | "memory.grow", _) => return,
+        _ => {}
     }
-    let first = args.first()?.clone();
+    let Some(first) = args.first().cloned() else {
+        return;
+    };
     let addr = match keys.iter().find(|k| k.0 == "offset").map(|k| &k.1) {
         None | Some(Imm::Num(0)) => first,
         Some(Imm::Num(n)) => Expr::Binary(
@@ -2381,31 +2606,7 @@ fn access_of(name: &str, keys: &[(String, Imm)], args: &[Expr]) -> Option<(Expr,
             Expr::Binary(BinOp::Add, Box::new(first), Box::new(Expr::Var(w.clone())))
         }
     };
-    if name == "memory.fill" && args.len() == 3 {
-        return Some((addr, Len::Expr(args[2].clone())));
-    }
-    let (ty, op) = name.split_once('.')?;
-    let base = match ty {
-        "i32" | "f32" => 4,
-        "i64" | "f64" => 8,
-        "v128" => 16,
-        _ => return None,
-    };
-    let op = op.strip_prefix("atomic.").unwrap_or(op);
-    let rest = op
-        .strip_prefix("load")
-        .or_else(|| op.strip_prefix("store"))?;
-    // load8_u, store16, load32_zero, load8x8_s, load16_lane, load8_splat: the number after load or store is the
-    // width, except NxM, which reads 8
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    let bytes = if digits.is_empty() {
-        base
-    } else if rest[digits.len()..].starts_with('x') {
-        8
-    } else {
-        digits.parse::<i128>().ok()? / 8
-    };
-    Some((addr, Len::Bytes(bytes)))
+    visit(memory("mem"), addr, Len::Bytes(1i128 << row.align));
 }
 
 /// An expression as one line of text for the report, cut short when long.
@@ -2473,6 +2674,25 @@ fn cmp_spans(op: BinOp, x: Span, y: Span) -> Option<bool> {
     }
 }
 
+/// A known result alone does not license removing evaluation. In particular
+/// a load, conversion, division or call can trap even when its result is bounded.
+fn discardable(e: &Expr) -> bool {
+    match e {
+        Expr::Lit(..) | Expr::Var(_) => true,
+        Expr::Unary(_, x) => discardable(x),
+        Expr::Binary(op, a, b) => {
+            !matches!(op, BinOp::Div | BinOp::Rem) && discardable(a) && discardable(b)
+        }
+        Expr::Op { name, args, .. } => {
+            matches!(
+                name.as_str(),
+                "i32.lt_u" | "i32.le_u" | "i64.lt_u" | "i64.le_u" | "i32.and" | "i64.and"
+            ) && args.iter().all(discardable)
+        }
+        _ => false,
+    }
+}
+
 /// The block always ends by leaving: a return, a branch out, or a trap.
 fn exits(b: &Block) -> bool {
     b.tail.is_none()
@@ -2530,7 +2750,10 @@ fn forget(facts: &mut HashMap<String, Span>, names: &HashSet<String>) {
 /// whole; `v >= 0 && v % 4 == 0` is 0 and up, not whole (the rest is tried value by value).
 /// (Also used by glue.rs, to tell when a type's names cover every value it allows.)
 pub fn check_range(f: &Func) -> (Option<Span>, bool) {
-    let Some(w) = Width::of(f.params[0].ty) else {
+    let [param] = f.params.as_slice() else {
+        return (None, false);
+    };
+    let Some(w) = Width::of(param.ty) else {
         return (None, false);
     };
     let Some(tail) = &f.body.tail else {
@@ -2599,7 +2822,7 @@ pub fn check_range(f: &Func) -> (Option<Span>, bool) {
                 if matches!(
                     name.as_str(),
                     "i32.lt_u" | "i32.le_u" | "i64.lt_u" | "i64.le_u"
-                ) && matches!(&args[0], Expr::Var(n) if n == p) =>
+                ) && matches!(args.as_slice(), [Expr::Var(n), _] if n == p) =>
             {
                 match literal_span(&args[1], w) {
                     Some((c, c2)) if c == c2 && c >= 0 => {
@@ -2725,14 +2948,28 @@ fn learn_into(
                     "i32.lt_u" | "i32.le_u" | "i64.lt_u" | "i64.le_u"
                 ) =>
         {
-            if let Expr::Var(n) = &args[0]
-                && let Some(w) = env.get(n).and_then(|t| Width::of(*t))
-                && let Some(c) = span_of(facts, &args[1], w)
+            let [x, limit] = args.as_slice() else { return };
+            // A ranged parameter with a nonzero lower bound uses
+            // le_u(x - lo, hi - lo). Only learn a single, nonwrapping span.
+            let (n, lo) = match x {
+                Expr::Var(n) => (n, 0),
+                Expr::Binary(BinOp::Sub, a, b) => match (&**a, &**b) {
+                    (Expr::Var(n), Expr::Lit(LitVal::Int(lo), _)) => (n, *lo),
+                    _ => return,
+                },
+                _ => return,
+            };
+            if let Some(w) = env.get(n).and_then(|t| Width::of(*t))
+                && w.fit((lo, lo)).is_some()
+                && let Some(c) = span_of(facts, limit, w)
                 && c.0 >= 0
             {
-                let top = if name.ends_with("lt_u") { c.1 - 1 } else { c.1 };
+                let top = lo + c.1 - i128::from(name.ends_with("lt_u"));
+                if top > w.range().1 {
+                    return;
+                }
                 let r = facts.get(n).copied().unwrap_or(w.range());
-                facts.insert(n.clone(), meet(r, (0, top)));
+                facts.insert(n.clone(), meet(r, (lo, top)));
             }
         }
         _ => {}
@@ -2748,6 +2985,47 @@ struct Known<'a> {
 }
 
 impl Known<'_> {
+    /// An i32 addition wraps where a memory offset traps. Move it only
+    /// when the base is nonnegative and the full sum fits an unsigned i32.
+    fn offset(&self, a: &Expr, b: &Expr) -> Option<(Expr, i128)> {
+        let (x, c) = match (a, b) {
+            (Expr::Lit(LitVal::Int(n), None | Some(Ty::Int)), x)
+            | (x, Expr::Lit(LitVal::Int(n), None | Some(Ty::Int))) => (x, *n),
+            _ => return None,
+        };
+        if c <= 0
+            || matches!(x, Expr::Lit(..))
+            || self.ty_of(x) != Some(Ty::Int)
+            || !assigned_in_expr(x).is_empty()
+        {
+            return None;
+        }
+        let (lo, hi) = self.span(x, Width::of(Ty::Int)?)?;
+        (lo >= 0 && c <= u32::MAX as i128 - hi).then(|| (x.clone(), c))
+    }
+
+    fn simplify(&self, e: &mut Expr) -> usize {
+        if !discardable(e) {
+            return 0;
+        }
+        if let Some(b) = self.decide(e) {
+            *e = Expr::Lit(LitVal::Int(i128::from(b)), Some(Ty::Bool));
+            1
+        } else if let Expr::Binary(op @ (BinOp::AndAlso | BinOp::OrElse), a, b) = e {
+            let changed = self.simplify(a) + self.simplify(b);
+            // The neutral right operand may be dropped while preserving
+            // evaluation of the left. fold_expr handles a literal on the left.
+            if let Expr::Lit(LitVal::Int(n), Some(Ty::Bool)) = **b
+                && (n != 0) == (*op == BinOp::AndAlso)
+            {
+                *e = (**a).clone();
+            }
+            changed
+        } else {
+            0
+        }
+    }
+
     /// The type of a plain expression, where it can be seen without working it all out.
     fn ty_of(&self, e: &Expr) -> Option<Ty> {
         let t = match e {
@@ -2890,7 +3168,12 @@ impl Known<'_> {
                 BinOp::Mul => {
                     let (a, b) = two(a, b);
                     let (a, b) = (a?, b?);
-                    let c = [a.0 * b.0, a.0 * b.1, a.1 * b.0, a.1 * b.1];
+                    let c = [
+                        a.0.checked_mul(b.0)?,
+                        a.0.checked_mul(b.1)?,
+                        a.1.checked_mul(b.0)?,
+                        a.1.checked_mul(b.1)?,
+                    ];
                     (*c.iter().min().unwrap(), *c.iter().max().unwrap())
                 }
                 BinOp::And => match two(a, b) {
@@ -2959,7 +3242,7 @@ impl Known<'_> {
                     "clz" | "ctz" | "popcnt" => (0, bits as i128),
                     "eqz" | "eq" | "ne" | "lt_s" | "lt_u" | "le_s" | "le_u" | "gt_s" | "gt_u"
                     | "ge_s" | "ge_u" => (0, 1),
-                    "and" => self.span(
+                    "and" if args.len() == 2 => self.span(
                         &Expr::Binary(
                             BinOp::And,
                             Box::new(args[0].clone()),
@@ -2967,7 +3250,7 @@ impl Known<'_> {
                         ),
                         w,
                     )?,
-                    "rem_u" => {
+                    "rem_u" if args.len() == 2 => {
                         let b = self.span(&args[1], w)?;
                         if b.0 <= 0 {
                             return None;
@@ -2977,7 +3260,7 @@ impl Known<'_> {
                             _ => (0, b.1 - 1),
                         }
                     }
-                    "shr_u" => {
+                    "shr_u" if args.len() == 2 => {
                         let k = self.span(&args[1], w)?;
                         if k.0 != k.1 || k.0 <= 0 || k.0 >= bits as i128 {
                             return None;
@@ -2992,6 +3275,7 @@ impl Known<'_> {
                 }
             }
             Expr::If {
+                label: None,
                 cond,
                 then,
                 els: Some(els),
@@ -3070,6 +3354,10 @@ impl Lower {
     /// What holds when `cond` came out `holds`: `x >= 0 && x <= 64` true, or `x < 0 || x > 64` false, says x is
     /// 0 to 64. Only comparisons of a local with something whose span is known count.
     fn learn(&mut self, cond: &Expr, holds: bool, env: &HashMap<String, Ty>) {
+        // An assignment later in the condition may invalidate an earlier test.
+        if !assigned_in_expr(cond).is_empty() {
+            return;
+        }
         learn_into(
             &mut self.facts,
             &self.values,
@@ -3081,9 +3369,6 @@ impl Lower {
         );
     }
 
-    /// A plain number where a `t` is expected: taken when every value it can have passes t's check (see the top
-    /// of this section), else an error saying how to make one.
-    /// A line for the report, saying which function it is about.
     /// Notes the most passes a counting loop can make each time it starts, when the facts before it give that:
     /// `while i < n` where i only ever goes up by a fixed step, at least once a pass (a statement of the body
     /// itself, with no `continue` to skip it), and n is not changed in the loop. From i's lowest start to n's
@@ -3107,7 +3392,7 @@ impl Lower {
         if !names_read(bound).is_disjoint(&changed) || !assigned_in_expr(cond).is_empty() {
             return;
         }
-        // every change to i adds the same positive step; one of them is a statement of the body itself
+        // Require exactly one update, directly in the body.
         let step_of = |e: &Expr| match e {
             Expr::Binary(BinOp::Add, a, b) if matches!(&**a, Expr::Var(v) if v == i) => {
                 match &**b {
@@ -3142,7 +3427,9 @@ impl Lower {
             .iter()
             .any(|s| matches!(s, Stmt::Assign(m, e) if m == i && step_of(e).is_some()));
         let Some(&step) = steps.first() else { return };
-        if other || skips || !top || steps.iter().any(|c| *c != step) {
+        // Multiple updates can wrap even when the first one cannot. A single
+        // top-level update also rules out extra steps in nested loops.
+        if other || skips || !top || steps.len() != 1 {
             return;
         }
         let Some(w) = env.get(i).and_then(|t| Width::of(*t)) else {
@@ -3196,6 +3483,7 @@ impl Lower {
     fn access(
         &mut self,
         name: &str,
+        imms: &[Imm],
         keys: &[(String, Imm)],
         args: &[Expr],
         env: &HashMap<String, Ty>,
@@ -3206,52 +3494,58 @@ impl Lower {
         {
             return;
         }
-        let Some((addr, len)) = access_of(name, keys, args) else {
-            return;
-        };
-        let known = self.known(env);
-        let w = Width::of(Ty::Int).expect("int has a width");
-        let span = known.span(&addr, w).and_then(|a| {
-            let n = match &len {
-                Len::Bytes(n) => (*n, *n),
-                Len::Expr(e) => known.span(e, w)?,
+        access_of(name, keys, args, |memory, addr, len| {
+            let known = self.known(env);
+            let w = Width::of(Ty::Int).expect("int has a width");
+            let n = match len {
+                Len::Bytes(n) => Some((n, n)),
+                Len::Expr(e) => known.span(e, w),
             };
-            // (nothing is touched when the length is 0; and an address that may be negative is, unsigned, one
-            // that may be anywhere: as good as unknown)
-            (n.0 >= 1 && a.0 >= 0).then_some((a.0, a.1 + n.1 - 1))
-        });
-        self.accesses.push(Access {
-            func: self.func.clone(),
-            what: short(&Expr::Op {
-                name: name.to_string(),
-                imms: vec![],
-                keys: keys.to_vec(),
-                args: args.to_vec(),
-            }),
-            addr,
-            span,
+            if n == Some((0, 0)) {
+                return;
+            }
+            // Lengths and addresses are unsigned, so a negative lower bound is unknown.
+            let span = n
+                .zip(known.span(&addr, w))
+                .and_then(|(n, a)| (n.0 >= 0 && a.0 >= 0).then_some((a.0, a.1 + n.1 - 1)));
+            self.accesses.push(Access {
+                func: self.func.clone(),
+                memory,
+                what: short(&Expr::Op {
+                    name: name.to_string(),
+                    imms: imms.to_vec(),
+                    keys: keys.to_vec(),
+                    args: args.to_vec(),
+                }),
+                addr,
+                span,
+            });
         });
     }
 
-    /// A kept test's line, saying when it sits in a loop: there it runs on every pass, so it is the one to prove
-    /// away first.
+    /// Nesting tells us where a check can run. A branch, short circuit or
+    /// early exit may skip it on any particular pass.
     fn in_loop(&self, what: String) -> String {
         match self.loops.last() {
-            Some(l) => format!("{what}; inside `{l}`, so it runs on every pass"),
+            Some(l) => format!("{what}; inside `{l}`, frequency depends on control flow"),
             None => what,
         }
     }
 
     /// Notes an if or while test (`looping`) written in the source that always comes out the same way here, or a
     /// comparison inside its `&&` and `||` that does: the facts that decide it hold (they are the ones the range
-    /// proofs use), so that test can go. Nothing is changed: the report says it, and the writer decides.
-    fn decided(&mut self, cond: &Expr, env: &HashMap<String, Ty>, looping: bool) {
+    /// proofs use). Only the pass on the validated, inlined tree may rewrite it.
+    fn decided(&mut self, cond: &mut Expr, env: &HashMap<String, Ty>, looping: bool) {
+        if self.optimizing {
+            self.rewrites.tests += self.known(env).simplify(cond);
+            return;
+        }
         // (code the compiler made itself: members, tries, tests and the like have a `:` in their name)
         if self.func.is_empty() || self.func == "build" || self.func.contains(':') {
             return;
         }
         let reads_local = |e: &Expr| names_read(e).iter().any(|n| env.contains_key(n));
-        if !reads_local(cond) {
+        if !reads_local(cond) || !discardable(cond) {
             return;
         }
         let known = self.known(env);

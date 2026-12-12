@@ -7,9 +7,8 @@
 //!   `x >= 1 && x <= 31` becomes one unsigned compare, `i32.le_u(x - 1, 30)`.
 //! - merging: functions with the same type, locals and body become one.
 //!
-//! Only changes that never make code slower or bigger are made unasked (inlining follows the goal). Changes
-//! that trade one for the other are suggested by the report instead (`number_hints`, and the loop report),
-//! so what a source compiles to stays predictable.
+//! - range propagation after inlining, specialization of literal calls, and
+//!   dense integer dispatch. Speed builds can also hoist invariant arithmetic.
 //! - tree shaking: functions, imports, globals and memory that nothing
 //!   exported can reach are removed.
 //!
@@ -17,12 +16,17 @@
 //! type-checked by an exact compile, so these passes can trust the types.
 
 use crate::ast::*;
+use crate::usertypes::EntryRanges;
 use std::collections::{HashMap, HashSet};
+
+mod dispatch;
+mod hoist;
+mod specialize;
 
 /// Functions up to this many syntax-tree nodes are inlined at every call (with no goal given).
 const INLINE_SIZE: usize = 16;
 
-/// What the optimizer aims for. Only inlining differs; folding, tree shaking and data joining help both.
+/// What the optimizer aims for when trading code size against runtime work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Goal {
     /// No goal given: inline functions of up to `INLINE_SIZE` nodes, and functions with one caller.
@@ -58,6 +62,10 @@ pub fn optimize(m: &mut Module) {
 
 /// Optimizes `m` for `goal`, and says what the optimizer left undone and why (see `Notes`).
 pub fn optimize_for(m: &mut Module, goal: Goal) -> Notes {
+    optimize_with_ranges(m, goal, &EntryRanges::new())
+}
+
+pub(crate) fn optimize_with_ranges(m: &mut Module, goal: Goal, entry: &EntryRanges) -> Notes {
     let funcs_before: Vec<String> = m
         .items
         .iter()
@@ -69,7 +77,7 @@ pub fn optimize_for(m: &mut Module, goal: Goal) -> Notes {
     let mut notes = Notes::default();
     // what each size trial did to the bytes (after minus before), by function
     let mut trials: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
-    let size_kept = inline(m, goal, &mut trials);
+    let size_kept = inline(m, goal, &mut trials, entry);
     let saved: Vec<String> = trials
         .iter()
         .filter(|t| *t.1 < 0)
@@ -95,8 +103,26 @@ pub fn optimize_for(m: &mut Module, goal: Goal) -> Notes {
             "{n} kept as a call: inlining it would add {d} bytes"
         ));
     }
+    let rewrites = crate::usertypes::optimize_ranges(m, entry);
     let (merged, data_note) = finish(m);
-    notes.speed = kept_calls(m, goal, &size_kept);
+    if rewrites.tests + rewrites.offsets > 0 {
+        let line = format!(
+            "range proofs after inlining, before dead code removal: simplified conditions {}, address additions folded into offsets {}",
+            rewrites.tests, rewrites.offsets
+        );
+        if goal == Goal::Size {
+            notes.size.push(line);
+        } else {
+            notes.speed.push(line);
+        }
+    }
+    if goal == Goal::Speed {
+        hoist::run(m, &mut notes);
+    } else {
+        specialize::run(m, goal, &mut notes);
+    }
+    notes.speed.extend(kept_calls(m, goal, &size_kept));
+    dispatch::run(m, goal, &mut notes);
     let after: HashSet<String> = m
         .items
         .iter()
@@ -649,8 +675,9 @@ fn shipped_sizes(m: &Module) -> Option<(i64, i64)> {
 
 /// The bytes `m` would compile to once optimizing is finished, leaving out custom sections such as names (the
 /// shipped size). None if it does not compile, which a trial then treats as "no".
-fn finished_size(m: &Module) -> Option<usize> {
+fn finished_size(m: &Module, entry: &EntryRanges) -> Option<usize> {
     let mut t = m.clone();
+    crate::usertypes::optimize_ranges(&mut t, entry);
     finish(&mut t);
     let wasm = crate::compile::compile_with(&t, true).ok()?;
     crate::without_custom_sections(&wasm).ok().map(|w| w.len())
@@ -1607,6 +1634,7 @@ fn inline(
     m: &mut Module,
     goal: Goal,
     trials: &mut std::collections::BTreeMap<String, i64>,
+    entry: &EntryRanges,
 ) -> HashMap<String, String> {
     // Functions a size trial kept as calls. They stay kept: they are leaves when tried, so their bodies do not
     // change later, and their callers must be able to become leaves in turn.
@@ -1672,14 +1700,17 @@ fn inline(
         // Leaves first: a function that calls another candidate waits for a later round, so its size is
         // judged with those calls already in place. Otherwise a small helper would make its caller look
         // small too, and the caller would be copied into every call site.
-        let mut cands: HashMap<String, (Func, HashSet<String>)> = cands
+        let cands: HashMap<String, (Func, HashSet<String>)> = cands
             .iter()
             .filter(|(n, _)| graph[n].iter().all(|c| !cands.contains_key(c)))
             .map(|(n, v)| (n.clone(), v.clone()))
             .collect();
         if goal == Goal::Size && !cands.is_empty() {
-            // Try each one alone against the module as it is: inline it only when the bytes do not grow.
-            let before = finished_size(m);
+            // Trial against the last accepted build. Two independent savings
+            // can overlap (e.g. through merging or dead function removal).
+            let mut before = finished_size(m, entry);
+            let mut accepted = false;
+            let previously_kept = size_kept.len();
             // (a function nothing calls has nothing to inline)
             let mut names: Vec<String> = cands
                 .keys()
@@ -1691,11 +1722,16 @@ fn inline(
                 let one: HashMap<String, (Func, HashSet<String>)> =
                     [(n.clone(), cands[&n].clone())].into_iter().collect();
                 let mut trial = m.clone();
-                inline_round(&mut trial, &one, &globals);
-                let after = finished_size(&trial);
+                if !inline_round(&mut trial, &one, &globals) {
+                    continue;
+                }
+                let after = finished_size(&trial, entry);
                 match (before, after) {
                     (Some(b), Some(a)) if a <= b => {
                         trials.insert(n.clone(), a as i64 - b as i64);
+                        *m = trial;
+                        before = Some(a);
+                        accepted = true;
                     }
                     (Some(b), Some(a)) => {
                         trials.insert(n.clone(), a as i64 - b as i64);
@@ -1703,15 +1739,17 @@ fn inline(
                             n.clone(),
                             format!("kept as a call: inlining it would add {} bytes", a - b),
                         );
-                        cands.remove(&n);
                     }
                     _ => {
                         size_kept
                             .insert(n.clone(), "kept as a call: its trial build failed".into());
-                        cands.remove(&n);
                     }
                 }
             }
+            if !accepted && size_kept.len() == previously_kept {
+                return size_kept;
+            }
+            continue;
         }
         if cands.is_empty() {
             return size_kept;

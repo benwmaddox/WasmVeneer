@@ -6,8 +6,8 @@ const USAGE: &str = "usage:
                                              compile to a wasm binary (--strip-names leaves out the
                                              debug names section)
   wasmveneer build <file.vn|file.wasm> --count [-o out.wasm] [--goal speed|size]
-                                             the module the report looks at, with an exported counter
-                                             (`count fn F loop N`) on each function and loop, for a
+                                             exported counters on functions, loops and their if arms
+                                             (e.g. `count fn F loop N if K then`), for a
                                              benchmark to read and write out as lines `name value`
   wasmveneer test <file.vn>                  run the file's `test \"name\" { assert(...); }` blocks, both
                                              exact and optimized
@@ -18,7 +18,9 @@ const USAGE: &str = "usage:
   wasmveneer wat <file.vn|file.wasm> [--exact] [--goal speed|size] [--offsets]
                                              compile (or read) and print wat text
   wasmveneer report <file.vn|file.wasm> [--goal speed|size] [--against earlier.vn|earlier.wasm]
-                    [--wasm-opt] [--counts counts.txt]
+                    [--wasm-opt] [--counts counts.txt] [--compare-goals]
+                                             --compare-goals builds one .vn for all three goals and
+                                             compares shipped bytes, gzip and static instruction counts
                                              --wasm-opt compares with Binaryen's wasm-opt -Oz and -O3
                                              (WASM_OPT or the PATH); --counts ranks loops by what a
                                              benchmark of the `build --count` module measured
@@ -102,6 +104,18 @@ fn run(args: &[String]) -> Result<(), String> {
     };
     let (cmd, rest) = args.split_first().ok_or(USAGE)?;
     let file = rest.first().ok_or(USAGE)?;
+    let compare_goals = rest.iter().any(|a| a == "--compare-goals");
+    if compare_goals
+        && (cmd != "report"
+            || !file.ends_with(".vn")
+            || mode == wasmveneer::Mode::Exact
+            || rest.iter().any(|a| a == "--against"))
+    {
+        return Err(
+            "--compare-goals needs a report on one .vn source file without --against or --exact"
+                .into(),
+        );
+    }
     match cmd.as_str() {
         "build" => {
             let mut wasm = if rest.iter().any(|a| a == "--count") {
@@ -227,11 +241,13 @@ fn run(args: &[String]) -> Result<(), String> {
                 wasm_opt: rest.iter().any(|a| a == "--wasm-opt"),
                 counts,
             };
-            print!(
-                "{}",
+            let report = if compare_goals {
+                wasmveneer::report_compare_goals(&text(file)?, goal, &extras)
+            } else {
                 wasmveneer::report_with(&read(file)?, file.ends_with(".vn"), goal, &extras)
-                    .map_err(|e| format!("{file}: {e}"))?
-            );
+            }
+            .map_err(|e| format!("{file}: {e}"))?;
+            print!("{report}");
         }
         "decompile" => {
             // typed unless asked for the plain form (both compile back to the same code)

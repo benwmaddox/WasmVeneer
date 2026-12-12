@@ -72,8 +72,9 @@ fn range_checks_fold_and_keep_answers() {
         );
     }
     let text = decompile_bytes(&opt).unwrap();
-    // seven ranges fold in f (not the empty one) and one in g
-    assert_eq!(text.matches("i32.le_u").count(), 7, "{text}");
+    // The full i32 range needs no test. Six other ranges fold in f and one in g.
+    assert_eq!(text.matches("i32.le_u").count(), 6, "{text}");
+    assert!(!text.contains("2147483647"), "{text}");
     assert_eq!(text.matches("i64.le_u").count(), 1, "{text}");
 }
 
@@ -96,7 +97,10 @@ fn same_functions_merge() {
     let text = decompile_bytes(&opt).unwrap();
     // a and b become one, c and d one; e names its param differently, so it stays apart
     // (definitions have bodies; `export "b" fn a;` lines give a function another name)
-    let defs = text.lines().filter(|l| l.contains("fn ") && l.contains('{')).count();
+    let defs = text
+        .lines()
+        .filter(|l| l.contains("fn ") && l.contains('{'))
+        .count();
     assert_eq!(defs, 3, "{text}");
     assert_eq!(call::<(), i32>(&opt, "a", ()), 65536);
     assert_eq!(call::<(), i32>(&opt, "b", ()), 65536);
