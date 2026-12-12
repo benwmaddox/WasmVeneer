@@ -17,6 +17,7 @@ cargo run -- wat file.vn
 cargo run -- test file.vn          (run its `test` blocks, exact and optimized)
 cargo run -- glue file.vn --text-at INPUT   (TypeScript wrappers for the exports)
 cargo run -- report file.vn        (what the optimizer kept, and what each loop does per pass)
+cargo run -- report file.vn --compare-goals  (balanced, size and speed side by side)
 cargo run -- report file.vn --wasm-opt   (compared with Binaryen's wasm-opt -Oz and -O3)
 cargo run -- build file.vn --count       (counters on each loop, for report --counts)
 cargo run -- decompile file.wasm   (or file.wat)
@@ -34,7 +35,9 @@ Signed and unsigned share a wasm type. The sign picks the instruction:
 **bool.** Comparisons give `bool`. `if`, `while`, `br_if` and `select` need a `bool`,
 so write `x != 0` rather than `x` (it costs nothing: wasm already treats nonzero as true).
 `!b`, `a && b` and `a || b` (both skip the right side when they can), and `&`, `|`, `^`,
-`==`, `!=` on two bools. `b as int` gives 0 or 1.
+`==`, `!=` on two bools. `b as int` gives 0 or 1. Externally callable functions
+normalize boolean parameters before local initializers run. Direct calls to imports
+returning one boolean also normalize a nonzero host value to 1.
 
 **Operators** follow Rust's precedence: `* / %`, `+ -`, `<< >>`, `&`, `^`, `|`, comparisons, `&&`, `||`.
 `-x`, `!b`, `x as long`. Both sides of an operator must have the same type.
@@ -269,6 +272,22 @@ record Weekday { int name; uint8 weekday; uint8 full_length; uint16 unused; long
 if Weekday[slot].name == name { weekday = Weekday[slot].weekday; }
 ```
 
+Use `auto` on individual fields to let the compiler select storage independently
+of the type used for arithmetic. For example,
+
+```
+use "std/types";
+type Month = Range(1, 12);
+record Date { int year; auto Month month; }
+```
+
+Here `Date.size` is 5, and reads and writes of `month` use one byte. The field
+still requires a `Month`. This works with user types stored as `int` whose check
+gives a nonempty range. The compiler picks the smallest signed or unsigned
+byte or halfword that fits, otherwise four bytes. All build goals use the same
+layout. Widening the range can move later fields and change the record stride,
+so keep explicit widths for fixed host or file layouts.
+
 A record or layout must come before its first use, as consts do. `record` and `layout` are only
 words where one starts, so they still work as names elsewhere.
 
@@ -456,6 +475,10 @@ checks this from the check's range (`v >= 0 && v < 7`), so it also knows the las
 test. The match is a chain of ifs (`if d == 5 || d == 6 { ... } else ...`), and the value is
 tested once per arm, so it must be one that can be worked out again: a local, not a call.
 
+When an `if` or `match` infers a user-defined type from an arm, each value
+must fit that type, including values written before that arm. Each arm uses
+the facts established on its own path.
+
 `fast.vn` uses `Range` for its weekday and month numbers, and builds byte for byte the same.
 
 [examples/opening_hours.vn](examples/opening_hours.vn) puts these together: a shop's week written
@@ -553,12 +576,14 @@ like `--against`: the totals and the functions it changed most. It runs `WASM_OP
 `wasm-opt` on the PATH, and fails if neither runs. On `fast.vn` (wasm-opt 132), `-Oz` leaves
 function bodies 9% smaller, mostly in `render`: a place to look for what this optimizer misses.
 
-`build --count` (on a `.vn` or a built `.wasm`) makes the module the report looks at with an
-exported `long` counter on each function and loop: `count fn render loop 2`, numbered as the
-report numbers loops. Run it in a benchmark, write each `count ...` export as a line
-`name value`, and `report --counts that.txt` ranks the loops by work actually done: passes times
-the expressions in a pass. Give both the same `--goal`: inlining moves loops between functions,
-so counts from another build are refused. In node:
+`build --count` adds exported `long` counters for functions, loops and explicit
+`if` arms in loop bodies. For example, `count fn render loop 2 if 1 then` counts
+entries to the first then arm of the second loop. Run the instrumented build,
+write each counter as a line `name value`, then use `report --counts that.txt`.
+Use the same source and goal for both commands. The report checks the goal and
+weights estimated expressions and loads by measured entries. Early exits,
+short circuits and final failed loop tests can change the totals. With older
+count files, unmeasured arms inherit the parent's count. To save counts in Node,
 
 ```js
 const lines = Object.entries(instance.exports)
@@ -572,15 +597,25 @@ shipped and gzipped bytes, code and data, the functions that grew or shrank most
 and the hints and suggestions that came or went, counted by kind. Keep a build before a change
 to see what the change did.
 
-`--goal speed` or `--goal size` (on `build`, `wat` and `report`) says what to favor when the two
-pull apart, which for now means inlining:
+`report file.vn --compare-goals` builds all three variants and shows shipped
+bytes, estimated gzip bytes, changes from balanced, code and data bytes, and
+static Wasm operator and call counts. Time the uninstrumented builds on the
+same inputs to compare speed. The option takes one source file. Any `--counts`
+or `--wasm-opt` comparison applies to the selected goal.
 
-- **speed** inlines every function that can be, whatever its size or number of callers: a call
-  costs time, a copy only bytes.
-- **size** inlines a function only when a trial build shows the module does not get bigger.
+`build`, `wat` and `report` accept two explicit goals and default to balanced.
+
+- **speed** inlines eligible functions regardless of size and moves repeated,
+  nontrivial integer arithmetic outside `while` loops when its operands are
+  stable and evaluation cannot trap. This can add work to a zero-pass loop.
+- **size** tries inlining against the last accepted build and rejects increases
+  in shipped bytes. Compressed size can move in the other direction.
+- **balanced** favors small functions and single call sites. Both balanced and
+  size also try specializing individual calls with literal arguments when the
+  result folds to a literal or local read.
 
 Functions that call themselves, use `let`, make a tail call or give several results stay calls
-under every goal. With no goal the output is the same as before goals existed.
+under every goal.
 
 Small functions are inlined from the inside out: a function that calls another small one is
 judged by its size once that call is in place, so a tiny helper never makes its caller look small.
@@ -590,9 +625,12 @@ so on), so long, clear names cost nothing in the shipped module.
 
 Errors never depend on the mode: the whole program is type-checked as written first.
 
-The optimizer only makes changes that never make code slower or bigger (inlining follows the
-goal). Changes that trade one for the other, or reshape the program, are suggested by `report`
-with what to write instead, so what a source compiles to stays predictable.
+After inlining, the optimizer checks ranges again. It can remove comparisons
+whose evaluation has no effects and cannot trap, and fold an address addition
+into a memory offset when it proves the addition cannot wrap. Dense integer
+`match` or `if` chains with constant answers can become a packed lookup in
+an integer literal or a `br_table`. Specialization and dispatch trials must
+avoid shipped growth for size, and both shipped and gzip growth for balanced.
 
 ### `report`: where to look when code is slow
 
@@ -645,8 +683,8 @@ size:
   - exported functions that each only return a different number: with a memory layout that made
     the numbers equal, the functions would merge into one behind every export;
   - loads and stores that add a number to the address (`i32.load(p * 4 + 1024)`), which
-    `i32.load[offset=1024](p * 4)` writes smaller and with one add fewer. Not automatic: past
-    4 GiB the add wraps around where `offset=` traps. (Given under speed too.)
+    `i32.load[offset=1024](p * 4)` writes smaller and with one add fewer. The optimizer needs
+    proof that the sum fits. Past 4 GiB the add wraps around where `offset=` traps.
   Then the function bodies by what each adds to the gzipped code: raw size misleads, since a body
   much like the others costs little once gzipped (on SheepHerder, `render` is 44 KB raw and adds
   10 KB gzipped).
@@ -705,16 +743,16 @@ proofs: what the types left a test for, and what was proved
 When a value cannot be proved, the error says which test would: `x` can be any number from 0 to
 2147483647, and a Weekday is from 0 to 6: ... or prove it with `if x > 6 { return ...; }` above it.
 
-A kept test that sits in a loop says so (`...; inside \`while i < 10\`, so it runs on every pass`):
-that is the one to prove away first.
+A kept test names its enclosing loop. Branches and early exits may skip it,
+so use branch counters to check how often that path runs.
 
-The same facts give four more kinds of line. None changes the code; each says what the facts
-show, and the writer decides:
+The same analysis reports four kinds of source facts, including for plain
+integer code. Optimized builds can already have removed some of these tests.
 
 - **tests that cannot fail**: an `if` or `while` test written in the source, or one part of its
   `&&` and `||`, that comes out the same way every time, with the ranges that decide it:
   ```
-  tests that cannot fail: what is known there (the same facts the proofs use) decides them
+  tests that cannot fail: source conditions proved before optimization (some may already be removed)
     fn g: `d > 9` is always false here (d is from 0 to 6): the test and what it guards can go
     fn g: in `d >= 0 && d < 3`, `d >= 0` is always true here (d is from 0 to 6), so that part can go
   ```
@@ -726,10 +764,11 @@ show, and the writer decides:
   not change.
 - **regions larger than reached** (under size): a layout region that every read and write of it
   stays well inside: `TABLE is 256 bytes, but every read and write of it reaches only bytes 0 to
-  39 (...), so the last 216 bytes are never used by this module's code`. A read or write whose
-  bytes are not known counts against every region its address is made from (by name, or through
-  locals, params and results it was passed by), and such a region gets no line. The host is not
-  seen: with an exported memory it may use the rest.
+  39 (...), so the last 216 bytes are never used by the tracked accesses`. The analysis includes
+  both operands of a memory copy, bulk initialization and atomic operations. Unknown accesses
+  suppress suggestions for their possible regions, or all regions when the address has no known
+  origin. Check host access, data segments and offsets before shrinking a region. A layout
+  saving in memory may have a different effect on shipped bytes.
 - **fields wider than their range** (under size): a record field of a type with a range kept in
   more bytes than the range needs. On `fast.vn` this was `record Month: field month is a
   MonthNumber (1 to 12) kept in 4 bytes, where uint8 would hold it in 1`; storing MonthNumber as

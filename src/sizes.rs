@@ -91,6 +91,63 @@ pub fn measure(wasm: &[u8]) -> Result<Measures, String> {
     })
 }
 
+/// Count operators in the final binaries, including instructions inserted or removed after inlining.
+fn static_work(wasm: &[u8]) -> Result<(usize, usize), String> {
+    use wasmparser::Operator as Op;
+    let (mut ops, mut calls) = (0, 0);
+    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+        if let wasmparser::Payload::CodeSectionEntry(body) = payload.map_err(|e| e.to_string())? {
+            for op in body.get_operators_reader().map_err(|e| e.to_string())? {
+                ops += 1;
+                if matches!(
+                    op.map_err(|e| e.to_string())?,
+                    Op::Call { .. }
+                        | Op::CallIndirect { .. }
+                        | Op::CallRef { .. }
+                        | Op::ReturnCall { .. }
+                        | Op::ReturnCallIndirect { .. }
+                        | Op::ReturnCallRef { .. }
+                ) {
+                    calls += 1;
+                }
+            }
+        }
+    }
+    Ok((ops, calls))
+}
+
+/// Ask for each build once, keeping only the balanced totals for the next comparison.
+pub(crate) fn compare_goals(
+    mut build: impl FnMut(crate::Goal) -> Result<Vec<u8>, String>,
+) -> Result<String, String> {
+    use crate::Goal;
+    let mut out =
+        String::from("\ngoal comparison (bytes without custom sections, changes from balanced):\n");
+    let mut baseline = None;
+    out.push_str(
+        "  goal       shipped   change     gzip   change     code     data      ops    calls\n",
+    );
+    for goal in [Goal::Balanced, Goal::Size, Goal::Speed] {
+        let name = goal.name();
+        let wasm = build(goal)?;
+        let m = measure(&wasm)?;
+        let (shipped, gzipped) = *baseline.get_or_insert((m.shipped, m.gzipped));
+        let (ops, calls) = static_work(&wasm)?;
+        out.push_str(&format!(
+            "  {name:<8} {:>9} {:+8} {:>8} {:+8} {:>8} {:>8} {ops:>8} {calls:>8}\n",
+            m.shipped,
+            m.shipped as i64 - shipped as i64,
+            m.gzipped,
+            m.gzipped as i64 - gzipped as i64,
+            m.code,
+            m.data
+        ));
+    }
+    out.push_str("  Code counts function body bytes. Gzip uses the same deflate estimate as the size report.\n");
+    out.push_str("  Ops and call sites are static counts across all branches. Benchmark each build for timing.\n");
+    Ok(out)
+}
+
 /// What changed from `old` to `new`: the totals, then the functions that grew or shrank most, matched by name
 /// (a stripped module names only its exports, so the rest are matched by number, which is a guess).
 pub fn compare(old: &Measures, new: &Measures) -> Vec<String> {

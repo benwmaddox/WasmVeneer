@@ -37,20 +37,20 @@ pub use opt::Goal;
 /// Source text to a wasm binary. `Mode::Optimize` optimizes with no goal (`Goal::Balanced`).
 pub fn compile_source(src: &str, mode: Mode) -> Result<Vec<u8>, String> {
     match mode {
-        Mode::Exact => compile_checked(src).map(|(_, wasm)| wasm),
+        Mode::Exact => compile_checked(src).map(|(_, wasm, _)| wasm),
         Mode::Optimize => compile_for(src, Goal::Balanced),
     }
 }
 
 /// Source text to an optimized wasm binary, inlining for `goal` (see `Goal`).
 pub fn compile_for(src: &str, goal: Goal) -> Result<Vec<u8>, String> {
-    let (mut m, _) = compile_checked(src)?;
-    opt::optimize_for(&mut m, goal);
+    let (mut m, _, entry) = compile_checked(src)?;
+    opt::optimize_with_ranges(&mut m, goal, &entry);
     compile::compile_with(&m, true).map_err(|e| format!("internal error in the optimizer: {e}"))
 }
 
 /// Parses, works out consts and build blocks, and compiles exactly: the module and its exact binary.
-fn compile_checked(src: &str) -> Result<(ast::Module, Vec<u8>), String> {
+fn compile_checked(src: &str) -> Result<(ast::Module, Vec<u8>, usertypes::EntryRanges), String> {
     check_module(parser::parse(src)?)
 }
 
@@ -76,11 +76,11 @@ pub fn run_tests(src: &str) -> Result<Vec<TestOutcome>, String> {
                 f.export = Some(f.name.clone());
             }
         }
-        let (mut m, exact) = check_module(m)?;
+        let (mut m, exact, entry) = check_module(m)?;
         let wasm = match mode {
             Mode::Exact => exact,
             Mode::Optimize => {
-                opt::optimize_for(&mut m, Goal::Balanced);
+                opt::optimize_with_ranges(&mut m, Goal::Balanced, &entry);
                 compile::compile_with(&m, true)
                     .map_err(|e| format!("internal error in the optimizer: {e}"))?
             }
@@ -105,16 +105,18 @@ pub fn run_tests(src: &str) -> Result<Vec<TestOutcome>, String> {
 }
 
 /// Works out consts and build blocks in a parsed module, and compiles it exactly.
-fn check_module(mut m: ast::Module) -> Result<(ast::Module, Vec<u8>), String> {
+fn check_module(
+    mut m: ast::Module,
+) -> Result<(ast::Module, Vec<u8>, usertypes::EntryRanges), String> {
     // Types defined in source are checked and become their stored types; consts and build blocks are worked
     // out next, so the rest sees plain literals and data; then the types' members are put in place.
-    let members = usertypes::lower(&mut m)?;
+    let (members, lowered) = usertypes::lower_module(&mut m, false)?;
     comptime::resolve(&mut m)?;
     usertypes::inline_members(&mut m, &members)?;
     // The exact compile type-checks everything, including code the optimizer
     // would remove, so errors never depend on the mode.
     let exact = compile::compile(&m)?;
-    Ok((m, exact))
+    Ok((m, exact, lowered.entry))
 }
 
 /// Parts of the report that are only made when asked for.
@@ -159,19 +161,13 @@ fn built_for(goal: Goal, built: bool) -> String {
 pub fn counting_build(bytes: &[u8], is_source: bool, goal: Goal) -> Result<Vec<u8>, String> {
     let (mut m, optimize) = if is_source {
         let src = std::str::from_utf8(bytes).map_err(|_| "not UTF-8 text".to_string())?;
-        let mut m = parser::parse(src)?;
-        let members = usertypes::lower(&mut m)?;
-        comptime::resolve(&mut m)?;
-        usertypes::inline_members(&mut m, &members)?;
-        compile::compile(&m)?;
+        let (mut m, _, entry) = compile_checked(src)?;
+        opt::optimize_with_ranges(&mut m, goal, &entry);
         (m, true)
     } else {
         let wasm = wat::parse_bytes(bytes).map_err(|e| e.to_string())?;
         (decompile::decompile(&wasm)?, false)
     };
-    if optimize {
-        opt::optimize_for(&mut m, goal);
-    }
     loops::add_counters(&mut m, &built_for(goal, !optimize));
     if optimize {
         compile::compile_with(&m, true)
@@ -185,6 +181,20 @@ pub fn counting_build(bytes: &[u8], is_source: bool, goal: Goal) -> Result<Vec<u
 /// where the bytes go). The speed goal shows the speed part, the size goal the size part, no goal both.
 pub fn report(src: &str, goal: Goal) -> Result<String, String> {
     report_on(src, goal, None, &Extras::default()).map(|r| r.0)
+}
+
+/// Append a comparison of all three optimized builds to a source report. Benchmark counts
+/// and wasm-opt comparisons apply only to the selected build.
+pub fn report_compare_goals(src: &str, goal: Goal, extras: &Extras) -> Result<String, String> {
+    let (mut out, mut selected) = report_on(src, goal, None, extras)?;
+    out.push_str(&sizes::compare_goals(|g| {
+        if g == goal {
+            Ok(std::mem::take(&mut selected))
+        } else {
+            compile_for(src, g).map_err(|e| format!("{} build: {e}", g.name()))
+        }
+    })?);
+    Ok(out)
 }
 
 /// A report on `new` and what changed since `old`: sizes, the functions that grew or shrank, and the hints and
@@ -255,7 +265,7 @@ fn report_on(
             (notes, b.to_vec())
         }
         None => {
-            let mut notes = opt::optimize_for(&mut m, goal);
+            let mut notes = opt::optimize_with_ranges(&mut m, goal, &lowered.entry);
             let (wasm, stats) = compile::compile_optimized(&m)
                 .map_err(|e| format!("internal error in the optimizer: {e}"))?;
             notes.size.extend(stats.lines());
@@ -360,8 +370,7 @@ fn report_on(
         }
     }
     if !lowered.never_fail.is_empty() {
-        // a test the facts above decide does nothing at run time but cost its bytes and time; the writer decides
-        out.push_str("\ntests that cannot fail: what is known there (the same facts the proofs use) decides them\n");
+        out.push_str("\ntests that cannot fail: source conditions proved before optimization (some may already be removed)\n");
         for n in &lowered.never_fail {
             line(&mut out, n);
         }

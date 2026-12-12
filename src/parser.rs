@@ -189,6 +189,25 @@ fn field_kind(name: &str) -> Option<(Ty, u32, &'static str, &'static str)> {
     })
 }
 
+/// The smallest record word covering the entire range. The report uses the same
+/// choice as an `auto` field, including unsigned loads for nonnegative ranges.
+pub(crate) fn narrow_word((lo, hi): crate::usertypes::Span) -> Option<(&'static str, u32)> {
+    if lo > hi {
+        return None;
+    }
+    let (word, ..) = [
+        ("uint8", 0, 255),
+        ("int8", -128, 127),
+        ("uint16", 0, 65535),
+        ("int16", -32768, 32767),
+        ("int", -2147483648, 2147483647),
+        ("uint", 0, 4294967295),
+    ]
+    .into_iter()
+    .find(|&(_, min, max)| min <= lo && hi <= max)?;
+    Some((word, field_kind(word)?.1))
+}
+
 /// The words before the dot in wasm's instruction names: a dotted name starting with one is an instruction
 /// (so a misspelled one is reported as an unknown instruction), any other names a member of a type.
 const WASM_PREFIXES: &[&str] = &[
@@ -520,7 +539,7 @@ impl Parser {
                 && matches!(self.peek_at(1), Tok::Ident(_))
                 && matches!(self.peek_at(2), Tok::Punct("{"))
             {
-                self.record()?;
+                self.record(&items)?;
                 continue;
             }
             if self.is_kw("layout") && matches!(self.peek_at(1), Tok::Punct("{")) {
@@ -571,10 +590,47 @@ impl Parser {
         Ok(Module { items })
     }
 
+    /// Look at the expanded declaration, so a template instance and a handwritten type
+    /// get identical layouts. Only the field's encoding changes, never the type itself.
+    fn auto_word(&self, name: &str, items: &[Item]) -> R<&'static str> {
+        if self
+            .user_types
+            .get(name)
+            .is_none_or(|(_, word)| word != "int")
+        {
+            return self.err(format!(
+                "auto {name} needs a type defined with `stored int;` before this record"
+            ));
+        }
+        let check = items.iter().find_map(|item| match item {
+            Item::UserType(t) if t.name == name => t.members.iter().find_map(|m| match m {
+                Member::Check(f)
+                    if matches!(f.params.as_slice(), [Param { ty: Ty::Int, .. }])
+                        && f.results == [Ty::Bool] =>
+                {
+                    Some(f)
+                }
+                _ => None,
+            }),
+            _ => None,
+        });
+        if let Some(f) = check
+            && let (Some(span), whole) = crate::usertypes::check_range(f)
+            // An opaque check gives the entire i32 range by default.
+            && (whole || span != (i32::MIN as i128, i32::MAX as i128))
+            && let Some((word, _)) = narrow_word(span)
+        {
+            return Ok(word);
+        }
+        self.err(format!(
+            "auto {name} needs a nonempty range proved by `check(int v) : bool`; supply bounds or omit `auto`"
+        ))
+    }
+
     /// `record Weekday { int name; uint8 weekday; long rest; }`: names for the fields of something kept in
     /// memory. Fields follow one another with no padding, so the record is exactly as written;
     /// `Weekday[p].rest` is then `i64.load[offset=5](p)`, and `Weekday.size` is 13. It makes no item of its own.
-    fn record(&mut self) -> R<()> {
+    fn record(&mut self, items: &[Item]) -> R<()> {
         self.next();
         let name = self.ident()?;
         if self.records.contains_key(&name) {
@@ -584,6 +640,13 @@ impl Parser {
         let mut fields: Vec<RecordField> = vec![];
         let mut offset = 0u32;
         while !self.eat_punct("}") {
+            // With two words, `auto` can still be a type or a field name.
+            let auto = self.is_kw("auto")
+                && matches!(self.peek_at(1), Tok::Ident(_))
+                && matches!(self.peek_at(2), Tok::Ident(_));
+            if auto {
+                self.next();
+            }
             // (the type is a type word such as `int`, which `ident` refuses as a name)
             let ty_name = match self.peek().clone() {
                 Tok::Ident(w) => {
@@ -594,7 +657,11 @@ impl Parser {
             };
             // a field of a type defined in source is stored as that type's stored word
             let user = self.user_types.get(&ty_name).cloned();
-            let kind_name = user.as_ref().map_or(ty_name.as_str(), |u| u.1.as_str());
+            let kind_name = if auto {
+                self.auto_word(&ty_name, items)?
+            } else {
+                user.as_ref().map_or(ty_name.as_str(), |u| u.1.as_str())
+            };
             let Some((ty, size, load, store)) = field_kind(kind_name) else {
                 return self.err(format!(
                     "a record field is int, uint, long, ulong, float, double, v128, or a narrow int8, uint8, int16 \

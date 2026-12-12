@@ -5,9 +5,7 @@
 //! Each read and write the type checks saw (`usertypes::Access`) has the bytes it can touch when the range facts
 //! say. Each is counted for the regions it lands in; one whose bytes are not known is counted against every
 //! region its address is made from: by name, through locals and params it was given to, and through results of
-//! functions that return one. A region with any such access gets no line, so a line only ever comes from known
-//! bytes. What the report cannot see is said in it: the host (an exported memory) and addresses made from no
-//! region's name, such as a number the host passed in.
+//! functions that return one. Unknown accesses with no identifiable region suppress all shrink suggestions.
 
 use crate::ast::*;
 use crate::comptime::{Node, each_expr_node, each_node};
@@ -17,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 /// The regions each name can hold an address in, worked out on the module as `usertypes::lower` leaves it
 /// (before consts become numbers, so region names are still there to find).
 pub struct Mentions {
+    memory: Option<String>,
     regions: HashSet<String>,
     consts: HashMap<String, HashSet<String>>,
     /// (function, local or param)
@@ -44,6 +43,10 @@ impl Mentions {
             .map(|n| n.to_string())
             .collect();
         let mut out = Mentions {
+            memory: m.items.iter().find_map(|item| match item {
+                Item::Memory(mem) => Some(mem.name.clone()),
+                _ => None,
+            }),
             regions,
             consts: HashMap::new(),
             locals: HashMap::new(),
@@ -196,6 +199,9 @@ pub fn lines(mentions: &Mentions, accesses: &[Access], kept: &[(String, Ty, i128
     // per region: the lowest and highest byte reached, and the access that reaches furthest; or unknown
     let mut reach: HashMap<&str, Option<(i128, i128, &Access)>> = HashMap::new();
     for a in accesses {
+        if a.memory.is_some() && a.memory != mentions.memory {
+            continue;
+        }
         match a.span {
             Some((lo, hi)) => {
                 for (r, start, end) in &regions {
@@ -215,7 +221,12 @@ pub fn lines(mentions: &Mentions, accesses: &[Access], kept: &[(String, Ty, i128
                 }
             }
             None => {
-                for r in mentions.expr(&a.func, &a.addr) {
+                let possible = mentions.expr(&a.func, &a.addr);
+                if possible.is_empty() {
+                    // A dynamic pointer without a known origin could address any region.
+                    return Vec::new();
+                }
+                for r in possible {
                     if let Some((r, ..)) = regions.iter().find(|x| x.0 == r) {
                         reach.insert(r, None);
                     }
@@ -240,19 +251,22 @@ pub fn lines(mentions: &Mentions, accesses: &[Access], kept: &[(String, Ty, i128
             (true, false) => format!("the first {lo} bytes"),
             _ => format!("the last {} bytes", size - 1 - hi),
         };
+        let rebase = if lo > 0 {
+            format!(" Removing the prefix requires adjusting addresses by {lo} bytes.")
+        } else {
+            String::new()
+        };
         out.push(format!(
             "{r} is {size} bytes, but every read and write of it reaches only bytes {lo} to {hi} (the furthest: \
-             `{}` in fn {}), so {ends} are never used by this module's code: the region can shrink by {unused} \
-             bytes{}",
-            a.what,
-            a.func,
-            ", unless the host uses them"
+             `{}` in fn {}), so {ends} are never used by the tracked accesses. Potential layout saving: \
+             {unused} bytes.{rebase}",
+            a.what, a.func
         ));
     }
     if !out.is_empty() {
         out.push(
-            "(reads and writes through an address made from no region's name, such as a number the host passed \
-             in, are not counted)"
+            "(assumes pointers derived from other regions stay in them. Check host use, data and offsets \
+             before shrinking. Layout savings do not directly measure wasm bytes.)"
                 .into(),
         );
     }
@@ -270,32 +284,37 @@ pub fn field_lines(
     let mut out = vec![];
     for r in records {
         let size: u32 = r.fields.iter().map(|f| f.1).sum();
+        let mut seen = HashSet::new();
         for (field, bytes, user) in &r.fields {
             let Some(t) = user else { continue };
+            if !seen.insert((t, bytes)) {
+                continue;
+            }
             let Some(&(lo, hi)) = ranges.get(*t) else {
                 continue;
             };
             // the narrowest word that holds lo to hi
-            let fits = [
-                ("uint8", 1, 0, 255),
-                ("int8", 1, -128, 127),
-                ("uint16", 2, 0, 65535),
-                ("int16", 2, -32768, 32767),
-                ("int", 4, -2147483648, 2147483647),
-                ("uint", 4, 0, 4294967295),
-            ]
-            .into_iter()
-            .find(|w| w.2 <= lo && hi <= w.3);
-            if let Some((word, need, ..)) = fits
+            if let Some((word, need)) = crate::parser::narrow_word((lo, hi))
                 && need < *bytes
             {
+                let fields: Vec<_> = r
+                    .fields
+                    .iter()
+                    .filter(|(_, width, ty)| ty == user && width == bytes)
+                    .map(|(name, _, _)| name.as_str())
+                    .collect();
+                let description = if fields.len() == 1 {
+                    format!("field {field} is a {t}")
+                } else {
+                    format!("fields {} each use a {t}", fields.join(", "))
+                };
+                let saving = (bytes - need) * fields.len() as u32;
                 out.push(format!(
-                    "record {}: field {field} is a {t} ({lo} to {hi}) kept in {bytes} bytes, where {word} would hold \
-                     it in {need}: {} would be {} bytes instead of {size}. Storing {t} as {word} does this for every \
-                     field of that type",
+                    "record {}: {description} ({lo} to {hi}) kept in {bytes} bytes, where {word} would hold \
+                     it in {need}: {} would be {} bytes instead of {size}. Changing the stored word affects every field of that type. Check later field offsets, array strides and the host layout before changing it.",
                     r.name,
                     r.name,
-                    size - bytes + need
+                    size - saving
                 ));
             }
         }
