@@ -66,6 +66,15 @@ pub fn optimize_for(m: &mut Module, goal: Goal) -> Notes {
 }
 
 pub(crate) fn optimize_with_ranges(m: &mut Module, goal: Goal, entry: &EntryRanges) -> Notes {
+    optimize_impl(m, goal, entry, false)
+}
+
+/// The same decisions as a build. Only reports pay to compress trial binaries.
+pub(crate) fn optimize_for_report(m: &mut Module, goal: Goal, entry: &EntryRanges) -> Notes {
+    optimize_impl(m, goal, entry, true)
+}
+
+fn optimize_impl(m: &mut Module, goal: Goal, entry: &EntryRanges, reporting: bool) -> Notes {
     let funcs_before: Vec<String> = m
         .items
         .iter()
@@ -77,7 +86,13 @@ pub(crate) fn optimize_with_ranges(m: &mut Module, goal: Goal, entry: &EntryRang
     let mut notes = Notes::default();
     // what each size trial did to the bytes (after minus before), by function
     let mut trials: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
-    let size_kept = inline(m, goal, &mut trials, entry);
+    let size_kept = inline(
+        m,
+        goal,
+        &mut trials,
+        entry,
+        reporting.then_some(&mut notes.size),
+    );
     let saved: Vec<String> = trials
         .iter()
         .filter(|t| *t.1 < 0)
@@ -103,13 +118,25 @@ pub(crate) fn optimize_with_ranges(m: &mut Module, goal: Goal, entry: &EntryRang
             "{n} kept as a call: inlining it would add {d} bytes"
         ));
     }
+    let before_ranges = reporting.then(|| m.clone());
     let rewrites = crate::usertypes::optimize_ranges(m, entry);
     let (merged, data_note) = finish(m);
     if rewrites.tests + rewrites.offsets > 0 {
-        let line = format!(
+        let mut line = format!(
             "range proofs after inlining, before dead code removal: simplified conditions {}, address additions folded into offsets {}",
             rewrites.tests, rewrites.offsets
         );
+        // Compare at the same stage, after folding and tree shaking on both
+        // sides. Specialization, hoisting and dispatch have yet to run.
+        if let Some(mut before) = before_ranges {
+            finish(&mut before);
+            if let (Some(a), Some(b)) = (shipped_sizes(&before), shipped_sizes(m)) {
+                line.push_str(&format!(
+                    ". Range pass trial {}",
+                    size_delta(b.0 - a.0, b.1 - a.1)
+                ));
+            }
+        }
         if goal == Goal::Size {
             notes.size.push(line);
         } else {
@@ -349,12 +376,10 @@ fn leb_bytes(mut v: i128) -> usize {
     n
 }
 
-/// A suggestion when several exported functions only return a number, each a different one: functions with the
-/// same body are merged (one function, several exports), so a memory layout that made the numbers equal would
-/// drop all but one. Each such function costs its entry in the function section and a body of a few bytes.
+/// A constant result may encode part of the external contract. Equal code
+/// can share a body, but distinct capacities cannot just be made equal.
 pub fn export_hints(m: &Module) -> Vec<String> {
-    // (export name, number, bytes the function takes)
-    let mut numbers: Vec<(String, i128, usize)> = vec![];
+    let mut numbers = vec![];
     for item in &m.items {
         if let Item::Func(f) = item
             && let Some(e) = &f.export
@@ -363,25 +388,20 @@ pub fn export_hints(m: &Module) -> Vec<String> {
             && f.body.stmts.is_empty()
             && let Some(Expr::Lit(LitVal::Int(v), _)) = f.body.tail.as_deref()
         {
-            // function section entry, body size, local count, the const, end
-            numbers.push((e.clone(), *v, 1 + 1 + 1 + 1 + leb_bytes(*v) + 1));
+            numbers.push((e, *v));
         }
     }
     let distinct: HashSet<i128> = numbers.iter().map(|n| n.1).collect();
     if numbers.len() < 2 || distinct.len() < 2 {
         return vec![];
     }
-    numbers.sort_by(|a, b| a.2.cmp(&b.2));
-    let saved: usize = numbers[..numbers.len() - 1].iter().map(|n| n.2).sum();
-    let largest = numbers.iter().map(|n| n.1).max().unwrap_or(0);
     let list: Vec<String> = numbers
         .iter()
-        .map(|(e, v, _)| format!("{e} returns {v}"))
+        .map(|(e, v)| format!("{e} returns {v}"))
         .collect();
     vec![format!(
-        "suggestion: {}: exported functions that only return a number. Functions with the same body are merged, \
-         so if the memory layout let them all return one number (say {largest}, with the input placed there), \
-         one function would back every export: about {saved} bytes smaller",
+        "suggestion: {}: exported functions that only return a number. Only matching signatures and bodies can merge. \
+         Keep capacities and other fixed results unchanged. Check whether a relocatable address can match a fixed value.",
         list.join(", ")
     )]
 }
@@ -425,10 +445,14 @@ pub fn number_hints(m: &Module, consts: &[(String, Ty, i128)]) -> Vec<String> {
             (inline >= shared + 4).then(|| (inline - shared, v, t, n, width))
         })
         .collect();
+    if found.is_empty() {
+        return vec![];
+    }
     found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     // (raw, gzipped) bytes of a module as shipped
-    let measure = shipped_sizes;
-    let before = measure(m);
+    let Some(before) = shipped_sizes(m) else {
+        return vec![];
+    };
     // a name no function, param, local or global uses
     let mut taken: HashSet<String> = HashSet::new();
     for item in &m.items {
@@ -449,8 +473,7 @@ pub fn number_hints(m: &Module, consts: &[(String, Ty, i128)]) -> Vec<String> {
         .find(|n| !taken.contains(n))
         .unwrap_or_default();
     // what the change does, measured: the module with this number read from a new global
-    // (the text, and whether the gzipped module gets smaller)
-    let measured = |v: i128, t: Ty| -> (String, bool) {
+    let measured = |v: i128, t: Ty| -> Option<(i64, i64)> {
         let mut trial = m.clone();
         for item in &mut trial.items {
             if let Item::Func(f) = item {
@@ -472,39 +495,22 @@ pub fn number_hints(m: &Module, consts: &[(String, Ty, i128)]) -> Vec<String> {
             name: free.clone(),
             init: Some(int_lit(v, t)),
         }));
-        let change = |d: i64| match d {
-            d if d < 0 => format!("{} smaller", -d),
-            0 => "the same".to_string(),
-            d => format!("{d} bigger"),
-        };
-        match (before, measure(&trial)) {
-            (Some((raw0, gz0)), Some((raw1, gz1))) => (
-                format!(
-                    "Measured: raw {}, gzipped {}",
-                    change(raw1 - raw0),
-                    change(gz1 - gz0)
-                ),
-                gz1 < gz0,
-            ),
-            _ => (
-                "It could not be measured (the trial did not compile)".to_string(),
-                true,
-            ),
-        }
+        let after = shipped_sizes(&trial)?;
+        Some((after.0 - before.0, after.1 - before.1))
     };
-    // Only the ones that make the gzipped module smaller are shown: gzip already shrinks repeated numbers, and
-    // across every entry tried so far sharing one never paid once compressed.
-    let mut tried = 0;
+    // Separate recommendations from trials where gzip already compresses the repeats.
+    let mut skipped = vec![];
     let mut shown: Vec<String> = found
         .into_iter()
         .take(5)
         .filter_map(|(_, v, t, n, width)| {
-            tried += 1;
-            let (measure_text, pays) = measured(v, t);
-            if !pays {
+            let (raw, gzip) = measured(v, t)?;
+            let from = consts.iter().find(|c| c.1 == t && c.2 == v).map(|c| c.0.as_str());
+            if gzip >= 0 {
+                let label = from.map(|name| format!("{name} = ")).unwrap_or_default();
+                skipped.push(format!("{label}{v}: {}", size_delta(raw, gzip)));
                 return None;
             }
-            let from = consts.iter().find(|c| c.1 == t && c.2 == v).map(|c| c.0.as_str());
             let (name, origin) = match from {
                 Some(c) => (c.to_string(), format!(" (const {c})")),
                 None => (format!("NUMBER_{}", v.unsigned_abs()), String::new()),
@@ -523,19 +529,20 @@ pub fn number_hints(m: &Module, consts: &[(String, Ty, i128)]) -> Vec<String> {
             };
             format!(
                 "suggestion: {v}{origin} is written {n} times, {width} bytes each. Declared once as an \
-                 immutable global, `global {} {name} = {literal};`{}, each use is 2 bytes. {}. In a hot loop a \
-                 global is a load where a literal is free",
+                 immutable global, `global {} {name} = {literal};`{}. Measured: {}. In a hot loop this \
+                 replaces a literal with a global read",
                 t.name(),
                 if from.is_some() { " in place of the const" } else { "" },
-                measure_text,
+                size_delta(raw, gzip),
             )
             .into()
         })
         .collect();
-    if shown.is_empty() && tried > 0 {
+    if !skipped.is_empty() {
         shown.push(format!(
-            "{tried} number(s) written many times were measured as immutable globals: each made the raw module \
-             smaller but not the gzipped one (gzip already shrinks repeats), so none is suggested"
+            "{} number(s) written many times were measured as immutable globals without gzip savings. {}",
+            skipped.len(),
+            skipped.join("; ")
         ));
     }
     shown
@@ -633,16 +640,7 @@ pub fn offset_hints(m: &Module) -> Vec<String> {
     }
     let measured = match (shipped_sizes(m), shipped_sizes(&trial)) {
         (Some((raw0, gz0)), Some((raw1, gz1))) => {
-            let side = |d: i64| match d {
-                d if d > 0 => format!("{d} bytes smaller"),
-                0 => "no different".to_string(),
-                d => format!("{} bytes bigger", -d),
-            };
-            format!(
-                "measured, {} raw and {} gzipped",
-                side(raw0 - raw1),
-                side(gz0 - gz1)
-            )
+            format!("measured, {}", size_delta(raw1 - raw0, gz1 - gz0))
         }
         _ => {
             let saved: usize = sites.iter().map(|s| s.2).sum();
@@ -658,7 +656,7 @@ pub fn offset_hints(m: &Module) -> Vec<String> {
     };
     vec![format!(
         "suggestion: {} load(s) and store(s) add a number to the address, as in `{}`. Written \
-         `{}`, the number rides in the instruction: {measured}, and one add fewer each time. Not done for you: with the add, an address past 4 GiB wraps around to a small one, and with \
+         `{}`, the number rides in the instruction: {measured}. This saves one add per execution. Check for overflow first: with the add, an address past 4 GiB wraps around to a small one, and with \
          offset= it traps",
         sites.len(),
         short(&sites[0].0),
@@ -666,21 +664,38 @@ pub fn offset_hints(m: &Module) -> Vec<String> {
     )]
 }
 
-/// The (raw, gzipped) bytes of `m` compiled as it is, without custom sections. None if it does not compile.
-fn shipped_sizes(m: &Module) -> Option<(i64, i64)> {
+/// Compile the current stage, dropping custom sections just as the size report does.
+fn shipped_bytes(m: &Module) -> Option<Vec<u8>> {
     let wasm = crate::compile::compile_with(m, true).ok()?;
-    let w = crate::without_custom_sections(&wasm).ok()?;
+    crate::without_custom_sections(&wasm).ok()
+}
+
+fn shipped_sizes(m: &Module) -> Option<(i64, i64)> {
+    let w = shipped_bytes(m)?;
     Some((w.len() as i64, crate::sizes::gzipped(&w) as i64))
 }
 
-/// The bytes `m` would compile to once optimizing is finished, leaving out custom sections such as names (the
-/// shipped size). None if it does not compile, which a trial then treats as "no".
-fn finished_size(m: &Module, entry: &EntryRanges) -> Option<usize> {
+/// Signed changes always describe the candidate relative to its baseline.
+pub(crate) fn size_delta(raw: i64, gzip: i64) -> String {
+    let tradeoff = match (raw.signum(), gzip.signum()) {
+        (-1, 1) => " (smaller raw, larger compressed)",
+        (1, -1) => " (larger raw, smaller compressed)",
+        _ => "",
+    };
+    format!("{raw:+} raw bytes, {gzip:+} gzipped bytes{tradeoff}")
+}
+
+/// Size trials use shipped bytes for the decision. For reports only, measure
+/// compression of those same bytes before later trials change the baseline.
+fn finished_size(m: &Module, entry: &EntryRanges, gzip: bool) -> Option<(i64, Option<i64>)> {
     let mut t = m.clone();
     crate::usertypes::optimize_ranges(&mut t, entry);
     finish(&mut t);
-    let wasm = crate::compile::compile_with(&t, true).ok()?;
-    crate::without_custom_sections(&wasm).ok().map(|w| w.len())
+    let w = shipped_bytes(&t)?;
+    Some((
+        w.len() as i64,
+        gzip.then(|| crate::sizes::gzipped(&w) as i64),
+    ))
 }
 
 /// One note for each function still called after inlining: who calls it, how often, and why it stayed.
@@ -1635,6 +1650,7 @@ fn inline(
     goal: Goal,
     trials: &mut std::collections::BTreeMap<String, i64>,
     entry: &EntryRanges,
+    mut report: Option<&mut Vec<String>>,
 ) -> HashMap<String, String> {
     // Functions a size trial kept as calls. They stay kept: they are leaves when tried, so their bodies do not
     // change later, and their callers must be able to become leaves in turn.
@@ -1708,7 +1724,7 @@ fn inline(
         if goal == Goal::Size && !cands.is_empty() {
             // Trial against the last accepted build. Two independent savings
             // can overlap (e.g. through merging or dead function removal).
-            let mut before = finished_size(m, entry);
+            let mut before = finished_size(m, entry, report.is_some());
             let mut accepted = false;
             let previously_kept = size_kept.len();
             // (a function nothing calls has nothing to inline)
@@ -1725,20 +1741,30 @@ fn inline(
                 if !inline_round(&mut trial, &one, &globals) {
                     continue;
                 }
-                let after = finished_size(&trial, entry);
+                let after = finished_size(&trial, entry, report.is_some());
                 match (before, after) {
-                    (Some(b), Some(a)) if a <= b => {
-                        trials.insert(n.clone(), a as i64 - b as i64);
-                        *m = trial;
-                        before = Some(a);
-                        accepted = true;
-                    }
-                    (Some(b), Some(a)) => {
-                        trials.insert(n.clone(), a as i64 - b as i64);
-                        size_kept.insert(
-                            n.clone(),
-                            format!("kept as a call: inlining it would add {} bytes", a - b),
-                        );
+                    (Some((b, gz0)), Some((a, gz1))) => {
+                        let raw = a - b;
+                        trials.insert(n.clone(), raw);
+                        if let (Some(lines), Some(gz0), Some(gz1)) = (report.as_mut(), gz0, gz1)
+                            && ((raw <= 0 && gz1 > gz0) || (raw > 0 && gz1 < gz0))
+                        {
+                            let decision = if raw <= 0 { "accepted" } else { "rejected" };
+                            lines.push(format!(
+                                "inlining trial for {n} ({decision} on shipped size): {} against the previous accepted build",
+                                size_delta(raw, gz1 - gz0)
+                            ));
+                        }
+                        if raw <= 0 {
+                            *m = trial;
+                            before = after;
+                            accepted = true;
+                        } else {
+                            size_kept.insert(
+                                n.clone(),
+                                format!("kept as a call: inlining it would add {raw} bytes"),
+                            );
+                        }
                     }
                     _ => {
                         size_kept

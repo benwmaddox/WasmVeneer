@@ -10,6 +10,9 @@
 use crate::ast::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+mod records;
+pub(crate) use records::record_hints;
+
 /// Bytes `bytes` take gzipped at the highest level: a deflate stream plus gzip's 18 bytes of header and
 /// trailer. Sites and contests that rank gzipped size may use another compressor (zopfli finds a few percent
 /// more), so this is close rather than exact.
@@ -127,22 +130,27 @@ pub(crate) fn compare_goals(
     out.push_str(
         "  goal       shipped   change     gzip   change     code     data      ops    calls\n",
     );
+    let mut tradeoffs = String::new();
     for goal in [Goal::Balanced, Goal::Size, Goal::Speed] {
         let name = goal.name();
         let wasm = build(goal)?;
         let m = measure(&wasm)?;
         let (shipped, gzipped) = *baseline.get_or_insert((m.shipped, m.gzipped));
+        let raw = m.shipped as i64 - shipped as i64;
+        let gzip = m.gzipped as i64 - gzipped as i64;
+        if raw.signum() * gzip.signum() < 0 {
+            tradeoffs.push_str(&format!(
+                "  {name} versus balanced: {}. Repeated byte sequences can compress differently after a rewrite.\n",
+                crate::opt::size_delta(raw, gzip)
+            ));
+        }
         let (ops, calls) = static_work(&wasm)?;
         out.push_str(&format!(
             "  {name:<8} {:>9} {:+8} {:>8} {:+8} {:>8} {:>8} {ops:>8} {calls:>8}\n",
-            m.shipped,
-            m.shipped as i64 - shipped as i64,
-            m.gzipped,
-            m.gzipped as i64 - gzipped as i64,
-            m.code,
-            m.data
+            m.shipped, raw, m.gzipped, gzip, m.code, m.data
         ));
     }
+    out.push_str(&tradeoffs);
     out.push_str("  Code counts function body bytes. Gzip uses the same deflate estimate as the size report.\n");
     out.push_str("  Ops and call sites are static counts across all branches. Benchmark each build for timing.\n");
     Ok(out)
@@ -480,7 +488,7 @@ fn data_by_table(
 /// `offset=`, or in a local or function result that ends up in one. Read from the source before consts are
 /// replaced by their values. Call arguments are not followed, so a const passed to a function that adds it to
 /// an address (a weekday number, say) does not count as a table.
-pub fn address_consts(m: &Module) -> HashSet<String> {
+pub fn address_consts<'a>(m: &'a Module) -> HashSet<String> {
     let consts: HashSet<&str> = m
         .items
         .iter()
@@ -493,13 +501,16 @@ pub fn address_consts(m: &Module) -> HashSet<String> {
     let mut results: HashMap<&str, &Expr> = HashMap::new();
     let mut seeds: Vec<&Expr> = vec![];
     let mut found: HashSet<String> = HashSet::new();
+    use crate::comptime::{Node, each_expr_node, each_node};
     let mut blocks: Vec<&Block> = vec![];
+    let mut initializers = vec![];
     for item in &m.items {
         match item {
             Item::Func(f) => {
                 for l in &f.locals {
                     if let Some(e) = &l.init {
                         values.entry(&l.name).or_default().push(e);
+                        initializers.push(e);
                     }
                 }
                 if let Some(t) = &f.body.tail {
@@ -511,49 +522,40 @@ pub fn address_consts(m: &Module) -> HashSet<String> {
             _ => {}
         }
     }
-    // (each closure keeps its own list; they are merged after)
-    let mut set_values: Vec<(&str, &Expr)> = vec![];
-    for b in blocks {
-        walk_block(
-            b,
-            &mut |e| match e {
-                Expr::Tee(x, v) => values.entry(x).or_default().push(v),
-                Expr::Op {
-                    name,
-                    args,
-                    keys,
-                    imms,
-                } => {
-                    let memory = name.contains(".load")
-                        || name.contains(".store")
-                        || name.starts_with("memory.");
-                    if memory {
-                        seeds.extend(args.first());
-                        if name == "memory.copy" {
-                            seeds.extend(args.get(1));
-                        }
-                        for i in imms.iter().chain(keys.iter().map(|k| &k.1)) {
-                            if let Imm::Word(w) = i {
-                                found.insert(w.clone());
-                            }
-                        }
-                    }
+    let mut visit = |node: Node<'a>| match node {
+        Node::Expr(Expr::Tee(x, v)) => values.entry(x).or_default().push(v),
+        Node::Stmt(
+            Stmt::Assign(x, v)
+            | Stmt::Local(Local {
+                name: x,
+                init: Some(v),
+                ..
+            }),
+        ) => values.entry(x).or_default().push(v),
+        Node::Expr(Expr::Op {
+            name, args, keys, ..
+        }) if crate::instr::row(name).is_some_and(|r| r.mem)
+            || matches!(name.as_str(), "memory.copy" | "memory.fill" | "memory.init") =>
+        {
+            seeds.extend(args.first());
+            if name == "memory.copy" {
+                seeds.extend(args.get(1));
+            }
+            for (key, imm) in keys {
+                if key == "offset"
+                    && let Imm::Word(w) = imm
+                {
+                    found.insert(w.clone());
                 }
-                _ => {}
-            },
-            &mut |s| match s {
-                Stmt::Assign(x, v)
-                | Stmt::Local(Local {
-                    name: x,
-                    init: Some(v),
-                    ..
-                }) => set_values.push((x, v)),
-                _ => {}
-            },
-        );
+            }
+        }
+        _ => {}
+    };
+    for e in initializers {
+        each_expr_node(e, &mut visit);
     }
-    for (x, v) in set_values {
-        values.entry(x).or_default().push(v);
+    for b in blocks {
+        each_node(b, &mut visit);
     }
     let mut seen_names: HashSet<&str> = HashSet::new();
     // (expression, whether its local names are followed). Locals are looked up by name across the module, so a
@@ -591,11 +593,15 @@ fn address_parts<'a>(e: &'a Expr, names: &mut Vec<&'a str>, calls: &mut Vec<&'a 
         Expr::Var(n) => names.push(n),
         Expr::Call(f, _) => calls.push(f),
         Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Tee(_, x) => address_parts(x, names, calls),
-        Expr::Binary(_, a, b) => {
+        // Constants in the scaled index are strides, masks or shift counts.
+        // Only the additive part identifies the base of the table.
+        Expr::Binary(BinOp::Add | BinOp::Sub, a, b) => {
             address_parts(a, names, calls);
             address_parts(b, names, calls);
         }
-        Expr::Op { name, args, .. } if !name.starts_with("call") => {
+        Expr::Op { name, args, .. }
+            if matches!(name.as_str(), "i32.add" | "i64.add" | "i32.sub" | "i64.sub") =>
+        {
             args.iter().for_each(|a| address_parts(a, names, calls))
         }
         Expr::If { then, els, .. } => {
@@ -612,78 +618,6 @@ fn address_parts<'a>(e: &'a Expr, names: &mut Vec<&'a str>, calls: &mut Vec<&'a 
             }
         }
         _ => {}
-    }
-}
-
-/// Calls `f` on every expression and `s` on every statement in `b`, loops included.
-fn walk_block<'a>(b: &'a Block, f: &mut dyn FnMut(&'a Expr), s: &mut dyn FnMut(&'a Stmt)) {
-    for st in &b.stmts {
-        walk_stmt(st, f, s);
-    }
-    if let Some(t) = &b.tail {
-        walk_expr(t, f, s);
-    }
-}
-
-fn walk_stmt<'a>(st: &'a Stmt, f: &mut dyn FnMut(&'a Expr), s: &mut dyn FnMut(&'a Stmt)) {
-    s(st);
-    match st {
-        Stmt::Expr(e)
-        | Stmt::Assign(_, e)
-        | Stmt::Local(Local { init: Some(e), .. })
-        | Stmt::Let(_, e)
-        | Stmt::BrIf(_, e)
-        | Stmt::Return(Some(e))
-        | Stmt::Br(_, Some(e)) => walk_expr(e, f, s),
-        Stmt::BrTable(_, _, v, e) => {
-            if let Some(v) = v {
-                walk_expr(v, f, s);
-            }
-            walk_expr(e, f, s);
-        }
-        Stmt::While { cond, body, .. } => {
-            walk_expr(cond, f, s);
-            walk_block(body, f, s);
-        }
-        _ => {}
-    }
-}
-
-fn walk_expr<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr), s: &mut dyn FnMut(&'a Stmt)) {
-    f(e);
-    match e {
-        Expr::Lit(..) | Expr::Var(_) => {}
-        Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Tee(_, x) => walk_expr(x, f, s),
-        Expr::Binary(_, a, b) => {
-            walk_expr(a, f, s);
-            walk_expr(b, f, s);
-        }
-        Expr::Call(_, args) | Expr::Op { args, .. } | Expr::Tuple(args) => {
-            args.iter().for_each(|a| walk_expr(a, f, s))
-        }
-        Expr::BrIf { value, cond, .. } => {
-            walk_expr(value, f, s);
-            walk_expr(cond, f, s);
-        }
-        Expr::BrOn { value, .. } => walk_expr(value, f, s),
-        Expr::If {
-            params,
-            cond,
-            then,
-            els,
-            ..
-        } => {
-            params.iter().for_each(|p| walk_expr(&p.init, f, s));
-            walk_expr(cond, f, s);
-            walk_block(then, f, s);
-            if let Some(b) = els {
-                walk_block(b, f, s);
-            }
-        }
-        Expr::Block { params, body, .. } | Expr::Loop { params, body, .. } => {
-            params.iter().for_each(|p| walk_expr(&p.init, f, s));
-            walk_block(body, f, s);
-        }
     }
 }
 

@@ -576,8 +576,9 @@ like `--against`: the totals and the functions it changed most. It runs `WASM_OP
 `wasm-opt` on the PATH, and fails if neither runs. On `fast.vn` (wasm-opt 132), `-Oz` leaves
 function bodies 9% smaller, mostly in `render`: a place to look for what this optimizer misses.
 
-`build --count` adds exported `long` counters for functions, loops and explicit
-`if` arms in loop bodies. For example, `count fn render loop 2 if 1 then` counts
+`build --count` adds exported `long` counters for functions, loops and
+`if` arms in loop bodies, including fallthrough for a plain `if` without an
+`else`. For example, `count fn render loop 2 if 1 then` counts
 entries to the first then arm of the second loop. Run the instrumented build,
 write each counter as a line `name value`, then use `report --counts that.txt`.
 Use the same source and goal for both commands. The report checks the goal and
@@ -591,6 +592,28 @@ const lines = Object.entries(instance.exports)
   .map(([k, g]) => `${k} ${g.value}`);
 fs.writeFileSync('counts.txt', lines.join('\n') + '\n');
 ```
+
+With both arm counts, speed and balanced reports rank up to five branch moves
+by skipped entries times the number of expressions in the candidate. The
+denominator counts visits to that test, even inside a nested branch. The score
+counts all nested paths and can overstate the work saved. An always-taken arm
+gets no move hint. A loop keeps its summary but drops tuning hints if it never
+ran or had both less than 1% of the busiest loop's passes and less than 1% of
+the estimated loop work. Loops with missing pass counts keep their hints.
+
+For source reports the compiler tries the first three moves independently
+and reports each change in shipped and gzip bytes. To benchmark the first
+successful experiment, give a new output filename.
+
+```sh
+wasmveneer report examples/http_date/fast.vn --goal speed --counts counts.txt --trial-out trial.wasm
+```
+
+The trial has no counters or debug names. Compare its outputs and timing
+with the same goal's normal build on representative inputs. A move can skip
+traps or stores, including cache updates, or change a value carried to the next
+pass. Check these effects before adopting a change. Normal builds never apply
+these experiments.
 
 `report new.vn --against old.wasm` (either side a source or a built module) adds what changed:
 shipped and gzipped bytes, code and data, the functions that grew or shrank most (matched by name),
@@ -678,10 +701,13 @@ size:
   - a number written many times, with the immutable global to declare in its place
     (`global int THREE_BYTES = 16777215;`), measured in a trial build raw and gzipped and shown
     only when the gzipped module gets smaller. Gzip already shrinks repeats (on `fast.vn` it saves
-    7 bytes raw but adds 4 gzipped), and in a hot loop a global is a load where a literal is free,
+    7 bytes raw but adds 5 gzipped for the size goal), and in a hot loop a global is a load where a literal is free,
     so it is not done for you;
-  - exported functions that each only return a different number: with a memory layout that made
-    the numbers equal, the functions would merge into one behind every export;
+  - up to eight layout trials that move a buffer to let its exported pointer share
+    a function body with a capacity getter. Check host pointers and absolute offsets
+    even when region sizes and fixed getter results stay the same.
+  - fixed-stride data tables with unused prefixes or trailing padding. The estimate
+    covers data bytes alone. Check aliases, host reads and row bounds before packing.
   - loads and stores that add a number to the address (`i32.load(p * 4 + 1024)`), which
     `i32.load[offset=1024](p * 4)` writes smaller and with one add fewer. The optimizer needs
     proof that the sum fits. Past 4 GiB the add wraps around where `offset=` traps.

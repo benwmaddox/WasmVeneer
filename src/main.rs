@@ -18,7 +18,7 @@ const USAGE: &str = "usage:
   wasmveneer wat <file.vn|file.wasm> [--exact] [--goal speed|size] [--offsets]
                                              compile (or read) and print wat text
   wasmveneer report <file.vn|file.wasm> [--goal speed|size] [--against earlier.vn|earlier.wasm]
-                    [--wasm-opt] [--counts counts.txt] [--compare-goals]
+                    [--wasm-opt] [--counts counts.txt] [--compare-goals] [--trial-out experiment.wasm]
                                              --compare-goals builds one .vn for all three goals and
                                              compares shipped bytes, gzip and static instruction counts
                                              --wasm-opt compares with Binaryen's wasm-opt -Oz and -O3
@@ -105,6 +105,26 @@ fn run(args: &[String]) -> Result<(), String> {
     let (cmd, rest) = args.split_first().ok_or(USAGE)?;
     let file = rest.first().ok_or(USAGE)?;
     let compare_goals = rest.iter().any(|a| a == "--compare-goals");
+    let trial_out = rest
+        .iter()
+        .position(|a| a == "--trial-out")
+        .map(|i| {
+            rest.get(i + 1)
+                .filter(|v| v.ends_with(".wasm"))
+                .ok_or("--trial-out needs a new .wasm file")
+        })
+        .transpose()?;
+    if trial_out.is_some()
+        && (cmd != "report"
+            || !file.ends_with(".vn")
+            || mode == wasmveneer::Mode::Exact
+            || goal == wasmveneer::Goal::Size
+            || compare_goals
+            || !rest.iter().any(|a| a == "--counts")
+            || rest.iter().any(|a| a == "--against"))
+    {
+        return Err("--trial-out needs a speed or balanced source report with --counts and without --compare-goals, --exact or --against".into());
+    }
     if compare_goals
         && (cmd != "report"
             || !file.ends_with(".vn")
@@ -241,7 +261,18 @@ fn run(args: &[String]) -> Result<(), String> {
                 wasm_opt: rest.iter().any(|a| a == "--wasm-opt"),
                 counts,
             };
-            let report = if compare_goals {
+            let report = if let Some(path) = trial_out {
+                use std::io::Write;
+                let (report, bytes) = wasmveneer::report_with_trial(&text(file)?, goal, &extras)?;
+                let bytes = wasmveneer::without_names(&bytes)?;
+                std::fs::File::create_new(path)
+                    .and_then(|mut f| f.write_all(&bytes))
+                    .map_err(|e| format!("{path}: {e}"))?;
+                eprintln!(
+                    "Wrote the first compiled experiment to {path}. Check behavior before using it."
+                );
+                Ok(report)
+            } else if compare_goals {
                 wasmveneer::report_compare_goals(&text(file)?, goal, &extras)
             } else {
                 wasmveneer::report_with(&read(file)?, file.ends_with(".vn"), goal, &extras)
