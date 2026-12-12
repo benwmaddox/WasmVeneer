@@ -157,7 +157,11 @@ fn inspect<'a>(f: &'a Func, tables: &mut BTreeMap<&str, Table>, values: &Values)
     }
 }
 
-pub(crate) fn record_hints(m: &Module, consts: &[(String, Ty, i128)]) -> Vec<String> {
+pub(crate) fn record_hints(
+    m: &Module,
+    consts: &[(String, Ty, i128)],
+    facts: &mut crate::Facts,
+) -> Vec<String> {
     let mut memories = m.items.iter().filter_map(|i| {
         if let Item::Memory(mem) = i {
             Some(mem)
@@ -250,6 +254,21 @@ pub(crate) fn record_hints(m: &Module, consts: &[(String, Ty, i128)]) -> Vec<Str
             (a, b) => format!("first {a} {} and last {b} {}", bytes(a), bytes(b)),
         };
         let savings = rows * (stride - packed);
+        facts.findings.push(
+            crate::Finding::new(
+                "packing",
+                format!("Pack {name} (stride {stride} -> {packed})"),
+                "estimated",
+            )
+            .metric("data_bytes_saved", savings)
+            .metric("rows", rows)
+            .metric("table", name)
+            .metric("stride", stride)
+            .metric("packed_stride", packed)
+            .metric("prefix", first)
+            .metric("suffix", trailing)
+            .warn(format!("Check host and alias reads of {edges}.")),
+        );
         hints.push(format!(
             "{name}: {rows} rows, stride {stride}. Named reads start at +{first}. \
              Check whether you can omit the {edges} of each row. \

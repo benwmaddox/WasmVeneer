@@ -1271,10 +1271,12 @@ impl<'a> FnCompiler<'a> {
                 return Err(format!("in fn {}: '{name}' is declared twice", f.name));
             }
         }
-        let later_locals = locals[f.locals.len()..]
-            .iter()
-            .map(|l| l.name.clone())
-            .collect();
+        // Initializers can introduce block-scoped locals between two leading
+        // declarations. Only the leading declarations have function scope.
+        let mut later_locals: HashSet<_> = locals.iter().map(|l| l.name.clone()).collect();
+        for l in &f.locals {
+            later_locals.remove(&l.name);
+        }
         let local_tys = locals.iter().map(|l| l.ty).collect();
         Ok(FnCompiler {
             m,

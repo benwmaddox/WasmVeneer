@@ -187,7 +187,12 @@ enum Target {
 
 /// The report's lines: each region whose known reads and writes leave bytes unreached. `kept` gives each
 /// const's value once worked out (`comptime::resolve_keeping`).
-pub fn lines(mentions: &Mentions, accesses: &[Access], kept: &[(String, Ty, i128)]) -> Vec<String> {
+pub fn lines(
+    mentions: &Mentions,
+    accesses: &[Access],
+    kept: &[(String, Ty, i128)],
+    facts: &mut crate::Facts,
+) -> Vec<String> {
     let value = |n: &str| kept.iter().find(|k| k.0 == n).map(|k| k.2);
     let mut regions: Vec<(&str, i128, i128)> = mentions
         .regions
@@ -256,6 +261,11 @@ pub fn lines(mentions: &Mentions, accesses: &[Access], kept: &[(String, Ty, i128
         } else {
             String::new()
         };
+        facts.findings.push(
+            crate::Finding::new("region", format!("Trim {ends} of {r}"), "estimated")
+                .metric("layout_bytes_saved", unused as u64)
+                .warn("Check host access and rebase offsets."),
+        );
         out.push(format!(
             "{r} is {size} bytes, but every read and write of it reaches only bytes {lo} to {hi} (the furthest: \
              `{}` in fn {}), so {ends} are never used by the tracked accesses. Potential layout saving: \
@@ -280,6 +290,7 @@ pub fn lines(mentions: &Mentions, accesses: &[Access], kept: &[(String, Ty, i128
 pub fn field_lines(
     records: &[crate::parser::RecordInfo],
     ranges: &HashMap<String, crate::usertypes::Span>,
+    facts: &mut crate::Facts,
 ) -> Vec<String> {
     let mut out = vec![];
     for r in records {
@@ -309,6 +320,15 @@ pub fn field_lines(
                     format!("fields {} each use a {t}", fields.join(", "))
                 };
                 let saving = (bytes - need) * fields.len() as u32;
+                facts.findings.push(
+                    crate::Finding::new(
+                        "field",
+                        format!("Store {}.{} as {word}", r.name, fields.join(", ")),
+                        "estimated",
+                    )
+                    .metric("bytes_per_record_saved", saving)
+                    .warn("Check offsets, strides and host layout."),
+                );
                 out.push(format!(
                     "record {}: {description} ({lo} to {hi}) kept in {bytes} bytes, where {word} would hold \
                      it in {need}: {} would be {} bytes instead of {size}. Changing the stored word affects every field of that type. Check later field offsets, array strides and the host layout before changing it.",

@@ -1,7 +1,8 @@
 //! The typed decompile: types put back from the code's shape, each function checked to compile to the same code.
 
 use wasmveneer::{
-    Mode, compile_source, typed::decompile_typed, without_custom_sections, without_names,
+    Goal, Mode, compile_for, compile_source, typed::decompile_typed, without_custom_sections,
+    without_names,
 };
 
 /// The opening-hours example, optimized and with no names: what comes back typed, and that it compiles to the
@@ -9,7 +10,8 @@ use wasmveneer::{
 #[test]
 fn shop_without_names() {
     let src = include_str!("../examples/opening_hours.vn");
-    let wasm = without_names(&compile_source(src, Mode::Optimize).unwrap()).unwrap();
+    // Speed exposes the digit comparisons and record reads at the call sites.
+    let wasm = without_names(&compile_for(src, Goal::Speed).unwrap()).unwrap();
     let typed = decompile_typed(&wasm).unwrap();
     for part in [
         // a text param, found from its reads alone, with characters for the bytes it compares
@@ -72,4 +74,25 @@ fn record_names_do_not_clash() {
         "{typed}"
     );
     assert!(typed.contains("R4_[p].at2"), "{typed}");
+}
+
+#[test]
+fn balanced_shop_keeps_shared_helpers_and_roundtrips_nested_initializers() {
+    let src = include_str!("../examples/opening_hours.vn");
+    let balanced = compile_for(src, Goal::Balanced).unwrap();
+    let speed = compile_for(src, Goal::Speed).unwrap();
+    let a = wasmveneer::sizes::measure(&balanced).unwrap();
+    let b = wasmveneer::sizes::measure(&speed).unwrap();
+    assert!(a.shipped < b.shipped && a.gzipped < b.gzipped);
+    let report = wasmveneer::report(src, Goal::Balanced).unwrap();
+    assert!(report.contains("digit stays a call") && report.contains("inlining repeated helpers"));
+    let wasm = without_names(&balanced).unwrap();
+    let typed = decompile_typed(&wasm).unwrap();
+    assert!(typed.contains("export fn is_open_at(int p0, text p1) : int {"));
+    assert!(typed.contains("f0(p1.last(3))") && typed.contains("R4[l0].at2"));
+    let back = compile_source(&typed, Mode::Exact).unwrap();
+    assert_eq!(
+        without_custom_sections(&back).unwrap(),
+        without_custom_sections(&wasm).unwrap()
+    );
 }

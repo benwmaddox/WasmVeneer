@@ -18,6 +18,8 @@ pub mod parser;
 mod place;
 pub mod print;
 mod reach;
+pub mod reports;
+use reports::{Facts, Finding};
 pub mod sizes;
 pub mod tidy;
 pub mod typed;
@@ -137,13 +139,30 @@ pub fn report_with(
     goal: Goal,
     extras: &Extras,
 ) -> Result<String, String> {
+    analyze(
+        (bytes, is_source),
+        goal,
+        extras,
+        &mut None,
+        &mut Facts::default(),
+    )
+    .map(|r| r.0)
+}
+
+fn analyze(
+    (bytes, is_source): (&[u8], bool),
+    goal: Goal,
+    extras: &Extras,
+    trial: &mut Option<Vec<u8>>,
+    facts: &mut Facts,
+) -> Result<(String, Vec<u8>), String> {
     if is_source {
         let src = std::str::from_utf8(bytes).map_err(|_| "not UTF-8 text".to_string())?;
-        report_on(src, goal, None, extras).map(|r| r.0)
+        report_inner(src, goal, None, extras, trial, facts)
     } else {
         let wasm = wat::parse_bytes(bytes).map_err(|e| e.to_string())?;
         let src = print::print(&decompile::decompile(&wasm)?);
-        report_on(&src, goal, Some(&wasm), extras).map(|r| r.0)
+        report_inner(&src, goal, Some(&wasm), extras, trial, facts)
     }
 }
 
@@ -187,15 +206,24 @@ pub fn report(src: &str, goal: Goal) -> Result<String, String> {
 /// Append a comparison of all three optimized builds to a source report. Benchmark counts
 /// and wasm-opt comparisons apply only to the selected build.
 pub fn report_compare_goals(src: &str, goal: Goal, extras: &Extras) -> Result<String, String> {
-    let (mut out, mut selected) = report_on(src, goal, None, extras)?;
-    out.push_str(&sizes::compare_goals(|g| {
+    let (mut out, selected) = report_on(src, goal, None, extras)?;
+    out.push_str(&goal_comparison(src, goal, selected, &mut vec![])?);
+    Ok(out)
+}
+
+fn goal_comparison(
+    src: &str,
+    goal: Goal,
+    mut selected: Vec<u8>,
+    rows: &mut Vec<serde_json::Value>,
+) -> Result<String, String> {
+    sizes::compare_goals(rows, |g| {
         if g == goal {
             Ok(std::mem::take(&mut selected))
         } else {
             compile_for(src, g).map_err(|e| format!("{} build: {e}", g.name()))
         }
-    })?);
-    Ok(out)
+    })
 }
 
 /// A report on `new` and what changed since `old`: sizes, the functions that grew or shrank, and the hints and
@@ -206,31 +234,44 @@ pub fn report_against(
     old: (&[u8], bool),
     goal: Goal,
 ) -> Result<String, String> {
-    let run = |(bytes, is_source): (&[u8], bool)| -> Result<(String, Vec<u8>), String> {
-        if is_source {
-            let src = std::str::from_utf8(bytes).map_err(|_| "not UTF-8 text".to_string())?;
-            report_on(src, goal, None, &Extras::default())
-        } else {
-            let wasm = wat::parse_bytes(bytes)
-                .map_err(|e| e.to_string())?
-                .into_owned();
-            let src = print::print(&decompile::decompile(&wasm)?);
-            report_on(&src, goal, Some(&wasm), &Extras::default())
-        }
-    };
-    let (new_report, new_wasm) = run(new)?;
-    let (old_report, old_wasm) =
-        run(old).map_err(|e| format!("the module to compare against: {e}"))?;
-    let mut out = new_report;
+    let (mut out, wasm) = analyze(
+        new,
+        goal,
+        &Extras::default(),
+        &mut None,
+        &mut Facts::default(),
+    )?;
+    against(&mut out, &wasm, old, goal, &mut vec![])?;
+    Ok(out)
+}
+
+fn against(
+    out: &mut String,
+    new_wasm: &[u8],
+    old: (&[u8], bool),
+    goal: Goal,
+    rows: &mut Vec<serde_json::Value>,
+) -> Result<(), String> {
+    let (old_report, old_wasm) = analyze(
+        old,
+        goal,
+        &Extras::default(),
+        &mut None,
+        &mut Facts::default(),
+    )
+    .map_err(|e| format!("the module to compare against: {e}"))?;
+    let earlier = sizes::measure(&old_wasm)?;
+    let current = sizes::measure(new_wasm)?;
+    rows.push(serde_json::json!({"earlier":earlier,"raw_delta":current.shipped as i64-earlier.shipped as i64,"gzip_delta":current.gzipped as i64-earlier.gzipped as i64}));
     out.push_str("\nagainst the earlier module:\n");
-    for l in sizes::compare(&sizes::measure(&old_wasm)?, &sizes::measure(&new_wasm)?) {
+    for l in sizes::compare(&earlier, &current) {
         out.push_str(&format!("  {l}\n"));
     }
     out.push_str("  hints and suggestions, earlier -> now, by kind:\n");
-    for l in sizes::compare_hints(&old_report, &out) {
+    for l in sizes::compare_hints(&old_report, out) {
         out.push_str(&format!("    {l}\n"));
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The report for a module someone already built (a `.wasm` file, or wat text): its code is decompiled and
@@ -249,7 +290,7 @@ fn report_on(
     built: Option<&[u8]>,
     extras: &Extras,
 ) -> Result<(String, Vec<u8>), String> {
-    report_inner(src, goal, built, extras, &mut None)
+    report_inner(src, goal, built, extras, &mut None, &mut Facts::default())
 }
 
 /// Return the first compiled branch experiment alongside its report.
@@ -260,7 +301,7 @@ pub fn report_with_trial(
     extras: &Extras,
 ) -> Result<(String, Vec<u8>), String> {
     let mut trial = None;
-    let (report, _) = report_inner(src, goal, None, extras, &mut trial)?;
+    let (report, _) = report_inner(src, goal, None, extras, &mut trial, &mut Facts::default())?;
     Ok((
         report,
         trial.ok_or("no branch trial available for these counts")?,
@@ -273,6 +314,7 @@ fn report_inner(
     built: Option<&[u8]>,
     extras: &Extras,
     trial: &mut Option<Vec<u8>>,
+    facts: &mut Facts,
 ) -> Result<(String, Vec<u8>), String> {
     let mut m = parser::parse(src)?;
     let (members, lowered) = usertypes::lower_noting(&mut m)?;
@@ -288,13 +330,19 @@ fn report_inner(
         // someone else's module: no optimizing, and its own bytes, but what the always-safe cleanups would save
         Some(b) => {
             let mut notes = opt::Notes::default();
-            notes.size.extend(tidy_suggestion(b)?);
+            notes.size.extend(tidy_suggestion(b, facts)?);
             (notes, b.to_vec())
         }
         None => {
-            let mut notes = opt::optimize_for_report(&mut m, goal, &lowered.entry);
+            let mut notes = opt::optimize_for_report(&mut m, goal, &lowered.entry, facts);
             let (wasm, stats) = compile::compile_optimized(&m)
                 .map_err(|e| format!("internal error in the optimizer: {e}"))?;
+            if stats.renumber_bytes > 0 {
+                facts.findings.push(
+                    Finding::new("locals", "Reordered locals", "applied")
+                        .metric("body_bytes_saved", stats.renumber_bytes),
+                );
+            }
             notes.size.extend(stats.lines());
             (notes, wasm)
         }
@@ -322,12 +370,12 @@ fn report_inner(
         for n in &notes.speed {
             line(&mut out, n);
         }
-        for n in opt::offset_hints(&m) {
+        for n in opt::offset_report(&m, facts) {
             line(&mut out, &n);
         }
         // (for a source, the optimizer already inlined small functions, and said why it kept the rest)
         if built.is_some() {
-            for n in opt::loop_call_hints(&m) {
+            for n in opt::loop_call_report(&m, facts) {
                 line(&mut out, &n);
             }
         }
@@ -336,7 +384,8 @@ fn report_inner(
         } else {
             "\nspeed: loops (after optimizing; one pass, loops inside it counted on their own):\n"
         });
-        let (details, experiment) = loops::review(&m, &profile, built.is_none().then_some(&wasm));
+        let (details, experiment) =
+            loops::review(&m, &profile, built.is_none().then_some(&wasm), facts);
         *trial = experiment;
         out.push_str(&details);
         // (from the range facts, before optimizing: the loops as written)
@@ -355,30 +404,30 @@ fn report_inner(
         if let Some(n) = sizes::gzip_cost(&wasm)? {
             line(&mut out, &n);
         }
-        for n in reach::lines(&mentions, &lowered.accesses, &consts) {
+        for n in reach::lines(&mentions, &lowered.accesses, &consts, facts) {
             line(&mut out, &n);
         }
-        for n in reach::field_lines(&parser::records(src)?, &lowered.ranges) {
+        for n in reach::field_lines(&parser::records(src)?, &lowered.ranges, facts) {
             line(&mut out, &n);
         }
         if let Some(source) = layout_source {
-            for n in sizes::record_hints(&source, &consts) {
+            for n in sizes::record_hints(&source, &consts, facts) {
                 line(&mut out, &n);
             }
         }
         let layout = built
             .is_none()
-            .then(|| layout_trials::suggestions(src, goal, &wasm))
+            .then(|| layout_trials::suggestions(src, goal, &wasm, facts))
             .flatten();
         for n in layout.unwrap_or_else(|| opt::export_hints(&m)) {
             line(&mut out, &n);
         }
-        for n in opt::number_hints(&m, &consts) {
+        for n in opt::number_report(&m, &consts, facts) {
             line(&mut out, &n);
         }
         // (the balanced report already gave it under speed)
         if goal == Goal::Size {
-            for n in opt::offset_hints(&m) {
+            for n in opt::offset_report(&m, facts) {
                 line(&mut out, &n);
             }
         }
@@ -386,7 +435,13 @@ fn report_inner(
     if extras.counts.is_some() {
         out.push_str("\nmeasured: what ran most in the benchmark (from the counting build)\n");
         out.push_str(&profile.text);
+        if goal == Goal::Size {
+            facts.loops = profile.rows(&m);
+        }
+        facts.counts = profile.counts;
+        facts.partial = profile.partial;
     }
+    let proof_start = out.len();
     if !proofs.is_empty() {
         // what the types cost at run time: each test kept, and each place where none was needed
         out.push_str("\nproofs: what the types left a test for, and what was proved\n");
@@ -415,10 +470,14 @@ fn report_inner(
             line(&mut out, n);
         }
     }
+    facts.proofs = proofs;
+    facts.never_fail = lowered.never_fail;
+    facts.proof_text = out[proof_start..].to_owned();
     if extras.wasm_opt {
         out.push_str("\ncompared with wasm-opt (shipped bytes, names left out):\n");
-        for l in sizes::wasm_opt_lines(&wasm)? {
-            line(&mut out, &l);
+        facts.wasm_opt = sizes::wasm_opt_report(&wasm, &mut facts.comparisons)?;
+        for l in &facts.wasm_opt {
+            line(&mut out, l);
         }
     }
     Ok((out, wasm))
@@ -426,7 +485,7 @@ fn report_inner(
 
 /// What `tidy`'s cleanups (which never change what a module does) would do to a module someone else built,
 /// measured on its shipped bytes.
-fn tidy_suggestion(wasm: &[u8]) -> Result<Vec<String>, String> {
+fn tidy_suggestion(wasm: &[u8], facts: &mut Facts) -> Result<Vec<String>, String> {
     use wasm_encoder::reencode::Reencode;
     let (tidied, stats) = tidy::tidy(wasm)?;
     let lines = stats.lines();
@@ -436,10 +495,12 @@ fn tidy_suggestion(wasm: &[u8]) -> Result<Vec<String>, String> {
         return Ok(vec![]);
     }
     let compressed = sizes::gzipped(&b);
-    let delta = opt::size_delta(
-        b.len() as i64 - a.len() as i64,
-        compressed as i64 - sizes::gzipped(&a) as i64,
-    );
+    let raw = b.len() as i64 - a.len() as i64;
+    let gzip = compressed as i64 - sizes::gzipped(&a) as i64;
+    facts
+        .findings
+        .push(Finding::new("tidy", "Apply binary cleanups", "measured").delta(raw, gzip));
+    let delta = opt::size_delta(raw, gzip);
     let mut out = vec![format!(
         "suggestion: cleanups that never change what the module does would change size by {delta} \
          ({} and {compressed} after). This compiler applies them to its own builds:",

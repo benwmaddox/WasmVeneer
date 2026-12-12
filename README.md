@@ -16,7 +16,10 @@ cargo run -- build file.vn [-o out.wasm]
 cargo run -- wat file.vn
 cargo run -- test file.vn          (run its `test` blocks, exact and optimized)
 cargo run -- glue file.vn --text-at INPUT   (TypeScript wrappers for the exports)
-cargo run -- report file.vn        (what the optimizer kept, and what each loop does per pass)
+cargo run -- report file.vn        (ranked opportunities and tradeoffs)
+cargo run -- report file.vn --verbose    (full analysis and optimizer decisions)
+cargo run -- report file.vn --proofs     (summary plus validation and range proofs)
+cargo run -- report file.vn --json       (structured data for tools)
 cargo run -- report file.vn --compare-goals  (balanced, size and speed side by side)
 cargo run -- report file.vn --wasm-opt   (compared with Binaryen's wasm-opt -Oz and -O3)
 cargo run -- build file.vn --count       (counters on each loop, for report --counts)
@@ -626,14 +629,17 @@ static Wasm operator and call counts. Time the uninstrumented builds on the
 same inputs to compare speed. The option takes one source file. Any `--counts`
 or `--wasm-opt` comparison applies to the selected goal.
 
-`build`, `wat` and `report` accept two explicit goals and default to balanced.
+`build`, `wat` and `report` accept `--goal balanced`, `--goal speed` and `--goal size`. Balanced is the default.
 
 - **speed** inlines eligible functions regardless of size and moves repeated,
   nontrivial integer arithmetic outside `while` loops when its operands are
   stable and evaluation cannot trap. This can add work to a zero-pass loop.
 - **size** tries inlining against the last accepted build and rejects increases
   in shipped bytes. Compressed size can move in the other direction.
-- **balanced** favors small functions and single call sites. Both balanced and
+- **balanced** favors small functions and single call sites. When extra copies of
+  a helper exceed the 16-node budget, the compiler tries those helpers together
+  once per round. It keeps the calls if both shipped and gzip bytes grow.
+  Use the speed goal to prioritize call removal. Both balanced and
   size also try specializing individual calls with literal arguments when the
   result folds to a literal or local read.
 
@@ -655,10 +661,45 @@ into a memory offset when it proves the addition cannot wrap. Dense integer
 an integer literal or a `br_table`. Specialization and dispatch trials must
 avoid shipped growth for size, and both shipped and gzip growth for balanced.
 
-### `report`: where to look when code is slow
+### Reading a report
 
-`report` says what the optimizer left undone, and why, in two parts: **speed** (calls kept, and
-what each loop does on one pass) and **size** (what inlining did to the bytes, and where they go).
+Start with `wasmveneer report file.vn`. The summary ranks up to three suggestions
+by likely impact. A tradeoff counts toward that limit. Use `--verbose` for the
+remaining findings. Speed reports use `--counts` to put the
+busiest loops and most frequently skipped work first. Size reports distinguish
+estimated data or layout savings from measured changes to the whole module.
+Balanced reports prioritize changes that remove work without increasing
+shipped or gzip bytes. A timing benchmark is still needed to confirm speed.
+
+For example, `report examples/http_date/small.vn --goal size` estimates
+that packing `FULL_NAMES` could save 21 data bytes. Its separate layout trial
+moves `INPUT` to 65536 and measures a five-byte reduction in both shipped and
+gzip size. Each trial uses its own baseline. Avoid adding trial deltas together.
+The **Applied** line describes work the compiler already performed.
+
+| Option | Output |
+| --- | --- |
+| `--verbose` | Full optimizer decisions, loop detail, size breakdown and proofs |
+| `--proofs` | Append validation and range proofs to the summary |
+| `--json` | One structured document on standard output with the same suggestion limit |
+
+JSON schema version 1 includes `goal`, `source` (true for a .vn input),
+`size`, `loops`, `counts`, `partial_profile`, `findings`, `comparisons` and
+`trial_available`. Each finding includes a `kind`, `action`, `evidence`
+(`applied`, `measured` or `estimated`), optional location and warning, and
+kind-specific `metrics`. Signed `raw_delta` and `gzip_delta` are bytes after
+minus bytes before. A null delta means no measurement. Loop `expressions`
+counts static expressions per pass, while `estimated` weights them by observed
+entries. Large counters can exceed the exact integer range of JavaScript numbers.
+
+Combine `--json` with `--proofs` for `proofs` and `proven_conditions`, or
+with `--verbose` for those fields, all findings and the full text in `verbose`. The Rust
+library's original report functions still return the detailed text.
+
+### Detailed reports
+
+`report --verbose` explains optimizer decisions in two parts. **Speed** covers calls kept and
+what each loop does on one pass. **Size** covers what inlining did to the bytes and where they go.
 `--goal speed` shows the speed part, `--goal size` the size part, no goal both. It points at
 places to measure; a benchmark decides. For example:
 
@@ -742,6 +783,12 @@ size:
     the `if` changes what it reads, and nothing after the `if` needs it;
   - a chain of three or more loads in a pass, each address made from the last load's value: a
     table keyed by another table's answer. One wider entry holding both answers takes one load;
+  - a contiguous copy, including full words. Check overlap, bounds and any locals needed
+    after the loop before trying `memory.copy`. A strided byte field within a record
+    does not qualify as a contiguous scan;
+  - a bounded loop that only updates locals while a value is outside its target range.
+    Complete branch counts give a lower bound on passes with no update. Keep the loop
+    limit and preserve the final counter if needed;
   - a scan that tests the end and then the byte (`p < end && i32.load8_u(p) != 10`): with the
     stop byte written just past the end once (`i32.store8(end, 10);`), the loop needs one test;
   - a load made more than once in a pass from the same address, with no store, call, loop or
@@ -753,7 +800,7 @@ size:
 
 The checks err towards reporting: an assignment in any branch counts.
 
-For a source with types, the report ends with **proofs**: what the types cost at run time, one line
+For a source with types, `--proofs` or `--verbose` shows what the types cost at run time, one line
 for each place. A value given a type with no test because what is known proves it, a check tried
 on each value while compiling, a text's byte read proved inside the text (or its length test
 kept), a `match` that names every value, each `T.check(x)` and `T.unchecked(x)` as written, and

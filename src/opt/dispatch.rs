@@ -171,7 +171,7 @@ fn op(name: &str, a: Expr, b: Expr) -> Expr {
     }
 }
 
-pub(super) fn run(m: &mut Module, goal: Goal, notes: &mut Notes) {
+pub(super) fn run(m: &mut Module, goal: Goal, notes: &mut Notes, report: Option<&mut Facts>) {
     // Find complete chains before touching their suffixes. Never collapse
     // repeated reads of a global, a stack temp, or an effectful expression.
     let mut changes = Vec::new();
@@ -240,6 +240,14 @@ pub(super) fn run(m: &mut Module, goal: Goal, notes: &mut Notes) {
         return;
     }
     *m = trial;
+    if let Some(facts) = report {
+        facts.findings.push(
+            Finding::new("dispatch", "Lowered dense integer cases", "applied")
+                .delta(after.0 - before.0, after.1 - before.1)
+                .metric("packed_lookups", packed)
+                .metric("branch_tables", changes.len() - packed),
+        );
+    }
     let note = format!(
         "dense integer cases: {packed} packed lookups, {} br_table dispatches ({:+} shipped bytes, {:+} gzipped)",
         changes.len() - packed,

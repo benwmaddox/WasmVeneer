@@ -21,6 +21,7 @@ pub fn gzipped(bytes: &[u8]) -> usize {
 }
 
 /// A module's sizes, for comparing two builds (`report --against`).
+#[derive(serde::Serialize)]
 pub struct Measures {
     pub shipped: usize,
     pub gzipped: usize,
@@ -121,6 +122,7 @@ fn static_work(wasm: &[u8]) -> Result<(usize, usize), String> {
 
 /// Ask for each build once, keeping only the balanced totals for the next comparison.
 pub(crate) fn compare_goals(
+    rows: &mut Vec<serde_json::Value>,
     mut build: impl FnMut(crate::Goal) -> Result<Vec<u8>, String>,
 ) -> Result<String, String> {
     use crate::Goal;
@@ -145,6 +147,7 @@ pub(crate) fn compare_goals(
             ));
         }
         let (ops, calls) = static_work(&wasm)?;
+        rows.push(serde_json::json!({"goal":name,"shipped":m.shipped,"gzipped":m.gzipped,"code":m.code,"data":m.data,"raw_delta":raw,"gzip_delta":gzip,"ops":ops,"calls":calls}));
         out.push_str(&format!(
             "  {name:<8} {:>9} {:+8} {:>8} {:+8} {:>8} {:>8} {ops:>8} {calls:>8}\n",
             m.shipped, raw, m.gzipped, gzip, m.code, m.data
@@ -627,6 +630,13 @@ fn address_parts<'a>(e: &'a Expr, names: &mut Vec<&'a str>, calls: &mut Vec<&'a 
 /// error, not a silent skip. Functions are matched by debug name (kept with -g); in a stripped module only the
 /// exports have names, and the rest are matched by number, which wasm-opt's removals can shift.
 pub fn wasm_opt_lines(wasm: &[u8]) -> Result<Vec<String>, String> {
+    wasm_opt_report(wasm, &mut vec![])
+}
+
+pub(crate) fn wasm_opt_report(
+    wasm: &[u8],
+    rows: &mut Vec<serde_json::Value>,
+) -> Result<Vec<String>, String> {
     let tool = std::env::var("WASM_OPT").unwrap_or_else(|_| "wasm-opt".to_string());
     let version = std::process::Command::new(&tool)
         .arg("--version")
@@ -660,6 +670,7 @@ pub fn wasm_opt_lines(wasm: &[u8]) -> Result<Vec<String>, String> {
             ));
         }
         let theirs = measure(&std::fs::read(&output).map_err(|e| e.to_string())?)?;
+        rows.push(serde_json::json!({"wasm_opt":level,"version":version,"shipped":theirs.shipped,"gzipped":theirs.gzipped,"raw_delta":theirs.shipped as i64-ours.shipped as i64,"gzip_delta":theirs.gzipped as i64-ours.gzipped as i64}));
         out.push(format!("wasm-opt {level}:"));
         out.extend(
             compare(&ours, &theirs)

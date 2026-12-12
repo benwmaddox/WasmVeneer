@@ -2,10 +2,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "usage:
-  wasmveneer build <file.vn> [-o out.wasm] [--exact] [--goal speed|size] [--strip-names]
+  wasmveneer build <file.vn> [-o out.wasm] [--exact] [--goal balanced|speed|size] [--strip-names]
                                              compile to a wasm binary (--strip-names leaves out the
                                              debug names section)
-  wasmveneer build <file.vn|file.wasm> --count [-o out.wasm] [--goal speed|size]
+  wasmveneer build <file.vn|file.wasm> --count [-o out.wasm] [--goal balanced|speed|size]
                                              exported counters on functions, loops and their if arms
                                              (e.g. `count fn F loop N if K then`), for a
                                              benchmark to read and write out as lines `name value`
@@ -15,18 +15,19 @@ const USAGE: &str = "usage:
                                              TypeScript that loads the module and wraps each export with
                                              the source's types; a text param is written into the layout
                                              region REGION
-  wasmveneer wat <file.vn|file.wasm> [--exact] [--goal speed|size] [--offsets]
+  wasmveneer wat <file.vn|file.wasm> [--exact] [--goal balanced|speed|size] [--offsets]
                                              compile (or read) and print wat text
-  wasmveneer report <file.vn|file.wasm> [--goal speed|size] [--against earlier.vn|earlier.wasm]
+  wasmveneer report <file.vn|file.wasm> [--goal balanced|speed|size] [--against earlier.vn|earlier.wasm]
+                    [--verbose] [--proofs] [--json]
                     [--wasm-opt] [--counts counts.txt] [--compare-goals] [--trial-out experiment.wasm]
+                                             ranked summary by default, --verbose for full analysis
+                                             --proofs adds range checks, --json emits structured data
                                              --compare-goals builds one .vn for all three goals and
                                              compares shipped bytes, gzip and static instruction counts
                                              --wasm-opt compares with Binaryen's wasm-opt -Oz and -O3
                                              (WASM_OPT or the PATH); --counts ranks loops by what a
                                              benchmark of the `build --count` module measured
-                                             say what the optimizer left undone and why: for speed, the
-                                             calls kept and what each loop does per pass; for size, what
-                                             inlining did to the bytes and where they go
+                                             --trial-out writes a benchmark experiment with --counts
 
   --goal speed inlines every function it can; --goal size inlines only where the module does not grow.
   With no goal, small functions and functions with one caller are inlined.
@@ -73,16 +74,17 @@ fn run(args: &[String]) -> Result<(), String> {
         wasmveneer::Mode::Optimize
     };
     let mut args: Vec<String> = args.iter().filter(|a| *a != "--exact").cloned().collect();
-    // --goal speed|size: what the optimizer aims for; none means balanced
+    // --goal balanced|speed|size: what the optimizer aims for; none means balanced
     let goal = match args.iter().position(|a| a == "--goal") {
         None => None,
         Some(i) => {
             let g = match args.get(i + 1).map(|s| s.as_str()) {
+                Some("balanced") => wasmveneer::Goal::Balanced,
                 Some("speed") => wasmveneer::Goal::Speed,
                 Some("size") => wasmveneer::Goal::Size,
                 other => {
                     return Err(format!(
-                        "--goal needs speed or size, not {}",
+                        "--goal expects balanced, speed or size. Received {}",
                         other.unwrap_or("nothing")
                     ));
                 }
@@ -234,23 +236,17 @@ fn run(args: &[String]) -> Result<(), String> {
                     .into(),
             );
         }
-        "report" if rest.iter().any(|a| a == "--against") => {
-            let i = rest.iter().position(|a| a == "--against").unwrap_or(0);
-            let old = rest
-                .get(i + 1)
-                .ok_or("--against needs the earlier .vn or .wasm file")?;
-            let is_source = |f: &str| f.ends_with(".vn");
-            print!(
-                "{}",
-                wasmveneer::report_against(
-                    (&read(file)?, is_source(file)),
-                    (&read(old)?, is_source(old)),
-                    goal
-                )
-                .map_err(|e| format!("{file}: {e}"))?
-            );
-        }
         "report" => {
+            let old = rest
+                .iter()
+                .position(|a| a == "--against")
+                .map(|i| {
+                    let name = rest
+                        .get(i + 1)
+                        .ok_or("--against needs the earlier .vn or .wasm file")?;
+                    Ok::<_, String>((read(name)?, name.ends_with(".vn")))
+                })
+                .transpose()?;
             let counts = match rest.iter().position(|a| a == "--counts") {
                 Some(i) => Some(text(rest.get(i + 1).ok_or(
                     "--counts needs the file a benchmark wrote from a `build --count` module",
@@ -261,9 +257,23 @@ fn run(args: &[String]) -> Result<(), String> {
                 wasm_opt: rest.iter().any(|a| a == "--wasm-opt"),
                 counts,
             };
-            let report = if let Some(path) = trial_out {
+            let options = wasmveneer::reports::Options {
+                verbose: rest.iter().any(|a| a == "--verbose"),
+                proofs: rest.iter().any(|a| a == "--proofs"),
+                json: rest.iter().any(|a| a == "--json"),
+                compare_goals,
+            };
+            let (report, trial) = wasmveneer::reports::generate(
+                (&read(file)?, file.ends_with(".vn")),
+                old.as_ref().map(|(bytes, src)| (bytes.as_slice(), *src)),
+                goal,
+                &extras,
+                &options,
+            )
+            .map_err(|e| format!("{file}: {e}"))?;
+            if let Some(path) = trial_out {
                 use std::io::Write;
-                let (report, bytes) = wasmveneer::report_with_trial(&text(file)?, goal, &extras)?;
+                let bytes = trial.ok_or("no branch trial available for these counts")?;
                 let bytes = wasmveneer::without_names(&bytes)?;
                 std::fs::File::create_new(path)
                     .and_then(|mut f| f.write_all(&bytes))
@@ -271,13 +281,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 eprintln!(
                     "Wrote the first compiled experiment to {path}. Check behavior before using it."
                 );
-                Ok(report)
-            } else if compare_goals {
-                wasmveneer::report_compare_goals(&text(file)?, goal, &extras)
-            } else {
-                wasmveneer::report_with(&read(file)?, file.ends_with(".vn"), goal, &extras)
             }
-            .map_err(|e| format!("{file}: {e}"))?;
             print!("{report}");
         }
         "decompile" => {

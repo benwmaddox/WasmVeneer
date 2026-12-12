@@ -25,6 +25,7 @@
 
 use crate::ast::*;
 use crate::print::expr_text;
+use crate::reports::{Facts, Finding, LoopRow};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -478,44 +479,11 @@ fn report_parts(out: &mut String, l: LoopRef, pad: &str, total: &Pass) {
     }
 }
 
-/// `v` is `x + 1` or `1 + x`.
-fn is_plus_one(x: &str, v: &Expr) -> bool {
-    let var = |e: &Expr| matches!(e, Expr::Var(n) if n == x);
-    let one = |e: &Expr| matches!(e, Expr::Lit(LitVal::Int(1), _));
-    matches!(v, Expr::Binary(BinOp::Add, a, b) if (var(a) && one(b)) || (one(a) && var(b)))
-}
+mod normalization;
+mod scan;
 
-/// Values the loop moves on by one each pass that a byte load in the loop reads at: a byte-at-a-time scan.
-fn byte_steps(l: LoopRef) -> BTreeSet<String> {
-    let mut tee_steps = BTreeSet::new();
-    let mut set_steps = BTreeSet::new();
-    let mut byte_addresses = BTreeSet::new();
-    visit_own(
-        l,
-        &mut |e| match e {
-            Expr::Tee(x, v) if is_plus_one(x, v) => {
-                tee_steps.insert(x.clone());
-            }
-            Expr::Op { name, args, .. }
-                if name.ends_with(".load8_u") || name.ends_with(".load8_s") =>
-            {
-                if let Some(a) = args.first() {
-                    byte_addresses.extend(names_read(a));
-                }
-            }
-            _ => {}
-        },
-        &mut |st| {
-            if let Stmt::Assign(x, v) = st
-                && is_plus_one(x, v)
-            {
-                set_steps.insert(x.clone());
-            }
-        },
-        &mut |_| {},
-    );
-    set_steps.extend(tee_steps);
-    set_steps.intersection(&byte_addresses).cloned().collect()
+fn is_plus_one(x: &str, v: &Expr) -> bool {
+    scan::increment(x, v) == Some(1)
 }
 
 // ---------------------------------------------------------------------------
@@ -625,62 +593,6 @@ fn load_chain(l: LoopRef) -> Option<(usize, String)> {
         .map(|e| (chains.depth(e), e))
         .max_by_key(|x| x.0)?;
     (d >= 3).then(|| (d, short(e)))
-}
-
-/// A `while` that tests the end and then loads at the same place: `p < end && i32.load8_u(p) != 10`. Gives the
-/// hint, with the change written out when the test is a byte compared with a number.
-fn sentinel_hint(l: LoopRef) -> Option<String> {
-    let LoopRef::While(Stmt::While { cond, .. }) = l else {
-        return None;
-    };
-    let Expr::Binary(BinOp::AndAlso, bound, test) = cond else {
-        return None;
-    };
-    let Expr::Binary(BinOp::Lt | BinOp::Le | BinOp::Ne | BinOp::Gt | BinOp::Ge, x, y) = &**bound
-    else {
-        return None;
-    };
-    let (at, end) = match (&**x, &**y) {
-        (Expr::Var(p), other) | (other, Expr::Var(p)) => (p, other),
-        _ => return None,
-    };
-    let mut loads_there = false;
-    let mut v = Visit {
-        arms: None,
-        expr: &mut |e| {
-            if let Expr::Op { name, args, .. } = e
-                && name.contains(".load")
-                && args.first().is_some_and(|a| names_read(a).contains(at))
-            {
-                loads_there = true;
-            }
-        },
-        stmt: &mut |_| {},
-        inner: &mut |_| {},
-    };
-    v.expr(test);
-    if !loads_there {
-        return None;
-    }
-    let store = match &**test {
-        Expr::Binary(BinOp::Ne, a, b) => match (&**a, &**b) {
-            (Expr::Op { name, .. }, Expr::Lit(LitVal::Int(c), _))
-            | (Expr::Lit(LitVal::Int(c), _), Expr::Op { name, .. })
-                if name.contains(".load8") =>
-            {
-                format!(" (`i32.store8({}, {c});`)", short(end))
-            }
-            _ => String::new(),
-        },
-        _ => String::new(),
-    };
-    Some(format!(
-        "hint: each pass tests `{}` and then the memory at `{at}`. Writing the value the scan stops at just past \
-         the end, once before the loop{store}, lets the loop be `while {}`: one test a pass, when the memory past \
-         the end is free to write",
-        short(bound),
-        short(test)
-    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -931,6 +843,38 @@ fn report_needed_in_arm<'a>(
                 unreachable!()
             };
             let arm = if in_else { " (its else)" } else { "" };
+            let passes = ctx
+                .profile
+                .samples
+                .get(&std::ptr::from_ref(parts(l).1))
+                .map(|s| s.passes);
+            let candidate = |evidence| {
+                let what = match names.as_slice() {
+                    [] => "work".to_string(),
+                    [one] => format!("`{one}`"),
+                    [one, rest @ ..] => format!("`{one}` and {} more", rest.len()),
+                };
+                let action = if in_else {
+                    format!("Move {what} into the else branch of `if {}`", short(cond))
+                } else {
+                    format!("Move {what} inside `if {}`", short(cond))
+                };
+                let warning = if cost.stores > 0 {
+                    "May skip a store or trap. Compare memory and results."
+                } else if !cost.calls.is_empty() {
+                    "Check skipped calls, traps and loop-carried values."
+                } else {
+                    "Check skipped traps and loop-carried values."
+                };
+                Finding::new("branch_move", action, evidence)
+                    .at(ctx.function, number)
+                    .metric("arm", if in_else { "else" } else { "then" })
+                    .metric("locals", names.clone())
+                    .metric("passes", passes)
+                    .metric("expressions_per_visit", cost.exprs)
+                    .metric("stores", cost.stores)
+                    .warn(warning)
+            };
             if let Some(&(k, yes, no)) = ctx.profile.arms.get(&std::ptr::from_ref(test)) {
                 let skipped = if in_else { yes } else { no };
                 if skipped != 0 {
@@ -950,6 +894,11 @@ fn report_needed_in_arm<'a>(
                     ctx.ranked.push(Candidate {
                         score,
                         hint,
+                        finding: candidate("measured")
+                            .metric("if_number", k)
+                            .metric("skipped", skipped)
+                            .metric("visits", serde_json::json!(total))
+                            .metric("estimated_expressions", serde_json::json!(score)),
                         function: ctx.function,
                         block: b,
                         j,
@@ -959,6 +908,7 @@ fn report_needed_in_arm<'a>(
                 }
                 continue;
             }
+            ctx.facts.findings.push(candidate("estimated"));
             let verb = if names.len() == 1 { "is" } else { "are" };
             out.push_str(&format!(
                 "{pad}hint: {}{more} ({}) {verb} worked out before `if {}` but used only inside it{arm}, so they \
@@ -1265,6 +1215,7 @@ fn counted(m: &BTreeMap<String, usize>) -> String {
 }
 
 fn report_hints<'a>(
+    func: &Func,
     out: &mut String,
     l: LoopRef<'a>,
     pad: &str,
@@ -1272,13 +1223,32 @@ fn report_hints<'a>(
     ctx: &mut Review<'a>,
     number: usize,
 ) {
+    let function = ctx.function;
+    let passes = ctx
+        .profile
+        .samples
+        .get(&std::ptr::from_ref(parts(l).1))
+        .map(|s| s.passes);
+    let estimate = |kind, action: String| {
+        Finding::new(kind, action, "estimated")
+            .at(function, number)
+            .metric("passes", passes)
+    };
     for c in &p.vector_consts {
+        ctx.facts.findings.push(estimate(
+            "vector_constant",
+            format!("Set `{c}` once before the loop"),
+        ));
         out.push_str(&format!(
             "{pad}hint: `{c}` is a vector constant made on every pass (V8 builds one again each time). Set it \
              in a local once before the loop (or pass it in as a param) and it stays in a register\n"
         ));
     }
     for d in &p.divides {
+        ctx.facts.findings.push(estimate(
+            "division",
+            format!("Try a constant divisor for `{d}`"),
+        ));
         out.push_str(&format!(
             "{pad}hint: `{d}` divides by a value known only at run time, which is slow; by a constant it becomes \
              a multiply\n"
@@ -1295,6 +1265,13 @@ fn report_hints<'a>(
     }
     for (v, kinds, through) in slow {
         let kinds: Vec<&str> = kinds.iter().map(|k| k.name()).collect();
+        ctx.facts.findings.push(estimate(
+            "dependency",
+            format!(
+                "Check the dependency on `{v}` across iterations ({})",
+                kinds.join(" and ")
+            ),
+        ));
         let via = if through.is_empty() {
             String::new()
         } else {
@@ -1309,36 +1286,80 @@ fn report_hints<'a>(
             kinds.join(" and ")
         ));
     }
-    // only for a scan: a small pass whose work is the byte. A big pass that happens to step one byte does
-    // its work per byte, which 16-lane compares would not cover
-    let scan = p.exprs <= 40 && p.loads <= 3;
-    for v in byte_steps(l).into_iter().filter(|_| scan) {
-        // a pass that also stores is a copy or a fill, which memory.copy and memory.fill do in one instruction
-        if p.stores > 0 {
+    if p.loads == 1
+        && p.stores == 1
+        && let Some(copy) = scan::copy(func, l)
+    {
+        let index = copy.index;
+        let width = copy.width;
+        let amount = copy
+            .total
+            .map_or_else(|| format!("{width} B per step"), |n| format!("{n} B"));
+        let action = format!("Try memory.copy for the contiguous copy at `{index}` ({amount})");
+        let caution = "Check non-overlap, bounds and final local values.";
+        let mut finding = estimate("bulk_copy", action.clone())
+            .metric("bytes_per_pass", width)
+            .warn(caution);
+        if let Some(total) = copy.total {
+            finding = finding.metric("copy_bytes", total);
+        }
+        ctx.facts.findings.push(finding);
+        if width == 1 {
             out.push_str(&format!(
-                "{pad}hint: `{v}` moves on one byte per pass, loading and storing one byte each time: if this \
+                "{pad}hint: `{index}` moves on one byte per pass, loading and storing one byte each time: if this \
                  copies or fills bytes, `memory.copy(to, from, count)` or `memory.fill(to, value, count)` does it \
-                 in one instruction (memory.copy allows overlap)\n"
+                 in one instruction. {caution}\n"
             ));
         } else {
-            out.push_str(&format!(
-                "{pad}hint: `{v}` moves on one byte per pass and each pass loads the byte at it: comparing 16 \
-                 bytes at once (i8x16.eq, then i8x16.bitmask and i32.ctz for the first match) covers 16 per pass\n"
-            ));
+            out.push_str(&format!("{pad}hint: {action}. {caution}\n"));
+        }
+    }
+    if p.exprs <= 40
+        && p.loads == 1
+        && p.stores == 0
+        && p.calls.is_empty()
+        && let Some(v) = scan::byte_scan(l)
+    {
+        ctx.facts.findings.push(estimate(
+            "byte_scan",
+            format!("Try scanning 16 bytes at a time at `{v}`"),
+        ));
+        out.push_str(&format!(
+            "{pad}hint: `{v}` moves on one byte per pass and each pass loads the byte at it: comparing 16 \
+             bytes at once (i8x16.eq, then i8x16.bitmask and i32.ctz for the first match) covers 16 per pass\n"
+        ));
+        if let Some(h) = scan::sentinel(l, v) {
+            ctx.facts.findings.push(
+                estimate(
+                    "sentinel",
+                    "Try a sentinel to remove the scan's end test".into(),
+                )
+                .warn("Requires writable space after the input and a cursor within bounds."),
+            );
+            out.push_str(&format!("{pad}{h}\n"));
         }
     }
     if let Some((d, last)) = load_chain(l) {
+        ctx.facts.findings.push(
+            estimate(
+                "load_chain",
+                format!("Shorten the chain of {d} dependent loads"),
+            )
+            .metric("loads", d),
+        );
         out.push_str(&format!(
             "{pad}hint: a chain of {d} loads runs through each pass, each address made from the last load's value \
              (it ends at `{last}`), so each waits for the one before. A table entry that also holds what the next \
              table would give (one wider entry, one load) shortens the chain\n"
         ));
     }
-    if let Some(h) = sentinel_hint(l) {
-        out.push_str(&format!("{pad}{h}\n"));
-    }
     report_needed_in_arm(out, l, pad, ctx, number);
+    normalization::report(out, pad, l, ctx, number);
     for (load, n) in repeated_loads(l).into_iter().take(3) {
+        ctx.facts.findings.push(
+            estimate("repeated_load", format!("Reuse `{load}` across {n} reads"))
+                .metric("reads", n),
+        );
         out.push_str(&format!(
             "{pad}hint: `{load}` is loaded {n} times in one pass with no store, call or change to its address \
              between: a local set from the first load saves {} loads a pass. Not done for you: engines often keep \
@@ -1348,6 +1369,11 @@ fn report_hints<'a>(
     }
     let inv = invariants(l);
     for (e, nodes, n) in inv.iter().take(3) {
+        ctx.facts.findings.push(
+            estimate("invariant", format!("Move `{e}` before the loop"))
+                .metric("expressions", *nodes)
+                .metric("uses", *n),
+        );
         let times = if *n > 1 {
             format!(" ({n} times a pass)")
         } else {
@@ -1368,6 +1394,7 @@ fn report_hints<'a>(
 }
 
 fn report_loop<'a>(
+    func: &Func,
     out: &mut String,
     l: LoopRef<'a>,
     depth: usize,
@@ -1393,21 +1420,24 @@ fn report_loop<'a>(
             counted(&p.to_scalar)
         ));
     }
-    if ctx.profile.cold.contains(&std::ptr::from_ref(parts(l).1)) {
+    let row = ctx.profile.row(ctx.function, *number, l, p.exprs);
+    let cold = row.cold;
+    ctx.facts.loops.push(row);
+    if cold {
         out.push_str(&format!("{pad}cold in this run, skipping hints (zero passes or below 1% of both peak passes and estimated loop work)\n"));
     } else {
-        report_hints(out, l, &pad, &p, ctx, *number);
+        report_hints(func, out, l, &pad, &p, ctx, *number);
     }
     let mut inners = vec![];
     visit_own(l, &mut |_| {}, &mut |_| {}, &mut |i| inners.push(i));
     for i in inners {
-        report_loop(out, i, depth + 1, number, ctx);
+        report_loop(func, out, i, depth + 1, number, ctx);
     }
 }
 
 /// The loop report for an optimized module (see the module comment).
 pub fn report(m: &Module) -> String {
-    review(m, &Profile::default(), None).0
+    review(m, &Profile::default(), None, &mut Facts::default()).0
 }
 
 mod trials;
@@ -1417,10 +1447,12 @@ pub(crate) fn review(
     m: &Module,
     profile: &Profile,
     wasm: Option<&[u8]>,
+    facts: &mut Facts,
 ) -> (String, Option<Vec<u8>>) {
     let mut ctx = Review {
         function: "",
         profile,
+        facts,
         ranked: vec![],
     };
     let mut out = String::new();
@@ -1469,7 +1501,7 @@ pub(crate) fn review(
         let mut number = 0;
         for l in loops {
             ctx.function = &f.name;
-            report_loop(&mut out, l, 0, &mut number, &mut ctx);
+            report_loop(f, &mut out, l, 0, &mut number, &mut ctx);
         }
     }
     if out.is_empty() {
@@ -1808,14 +1840,41 @@ pub fn counts_report(m: &Module, counts: &str, built_for: &str) -> Result<String
 // Node identities are used only within a report on the same immutable module.
 #[derive(Default)]
 pub(crate) struct Profile {
+    pub counts: HashMap<String, u64>,
+    pub partial: bool,
     pub text: String,
     arms: HashMap<*const Expr, (usize, u64, u64)>,
-    cold: BTreeSet<*const Block>,
+    samples: HashMap<*const Block, Sample>,
+}
+
+impl Profile {
+    fn row(&self, function: &str, number: usize, l: LoopRef, expressions: usize) -> LoopRow {
+        let sample = self.samples.get(&std::ptr::from_ref(parts(l).1));
+        LoopRow {
+            function: function.to_owned(),
+            number,
+            expressions,
+            passes: sample.map(|s| s.passes),
+            estimated: sample.map(|s| s.estimated),
+            cold: sample.is_some_and(|s| s.cold),
+        }
+    }
+    pub fn rows(&self, m: &Module) -> Vec<LoopRow> {
+        numbered(m)
+            .into_iter()
+            .map(|(f, n, l)| self.row(f, n, l, pass_of(l).exprs))
+            .collect()
+    }
+}
+
+struct Sample {
+    passes: u64,
+    estimated: u128,
+    cold: bool,
 }
 
 pub(crate) fn profile(m: &Module, counts: &str, built_for: &str) -> Result<Profile, String> {
     let mut profile = Profile::default();
-    let mut weights = vec![];
     let mut got: HashMap<String, u64> = HashMap::new();
     for line in counts.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if let Some(rest) = line.strip_prefix("count built for ") {
@@ -1851,7 +1910,14 @@ pub(crate) fn profile(m: &Module, counts: &str, built_for: &str) -> Result<Profi
         };
         matched += 1;
         if passes == 0 {
-            profile.cold.insert(parts(l).1);
+            profile.samples.insert(
+                parts(l).1,
+                Sample {
+                    passes,
+                    estimated: 0,
+                    cold: true,
+                },
+            );
             continue;
         }
         let (cond, body) = parts(l);
@@ -1864,7 +1930,14 @@ pub(crate) fn profile(m: &Module, counts: &str, built_for: &str) -> Result<Profi
         work.block(body, passes, &name, &got);
         missing |= work.missing;
         profile.arms.extend(work.arms);
-        weights.push((body, passes, work.expressions));
+        profile.samples.insert(
+            body,
+            Sample {
+                passes,
+                estimated: work.expressions,
+                cold: false,
+            },
+        );
         rows.push((
             work.expressions,
             format!(
@@ -1898,11 +1971,14 @@ pub(crate) fn profile(m: &Module, counts: &str, built_for: &str) -> Result<Profi
     rows.sort_by_key(|r| std::cmp::Reverse(r.0));
     calls.sort_by_key(|c| std::cmp::Reverse(c.0));
     let total: u128 = rows.iter().map(|r| r.0).sum();
-    let peak = weights.iter().map(|w| w.1).max().unwrap_or(0);
-    for (body, passes, work) in weights {
-        if (passes as u128) * 100 < peak as u128 && work * 100 < total {
-            profile.cold.insert(body);
-        }
+    let peak = profile
+        .samples
+        .values()
+        .map(|s| s.passes)
+        .max()
+        .unwrap_or(0);
+    for s in profile.samples.values_mut() {
+        s.cold |= (s.passes as u128) * 100 < peak as u128 && s.estimated * 100 < total;
     }
     let mut out = String::new();
     if !rows.is_empty() {
@@ -1949,6 +2025,8 @@ pub(crate) fn profile(m: &Module, counts: &str, built_for: &str) -> Result<Profi
                 .join(", ")
         ));
     }
+    profile.partial = missing || profile.samples.len() < loops.len();
+    profile.counts = got;
     profile.text = out;
     Ok(profile)
 }

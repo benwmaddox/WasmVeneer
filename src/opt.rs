@@ -16,6 +16,7 @@
 //! type-checked by an exact compile, so these passes can trust the types.
 
 use crate::ast::*;
+use crate::reports::{Facts, Finding};
 use crate::usertypes::EntryRanges;
 use std::collections::{HashMap, HashSet};
 
@@ -66,15 +67,25 @@ pub fn optimize_for(m: &mut Module, goal: Goal) -> Notes {
 }
 
 pub(crate) fn optimize_with_ranges(m: &mut Module, goal: Goal, entry: &EntryRanges) -> Notes {
-    optimize_impl(m, goal, entry, false)
+    optimize_impl(m, goal, entry, None)
 }
 
 /// The same decisions as a build. Only reports pay to compress trial binaries.
-pub(crate) fn optimize_for_report(m: &mut Module, goal: Goal, entry: &EntryRanges) -> Notes {
-    optimize_impl(m, goal, entry, true)
+pub(crate) fn optimize_for_report(
+    m: &mut Module,
+    goal: Goal,
+    entry: &EntryRanges,
+    facts: &mut Facts,
+) -> Notes {
+    optimize_impl(m, goal, entry, Some(facts))
 }
 
-fn optimize_impl(m: &mut Module, goal: Goal, entry: &EntryRanges, reporting: bool) -> Notes {
+fn optimize_impl(
+    m: &mut Module,
+    goal: Goal,
+    entry: &EntryRanges,
+    mut report: Option<&mut Facts>,
+) -> Notes {
     let funcs_before: Vec<String> = m
         .items
         .iter()
@@ -86,12 +97,12 @@ fn optimize_impl(m: &mut Module, goal: Goal, entry: &EntryRanges, reporting: boo
     let mut notes = Notes::default();
     // what each size trial did to the bytes (after minus before), by function
     let mut trials: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
-    let size_kept = inline(
+    let kept = inline(
         m,
         goal,
         &mut trials,
         entry,
-        reporting.then_some(&mut notes.size),
+        report.as_deref_mut().map(|facts| (&mut notes.size, facts)),
     );
     let saved: Vec<String> = trials
         .iter()
@@ -118,7 +129,7 @@ fn optimize_impl(m: &mut Module, goal: Goal, entry: &EntryRanges, reporting: boo
             "{n} kept as a call: inlining it would add {d} bytes"
         ));
     }
-    let before_ranges = reporting.then(|| m.clone());
+    let before_ranges = report.is_some().then(|| m.clone());
     let rewrites = crate::usertypes::optimize_ranges(m, entry);
     let (merged, data_note) = finish(m);
     if rewrites.tests + rewrites.offsets > 0 {
@@ -128,14 +139,20 @@ fn optimize_impl(m: &mut Module, goal: Goal, entry: &EntryRanges, reporting: boo
         );
         // Compare at the same stage, after folding and tree shaking on both
         // sides. Specialization, hoisting and dispatch have yet to run.
-        if let Some(mut before) = before_ranges {
+        if let (Some(mut before), Some(facts)) = (before_ranges, report.as_deref_mut()) {
+            let mut finding =
+                Finding::new("range", "Simplified code using range proofs", "applied")
+                    .metric("simplified_tests", rewrites.tests)
+                    .metric("folded_offsets", rewrites.offsets);
             finish(&mut before);
             if let (Some(a), Some(b)) = (shipped_sizes(&before), shipped_sizes(m)) {
+                finding = finding.delta(b.0 - a.0, b.1 - a.1);
                 line.push_str(&format!(
                     ". Range pass trial {}",
                     size_delta(b.0 - a.0, b.1 - a.1)
                 ));
             }
+            facts.findings.push(finding);
         }
         if goal == Goal::Size {
             notes.size.push(line);
@@ -144,12 +161,12 @@ fn optimize_impl(m: &mut Module, goal: Goal, entry: &EntryRanges, reporting: boo
         }
     }
     if goal == Goal::Speed {
-        hoist::run(m, &mut notes);
+        hoist::run(m, &mut notes, report.as_deref_mut());
     } else {
-        specialize::run(m, goal, &mut notes);
+        specialize::run(m, goal, &mut notes, report.as_deref_mut());
     }
-    notes.speed.extend(kept_calls(m, goal, &size_kept));
-    dispatch::run(m, goal, &mut notes);
+    notes.speed.extend(kept_calls(m, goal, &kept));
+    dispatch::run(m, goal, &mut notes, report);
     let after: HashSet<String> = m
         .items
         .iter()
@@ -413,6 +430,14 @@ pub fn export_hints(m: &Module) -> Vec<String> {
 /// load. Each suggestion is measured: a trial module with the global, raw and gzipped. `consts`: the source's
 /// integer consts, to name a number by the const it came from.
 pub fn number_hints(m: &Module, consts: &[(String, Ty, i128)]) -> Vec<String> {
+    number_report(m, consts, &mut Facts::default())
+}
+
+pub(crate) fn number_report(
+    m: &Module,
+    consts: &[(String, Ty, i128)],
+    facts: &mut Facts,
+) -> Vec<String> {
     let mut uses: Vec<((i128, Ty), usize)> = vec![];
     for item in &m.items {
         if let Item::Func(f) = item {
@@ -506,6 +531,14 @@ pub fn number_hints(m: &Module, consts: &[(String, Ty, i128)]) -> Vec<String> {
         .filter_map(|(_, v, t, n, width)| {
             let (raw, gzip) = measured(v, t)?;
             let from = consts.iter().find(|c| c.1 == t && c.2 == v).map(|c| c.0.as_str());
+            let label = from.map(str::to_string).unwrap_or_else(|| v.to_string());
+            facts.findings.push(
+                Finding::new("global", format!("Use an immutable global for {label}"), "measured")
+                    .delta(raw, gzip)
+                    .metric("uses", n)
+                    .metric("literal", v.to_string())
+                    .warn("Each use adds a global read."),
+            );
             if gzip >= 0 {
                 let label = from.map(|name| format!("{name} = ")).unwrap_or_default();
                 skipped.push(format!("{label}{v}: {}", size_delta(raw, gzip)));
@@ -553,6 +586,10 @@ pub fn number_hints(m: &Module, consts: &[(String, Ty, i128)]) -> Vec<String> {
 /// Only suggested: with the add, an address that passes 4 GiB wraps around to a small one; with `offset=` it
 /// traps, so the two differ for very large `x`.
 pub fn offset_hints(m: &Module) -> Vec<String> {
+    offset_report(m, &mut Facts::default())
+}
+
+pub(crate) fn offset_report(m: &Module, facts: &mut Facts) -> Vec<String> {
     let mut sites: Vec<(String, String, usize)> = vec![];
     for item in &m.items {
         let Item::Func(f) = item else { continue };
@@ -638,15 +675,31 @@ pub fn offset_hints(m: &Module) -> Vec<String> {
             });
         }
     }
-    let measured = match (shipped_sizes(m), shipped_sizes(&trial)) {
+    let action = match sites.len() {
+        1 => "Fold an address addition into a memory offset".to_string(),
+        n => format!("Fold {n} address additions into memory offsets"),
+    };
+    let (measured, finding) = match (shipped_sizes(m), shipped_sizes(&trial)) {
         (Some((raw0, gz0)), Some((raw1, gz1))) => {
-            format!("measured, {}", size_delta(raw1 - raw0, gz1 - gz0))
+            let (raw, gzip) = (raw1 - raw0, gz1 - gz0);
+            (
+                format!("measured, {}", size_delta(raw, gzip)),
+                Finding::new("offset", action, "measured").delta(raw, gzip),
+            )
         }
         _ => {
             let saved: usize = sites.iter().map(|s| s.2).sum();
-            format!("about {saved} bytes smaller raw")
+            (
+                format!("about {saved} bytes smaller raw"),
+                Finding::new("offset", action, "estimated").metric("estimated_bytes_saved", saved),
+            )
         }
     };
+    facts.findings.push(
+        finding
+            .metric("sites", sites.len())
+            .warn("Check for address overflow. An offset can trap where addition wraps."),
+    );
     let short = |t: &str| {
         if t.chars().count() > 60 {
             format!("{}...", t.chars().take(57).collect::<String>())
@@ -699,8 +752,8 @@ fn finished_size(m: &Module, entry: &EntryRanges, gzip: bool) -> Option<(i64, Op
 }
 
 /// One note for each function still called after inlining: who calls it, how often, and why it stayed.
-/// `size_kept`: the reason for functions a size trial kept.
-fn kept_calls(m: &Module, goal: Goal, size_kept: &HashMap<String, String>) -> Vec<String> {
+/// `kept`: the reason an inlining trial kept a call.
+fn kept_calls(m: &Module, goal: Goal, kept: &HashMap<String, String>) -> Vec<String> {
     let funcs: Vec<&Func> = m
         .items
         .iter()
@@ -743,7 +796,7 @@ fn kept_calls(m: &Module, goal: Goal, size_kept: &HashMap<String, String>) -> Ve
             continue;
         }
         let sites: usize = callers.iter().map(|c| c.1).sum();
-        let refusal = match size_kept.get(&callee.name) {
+        let refusal = match kept.get(&callee.name) {
             Some(r) => Some(r.clone()),
             None => inline_refusal(callee, reaches_itself(&callee.name), sites, goal),
         };
@@ -1650,11 +1703,11 @@ fn inline(
     goal: Goal,
     trials: &mut std::collections::BTreeMap<String, i64>,
     entry: &EntryRanges,
-    mut report: Option<&mut Vec<String>>,
+    mut report: Option<(&mut Vec<String>, &mut Facts)>,
 ) -> HashMap<String, String> {
-    // Functions a size trial kept as calls. They stay kept: they are leaves when tried, so their bodies do not
+    // Functions an inlining trial kept as calls. They stay kept: they are leaves when tried, so their bodies do not
     // change later, and their callers must be able to become leaves in turn.
-    let mut size_kept: HashMap<String, String> = HashMap::new();
+    let mut kept: HashMap<String, String> = HashMap::new();
     for _round in 0..INLINE_ROUNDS {
         let funcs: HashMap<String, Func> = m
             .items
@@ -1702,7 +1755,7 @@ fn inline(
         let cands: HashMap<String, (Func, HashSet<String>)> = funcs
             .iter()
             .filter(|(n, f)| {
-                !size_kept.contains_key(*n)
+                !kept.contains_key(*n)
                     && inline_refusal(
                         f,
                         recursive(n),
@@ -1726,7 +1779,7 @@ fn inline(
             // can overlap (e.g. through merging or dead function removal).
             let mut before = finished_size(m, entry, report.is_some());
             let mut accepted = false;
-            let previously_kept = size_kept.len();
+            let previously_kept = kept.len();
             // (a function nothing calls has nothing to inline)
             let mut names: Vec<String> = cands
                 .keys()
@@ -1746,45 +1799,92 @@ fn inline(
                     (Some((b, gz0)), Some((a, gz1))) => {
                         let raw = a - b;
                         trials.insert(n.clone(), raw);
-                        if let (Some(lines), Some(gz0), Some(gz1)) = (report.as_mut(), gz0, gz1)
-                            && ((raw <= 0 && gz1 > gz0) || (raw > 0 && gz1 < gz0))
+                        if let (Some((lines, facts)), Some(gz0), Some(gz1)) =
+                            (report.as_mut(), gz0, gz1)
                         {
-                            let decision = if raw <= 0 { "accepted" } else { "rejected" };
-                            lines.push(format!(
-                                "inlining trial for {n} ({decision} on shipped size): {} against the previous accepted build",
-                                size_delta(raw, gz1 - gz0)
-                            ));
+                            let (action, evidence) = if raw <= 0 {
+                                (format!("Inlined {n}"), "applied")
+                            } else {
+                                (format!("Inline {n} (rejected on size)"), "measured")
+                            };
+                            facts.findings.push(
+                                Finding::new("inline", action, evidence)
+                                    .delta(raw, gz1 - gz0)
+                                    .metric("accepted", raw <= 0)
+                                    .metric("callee", n.as_str()),
+                            );
+                            if (raw <= 0 && gz1 > gz0) || (raw > 0 && gz1 < gz0) {
+                                let decision = if raw <= 0 { "accepted" } else { "rejected" };
+                                lines.push(format!(
+                                    "inlining trial for {n} ({decision} on shipped size): {} against the previous accepted build",
+                                    size_delta(raw, gz1 - gz0)
+                                ));
+                            }
                         }
                         if raw <= 0 {
                             *m = trial;
                             before = after;
                             accepted = true;
                         } else {
-                            size_kept.insert(
+                            kept.insert(
                                 n.clone(),
                                 format!("kept as a call: inlining it would add {raw} bytes"),
                             );
                         }
                     }
                     _ => {
-                        size_kept
-                            .insert(n.clone(), "kept as a call: its trial build failed".into());
+                        kept.insert(n.clone(), "kept as a call: its trial build failed".into());
                     }
                 }
             }
-            if !accepted && size_kept.len() == previously_kept {
-                return size_kept;
+            if !accepted && kept.len() == previously_kept {
+                return kept;
             }
             continue;
         }
         if cands.is_empty() {
-            return size_kept;
+            return kept;
         }
-        if !inline_round(m, &cands, &globals) {
-            return size_kept;
+        // Even a small helper can grow the binary when copied at many sites.
+        // Trial the helpers that exceed the normal node budget in aggregate.
+        // One comparison per round bounds the cost on large modules.
+        let mut ordinary = cands;
+        let mut repeated = HashMap::new();
+        if goal == Goal::Balanced {
+            repeated.extend(ordinary.extract_if(|name, (f, _)| {
+                let sites = count.get(name.as_str()).copied().unwrap_or_default();
+                size(f) * sites.saturating_sub(1) > INLINE_SIZE
+            }));
+        }
+        let changed = !ordinary.is_empty() && inline_round(m, &ordinary, &globals);
+        if !repeated.is_empty() {
+            let mut trial = m.clone();
+            if inline_round(&mut trial, &repeated, &globals) {
+                if let (Some((a, Some(ga))), Some((b, Some(gb)))) = (
+                    finished_size(m, entry, true),
+                    finished_size(&trial, entry, true),
+                ) && b > a
+                    && gb > ga
+                {
+                    let reason = format!(
+                        "inlining repeated helpers together would add {} shipped and {} gzipped bytes",
+                        b - a,
+                        gb - ga
+                    );
+                    for name in repeated.keys() {
+                        kept.insert(name.clone(), reason.clone());
+                    }
+                } else {
+                    *m = trial;
+                }
+                continue;
+            }
+        }
+        if !changed {
+            return kept;
         }
     }
-    size_kept
+    kept
 }
 
 /// Inlines every call to `cands` in `m` (one round). True when something changed.
@@ -2392,6 +2492,10 @@ fn shake(m: &mut Module) {
 /// instructions, and in a loop it costs that on every pass. Only functions inlining can take (see
 /// `inline_refusal`) of at most 40 syntax-tree nodes, the five called most per pass.
 pub fn loop_call_hints(m: &Module) -> Vec<String> {
+    loop_call_report(m, &mut Facts::default())
+}
+
+pub(crate) fn loop_call_report(m: &Module, facts: &mut Facts) -> Vec<String> {
     const SMALL: usize = 40;
     let funcs: HashMap<String, Func> = m
         .items
@@ -2472,6 +2576,15 @@ pub fn loop_call_hints(m: &Module) -> Vec<String> {
                 format!("{d} bytes bigger")
             }
         };
+        facts.findings.push(
+            Finding::new(
+                "loop_inline",
+                format!("Inline {callee} at loop call sites and other uses"),
+                "measured",
+            )
+            .delta(raw - raw0, gz - gz0)
+            .metric("callee", callee.as_str()),
+        );
         let shown: Vec<&str> = wheres.iter().take(4).map(|s| s.as_str()).collect();
         out.push(format!(
             "suggestion: `{callee}` ({} nodes) is called in loops ({}{}): inlining it everywhere it is called \
