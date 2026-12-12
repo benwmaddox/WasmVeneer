@@ -412,8 +412,15 @@ impl Pass {
 
     fn summary(&self) -> String {
         let mut t = format!(
-            "{} expressions, {} loads, {} stores, {} branches",
-            self.exprs, self.loads, self.stores, self.branches
+            "{} expression{}, {} load{}, {} store{}, {} branch{}",
+            self.exprs,
+            if self.exprs == 1 { "" } else { "s" },
+            self.loads,
+            if self.loads == 1 { "" } else { "s" },
+            self.stores,
+            if self.stores == 1 { "" } else { "s" },
+            self.branches,
+            if self.branches == 1 { "" } else { "es" }
         );
         if !self.calls.is_empty() {
             t.push_str(&format!("; calls {}", counted(&self.calls)));
@@ -783,7 +790,7 @@ fn effects_of(root: Root) -> Effects {
 }
 
 /// For each `if` statement in `b` and each of its arms: the statements before it (by index) that only that arm
-/// needs, and that could move into it without changing what the program does. Each set is the largest one where
+/// needs. This is a candidate for measurement, not a proof of equivalence. Each set is the largest one where
 /// every statement sets values read only in that arm or by another statement of the set after it, and nothing
 /// left in place between it and the `if` changes what it reads (or the memory it loads, or loads or writes the
 /// memory it writes).
@@ -872,7 +879,13 @@ fn needed_only_in_arm(b: &Block) -> Vec<(usize, bool, Vec<usize>)> {
 }
 
 /// The hints for work a loop does before an `if` that only one arm needs.
-fn report_needed_in_arm(out: &mut String, l: LoopRef, pad: &str) {
+fn report_needed_in_arm<'a>(
+    out: &mut String,
+    l: LoopRef<'a>,
+    pad: &str,
+    ctx: &mut Review<'a>,
+    number: usize,
+) {
     // the loop's body and every block in its own code
     let (_, body) = parts(l);
     let mut blocks: Vec<&Block> = vec![body];
@@ -914,10 +927,38 @@ fn report_needed_in_arm(out: &mut String, l: LoopRef, pad: &str) {
                 Stmt::Expr(e) => Some(e),
                 _ => None,
             });
-            let Some(Expr::If { cond, .. }) = the_if.or(b.tail.as_deref()) else {
+            let Some(test @ Expr::If { cond, .. }) = the_if.or(b.tail.as_deref()) else {
                 unreachable!()
             };
             let arm = if in_else { " (its else)" } else { "" };
+            if let Some(&(k, yes, no)) = ctx.profile.arms.get(&std::ptr::from_ref(test)) {
+                let skipped = if in_else { yes } else { no };
+                if skipped != 0 {
+                    let score = skipped as u128 * cost.exprs as u128;
+                    let total = yes as u128 + no as u128;
+                    let mut hint = format!(
+                        "fn {} loop {number} if {k}: try moving {}{more} into `if {}`{arm} \
+                         ({skipped}/{total} skipped, up to {score} expressions across this run, {})",
+                        ctx.function,
+                        shown.join(", "),
+                        short(cond),
+                        cost.summary()
+                    );
+                    if cost.stores > 0 {
+                        hint.push_str("\n    This move can skip a store. Compare memory as well as returned values.");
+                    }
+                    ctx.ranked.push(Candidate {
+                        score,
+                        hint,
+                        function: ctx.function,
+                        block: b,
+                        j,
+                        in_else,
+                        moved,
+                    });
+                }
+                continue;
+            }
             let verb = if names.len() == 1 { "is" } else { "are" };
             out.push_str(&format!(
                 "{pad}hint: {}{more} ({}) {verb} worked out before `if {}` but used only inside it{arm}, so they \
@@ -1223,26 +1264,14 @@ fn counted(m: &BTreeMap<String, usize>) -> String {
         .join(", ")
 }
 
-fn report_loop(out: &mut String, l: LoopRef, depth: usize, number: &mut usize) {
-    *number += 1;
-    let pad = "  ".repeat(depth + 1);
-    out.push_str(&format!("{pad}loop {}: {}\n", number, title(l)));
-    let p = pass_of(l);
-    let pad = "  ".repeat(depth + 2);
-    out.push_str(&format!(
-        "{pad}each pass (every branch counted): {} expressions, {} loads, {} stores, {} branches\n",
-        p.exprs, p.loads, p.stores, p.branches
-    ));
-    report_parts(out, l, &pad, &p);
-    if !p.calls.is_empty() {
-        out.push_str(&format!("{pad}calls: {}\n", counted(&p.calls)));
-    }
-    if !p.to_scalar.is_empty() {
-        out.push_str(&format!(
-            "{pad}vector-to-number moves: {}\n",
-            counted(&p.to_scalar)
-        ));
-    }
+fn report_hints<'a>(
+    out: &mut String,
+    l: LoopRef<'a>,
+    pad: &str,
+    p: &Pass,
+    ctx: &mut Review<'a>,
+    number: usize,
+) {
     for c in &p.vector_consts {
         out.push_str(&format!(
             "{pad}hint: `{c}` is a vector constant made on every pass (V8 builds one again each time). Set it \
@@ -1308,7 +1337,7 @@ fn report_loop(out: &mut String, l: LoopRef, depth: usize, number: &mut usize) {
     if let Some(h) = sentinel_hint(l) {
         out.push_str(&format!("{pad}{h}\n"));
     }
-    report_needed_in_arm(out, l, &pad);
+    report_needed_in_arm(out, l, pad, ctx, number);
     for (load, n) in repeated_loads(l).into_iter().take(3) {
         out.push_str(&format!(
             "{pad}hint: `{load}` is loaded {n} times in one pass with no store, call or change to its address \
@@ -1336,15 +1365,64 @@ fn report_loop(out: &mut String, l: LoopRef, depth: usize, number: &mut usize) {
             inv.len() - 3
         ));
     }
+}
+
+fn report_loop<'a>(
+    out: &mut String,
+    l: LoopRef<'a>,
+    depth: usize,
+    number: &mut usize,
+    ctx: &mut Review<'a>,
+) {
+    *number += 1;
+    let pad = "  ".repeat(depth + 1);
+    out.push_str(&format!("{pad}loop {}: {}\n", number, title(l)));
+    let p = pass_of(l);
+    let pad = "  ".repeat(depth + 2);
+    out.push_str(&format!(
+        "{pad}each pass (every branch counted): {} expressions, {} loads, {} stores, {} branches\n",
+        p.exprs, p.loads, p.stores, p.branches
+    ));
+    report_parts(out, l, &pad, &p);
+    if !p.calls.is_empty() {
+        out.push_str(&format!("{pad}calls: {}\n", counted(&p.calls)));
+    }
+    if !p.to_scalar.is_empty() {
+        out.push_str(&format!(
+            "{pad}vector-to-number moves: {}\n",
+            counted(&p.to_scalar)
+        ));
+    }
+    if ctx.profile.cold.contains(&std::ptr::from_ref(parts(l).1)) {
+        out.push_str(&format!("{pad}cold in this run, skipping hints (zero passes or below 1% of both peak passes and estimated loop work)\n"));
+    } else {
+        report_hints(out, l, &pad, &p, ctx, *number);
+    }
     let mut inners = vec![];
     visit_own(l, &mut |_| {}, &mut |_| {}, &mut |i| inners.push(i));
     for i in inners {
-        report_loop(out, i, depth + 1, number);
+        report_loop(out, i, depth + 1, number, ctx);
     }
 }
 
 /// The loop report for an optimized module (see the module comment).
 pub fn report(m: &Module) -> String {
+    review(m, &Profile::default(), None).0
+}
+
+mod trials;
+use trials::{Candidate, Review};
+
+pub(crate) fn review(
+    m: &Module,
+    profile: &Profile,
+    wasm: Option<&[u8]>,
+) -> (String, Option<Vec<u8>>) {
+    let mut ctx = Review {
+        function: "",
+        profile,
+        ranked: vec![],
+    };
     let mut out = String::new();
     for item in &m.items {
         let Item::Func(f) = item else { continue };
@@ -1390,13 +1468,16 @@ pub fn report(m: &Module) -> String {
         out.push_str(&format!("fn {}\n", f.name));
         let mut number = 0;
         for l in loops {
-            report_loop(&mut out, l, 0, &mut number);
+            ctx.function = &f.name;
+            report_loop(&mut out, l, 0, &mut number, &mut ctx);
         }
     }
     if out.is_empty() {
         out.push_str("no loops\n");
     }
-    out
+    let (mut summary, trial) = ctx.finish(m, wasm);
+    summary.push_str(&out);
+    (summary, trial)
 }
 
 // ---------------------------------------------------------------------------
@@ -1415,7 +1496,7 @@ fn arm_name(loop_name: &str, branch: usize, side: &str) -> String {
     format!("{loop_name} if {branch} {side}")
 }
 
-/// Adds an exported `long` counter to each function, loop and explicit if arm in a loop body.
+/// Count each function, loop and if arm in a loop body, including plain if fallthrough.
 /// Each counter goes up by one on entry. A benchmark run on the counting build then says which loops really run
 /// most, where the loop report can only say what one pass holds (see `report --counts`). Loops are numbered in
 /// the same order as the loop report, a pass through each function depth first.
@@ -1440,6 +1521,7 @@ pub fn add_counters(m: &mut Module, built_for: &str) {
             let name = format!("count:{}", globals.len());
             globals.push(Item::Global(Global {
                 export: Some(match point {
+                    Point::Block => return,
                     Point::Function => counter_name(&fname, None),
                     Point::Loop(n) => counter_name(&fname, Some(n)),
                     Point::Arm(n, k, side) => arm_name(&counter_name(&fname, Some(n)), k, side),
@@ -1476,6 +1558,7 @@ pub fn add_counters(m: &mut Module, built_for: &str) {
 }
 
 enum Point {
+    Block,
     Function,
     Loop(usize),
     Arm(usize, usize, &'static str),
@@ -1483,6 +1566,7 @@ enum Point {
 
 #[derive(Default)]
 struct Numbering {
+    trial: bool,
     next_loop: usize,
     // (loop number, last if number) while inside a loop body.
     active: Option<(usize, usize)>,
@@ -1521,6 +1605,9 @@ fn count_block_mut(b: &mut Block, number: &mut Numbering, add: &mut AddCounter) 
     }
     if let Some(t) = &mut b.tail {
         count_expr_mut(t, number, add);
+    }
+    if number.trial {
+        add(Point::Block, b);
     }
 }
 
@@ -1580,6 +1667,11 @@ fn count_expr_mut(e: &mut Expr, number: &mut Numbering, add: &mut AddCounter) {
             count_block_mut(then, number, add);
             if let Some((n, k)) = arm {
                 add(Point::Arm(n, k, "then"), then);
+            }
+            // Count fallthrough too. Early exits can make the enclosing pass count
+            // a poor estimate of how often this test was reached.
+            if arm.is_some() && params.is_empty() && !number.trial {
+                els.get_or_insert_with(Block::default);
             }
             if let Some(b) = els {
                 count_block_mut(b, number, add);
@@ -1641,6 +1733,7 @@ fn numbered(m: &Module) -> Vec<(&str, usize, LoopRef<'_>)> {
 /// missing counter uses its parent's frequency, as in older count files.
 #[derive(Default)]
 struct Estimate {
+    arms: HashMap<*const Expr, (usize, u64, u64)>,
     expressions: u128,
     loads: u128,
     branches: usize,
@@ -1670,17 +1763,24 @@ impl Estimate {
                 };
                 self.branches += 1;
                 let k = self.branches;
+                if let (Some(&yes), Some(&no)) = (
+                    got.get(&arm_name(name, k, "then")),
+                    got.get(&arm_name(name, k, "else")),
+                ) {
+                    self.arms.insert(e, (k, yes, no));
+                }
                 let mut children = Vec::new();
                 let mut entries = Vec::new();
                 for (side, arm) in [("then", Some(then)), ("else", els.as_ref())] {
-                    let Some(arm) = arm else { continue };
                     let count = got.get(&arm_name(name, k, side)).copied();
                     if let Some(n) = count {
                         entries.push(format!("{side} {n}"));
-                    } else {
+                    } else if arm.is_some() {
                         self.missing = true;
                     }
-                    children.push((arm, count.unwrap_or(runs)));
+                    if let Some(arm) = arm {
+                        children.push((arm, count.unwrap_or(runs)));
+                    }
                 }
                 if !entries.is_empty() {
                     self.details.push_str(&format!(
@@ -1702,6 +1802,20 @@ impl Estimate {
 
 /// Measured loop and branch entries, ranked by estimated expression counts.
 pub fn counts_report(m: &Module, counts: &str, built_for: &str) -> Result<String, String> {
+    Ok(profile(m, counts, built_for)?.text)
+}
+
+// Node identities are used only within a report on the same immutable module.
+#[derive(Default)]
+pub(crate) struct Profile {
+    pub text: String,
+    arms: HashMap<*const Expr, (usize, u64, u64)>,
+    cold: BTreeSet<*const Block>,
+}
+
+pub(crate) fn profile(m: &Module, counts: &str, built_for: &str) -> Result<Profile, String> {
+    let mut profile = Profile::default();
+    let mut weights = vec![];
     let mut got: HashMap<String, u64> = HashMap::new();
     for line in counts.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if let Some(rest) = line.strip_prefix("count built for ") {
@@ -1737,6 +1851,7 @@ pub fn counts_report(m: &Module, counts: &str, built_for: &str) -> Result<String
         };
         matched += 1;
         if passes == 0 {
+            profile.cold.insert(parts(l).1);
             continue;
         }
         let (cond, body) = parts(l);
@@ -1748,6 +1863,8 @@ pub fn counts_report(m: &Module, counts: &str, built_for: &str) -> Result<String
         }
         work.block(body, passes, &name, &got);
         missing |= work.missing;
+        profile.arms.extend(work.arms);
+        weights.push((body, passes, work.expressions));
         rows.push((
             work.expressions,
             format!(
@@ -1781,6 +1898,12 @@ pub fn counts_report(m: &Module, counts: &str, built_for: &str) -> Result<String
     rows.sort_by_key(|r| std::cmp::Reverse(r.0));
     calls.sort_by_key(|c| std::cmp::Reverse(c.0));
     let total: u128 = rows.iter().map(|r| r.0).sum();
+    let peak = weights.iter().map(|w| w.1).max().unwrap_or(0);
+    for (body, passes, work) in weights {
+        if (passes as u128) * 100 < peak as u128 && work * 100 < total {
+            profile.cold.insert(body);
+        }
+    }
     let mut out = String::new();
     if !rows.is_empty() {
         out.push_str(
@@ -1826,7 +1949,8 @@ pub fn counts_report(m: &Module, counts: &str, built_for: &str) -> Result<String
                 .join(", ")
         ));
     }
-    Ok(out)
+    profile.text = out;
+    Ok(profile)
 }
 
 // ---------------------------------------------------------------------------

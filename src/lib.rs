@@ -9,6 +9,7 @@ pub mod comptime;
 pub mod decompile;
 pub mod glue;
 pub mod instr;
+mod layout_trials;
 pub mod lexer;
 pub mod loops;
 pub mod op_table;
@@ -248,11 +249,37 @@ fn report_on(
     built: Option<&[u8]>,
     extras: &Extras,
 ) -> Result<(String, Vec<u8>), String> {
+    report_inner(src, goal, built, extras, &mut None)
+}
+
+/// Return the first compiled branch experiment alongside its report.
+/// This trial may change observable effects. Use only for differential benchmarking.
+pub fn report_with_trial(
+    src: &str,
+    goal: Goal,
+    extras: &Extras,
+) -> Result<(String, Vec<u8>), String> {
+    let mut trial = None;
+    let (report, _) = report_inner(src, goal, None, extras, &mut trial)?;
+    Ok((
+        report,
+        trial.ok_or("no branch trial available for these counts")?,
+    ))
+}
+
+fn report_inner(
+    src: &str,
+    goal: Goal,
+    built: Option<&[u8]>,
+    extras: &Extras,
+    trial: &mut Option<Vec<u8>>,
+) -> Result<(String, Vec<u8>), String> {
     let mut m = parser::parse(src)?;
     let (members, lowered) = usertypes::lower_noting(&mut m)?;
     let proofs = lowered.proofs;
     let mentions = reach::Mentions::of_module(&m);
     let addresses = sizes::address_consts(&m);
+    let layout_source = (built.is_none() && goal != Goal::Speed).then(|| m.clone());
     let consts = comptime::resolve_keeping(&mut m)?;
     usertypes::inline_members(&mut m, &members)?;
     // the same checks as a build, so a report is only made for code that compiles
@@ -265,13 +292,19 @@ fn report_on(
             (notes, b.to_vec())
         }
         None => {
-            let mut notes = opt::optimize_with_ranges(&mut m, goal, &lowered.entry);
+            let mut notes = opt::optimize_for_report(&mut m, goal, &lowered.entry);
             let (wasm, stats) = compile::compile_optimized(&m)
                 .map_err(|e| format!("internal error in the optimizer: {e}"))?;
             notes.size.extend(stats.lines());
             (notes, wasm)
         }
     };
+    let profile = extras
+        .counts
+        .as_deref()
+        .map(|counts| loops::profile(&m, counts, &built_for(goal, built.is_some())))
+        .transpose()?
+        .unwrap_or_default();
     let mut out = format!("goal: {}\n", goal.name());
     if built.is_some() {
         out.push_str("(a built module: decompiled and looked at as it is, not optimized again)\n");
@@ -303,7 +336,9 @@ fn report_on(
         } else {
             "\nspeed: loops (after optimizing; one pass, loops inside it counted on their own):\n"
         });
-        out.push_str(&loops::report(&m));
+        let (details, experiment) = loops::review(&m, &profile, built.is_none().then_some(&wasm));
+        *trial = experiment;
+        out.push_str(&details);
         // (from the range facts, before optimizing: the loops as written)
         for n in &lowered.passes {
             line(&mut out, n);
@@ -326,7 +361,16 @@ fn report_on(
         for n in reach::field_lines(&parser::records(src)?, &lowered.ranges) {
             line(&mut out, &n);
         }
-        for n in opt::export_hints(&m) {
+        if let Some(source) = layout_source {
+            for n in sizes::record_hints(&source, &consts) {
+                line(&mut out, &n);
+            }
+        }
+        let layout = built
+            .is_none()
+            .then(|| layout_trials::suggestions(src, goal, &wasm))
+            .flatten();
+        for n in layout.unwrap_or_else(|| opt::export_hints(&m)) {
             line(&mut out, &n);
         }
         for n in opt::number_hints(&m, &consts) {
@@ -339,13 +383,9 @@ fn report_on(
             }
         }
     }
-    if let Some(counts) = &extras.counts {
+    if extras.counts.is_some() {
         out.push_str("\nmeasured: what ran most in the benchmark (from the counting build)\n");
-        out.push_str(&loops::counts_report(
-            &m,
-            counts,
-            &built_for(goal, built.is_some()),
-        )?);
+        out.push_str(&profile.text);
     }
     if !proofs.is_empty() {
         // what the types cost at run time: each test kept, and each place where none was needed
@@ -395,13 +435,15 @@ fn tidy_suggestion(wasm: &[u8]) -> Result<Vec<String>, String> {
     if b.len() >= a.len() {
         return Ok(vec![]);
     }
+    let compressed = sizes::gzipped(&b);
+    let delta = opt::size_delta(
+        b.len() as i64 - a.len() as i64,
+        compressed as i64 - sizes::gzipped(&a) as i64,
+    );
     let mut out = vec![format!(
-        "suggestion: cleanups that never change what the module does would make it {} bytes smaller raw and {} \
-         gzipped ({} and {} after); this compiler does them on its own builds:",
-        a.len() as i64 - b.len() as i64,
-        sizes::gzipped(&a) as i64 - sizes::gzipped(&b) as i64,
-        b.len(),
-        sizes::gzipped(&b)
+        "suggestion: cleanups that never change what the module does would change size by {delta} \
+         ({} and {compressed} after). This compiler applies them to its own builds:",
+        b.len()
     )];
     out.extend(lines.into_iter().map(|l| format!("  {l}")));
     // Writing the module out again with nothing changed can already shrink it: another compiler may pad numbers

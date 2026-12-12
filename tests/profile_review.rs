@@ -62,6 +62,7 @@ fn branch_entries_follow_nested_arms_and_restore_the_outer_loop_number() {
         "loop 1 if 3 then 1",
         "loop 1 if 3 else 4",
         "loop 2 if 1 then 3",
+        "loop 2 if 1 else 3",
     ] {
         assert!(
             counts.contains(&format!("count fn f {expected}\n")),
