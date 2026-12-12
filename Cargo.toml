@@ -14,6 +14,8 @@ wat = "1.264.0"
 wasmi = { version = "2.0.5", features = ["simd"] }
 # Deflate, for the gzipped size `report` gives (sites and contests rank modules gzipped).
 miniz_oxide = "0.8.9"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["arbitrary_precision"] }
 
 [dev-dependencies]
 wast = "264.0.0"

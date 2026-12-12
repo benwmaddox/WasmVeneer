@@ -25,7 +25,7 @@ fn value(locals: &HashSet<&str>, callee: &Func, args: &[Expr]) -> Option<Expr> {
 
 /// Bound both the amount of substitution and the number of full trial encodes. Visit
 /// sites in source order and try identical calls in the same caller together.
-pub(super) fn run(m: &mut Module, goal: Goal, notes: &mut Notes) {
+pub(super) fn run(m: &mut Module, goal: Goal, notes: &mut Notes, mut report: Option<&mut Facts>) {
     let mut leaves = HashMap::new();
     for item in &m.items {
         if let Item::Func(f) = item
@@ -97,6 +97,20 @@ pub(super) fn run(m: &mut Module, goal: Goal, notes: &mut Notes) {
             && after.0 <= before.0
             && (goal == Goal::Size || after.1 <= before.1)
         {
+            if let Some(facts) = report.as_deref_mut()
+                && let Expr::Call(callee, _) = &call
+            {
+                facts.findings.push(
+                    Finding::new(
+                        "specialize",
+                        format!("Specialized {callee} in {caller}"),
+                        "applied",
+                    )
+                    .delta(after.0 - before.0, after.1 - before.1)
+                    .metric("caller", caller.as_str())
+                    .metric("callee", callee.as_str()),
+                );
+            }
             notes.size.push(format!(
                 "specialized `{}` in {caller} to `{}` ({:+} bytes shipped, {:+} gzipped)",
                 crate::print::expr_text(&call),

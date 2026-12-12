@@ -325,8 +325,12 @@ impl Printer {
     }
 
     fn block_body(&mut self, b: &Block) {
-        for s in &b.stmts {
-            self.stmt(s);
+        // Before '}', a block-like expression without a semicolon becomes
+        // the tail value. Keep a discarded result from changing the type
+        // inferred for an enclosing if, even across trailing comments.
+        let last = b.stmts.iter().rposition(|s| !matches!(s, Stmt::Comment(_)));
+        for (i, s) in b.stmts.iter().enumerate() {
+            self.stmt(s, b.tail.is_none() && last == Some(i));
         }
         if let Some(t) = &b.tail {
             let s = self.expr(t, 0);
@@ -382,11 +386,15 @@ impl Printer {
         }
     }
 
-    fn stmt(&mut self, s: &Stmt) {
+    fn stmt(&mut self, s: &Stmt, last: bool) {
         let text = match s {
             Stmt::Expr(e) => {
                 let t = self.expr(e, 0);
-                if e.is_blocklike() { t } else { format!("{t};") }
+                if e.is_blocklike() && !last {
+                    t
+                } else {
+                    format!("{t};")
+                }
             }
             Stmt::Assign(n, e) => format!("{n} = {};", self.expr(e, 0)),
             Stmt::Local(l) => {

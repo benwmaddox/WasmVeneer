@@ -3,12 +3,14 @@ use super::*;
 pub(super) struct Review<'a> {
     pub function: &'a str,
     pub profile: &'a Profile,
+    pub facts: &'a mut Facts,
     pub ranked: Vec<Candidate<'a>>,
 }
 
 pub(super) struct Candidate<'a> {
     pub score: u128,
     pub hint: String,
+    pub finding: Finding,
     pub function: &'a str,
     pub block: &'a Block,
     pub j: usize,
@@ -80,26 +82,28 @@ impl Review<'_> {
         );
         let base = wasm.and_then(|w| crate::sizes::measure(w).ok());
         let mut best = None;
-        for (i, c) in self.ranked.iter().take(5).enumerate() {
+        for (i, mut c) in self.ranked.into_iter().take(5).enumerate() {
             out.push_str(&format!("  #{} {}\n", i + 1, c.hint));
             if let Some(ref base) = base
                 && i < 3
             {
                 let Some(bytes) = c.build(m) else {
                     out.push_str("    trial unavailable (ambiguous site or compilation failed)\n");
+                    self.facts.findings.push(c.finding);
                     continue;
                 };
                 if let Ok(size) = crate::sizes::measure(&bytes) {
+                    let raw = size.shipped as i64 - base.shipped as i64;
+                    let gzip = size.gzipped as i64 - base.gzipped as i64;
+                    c.finding = c.finding.delta(raw, gzip);
                     out.push_str(&format!(
                         "    isolated trial: {}\n",
-                        crate::opt::size_delta(
-                            size.shipped as i64 - base.shipped as i64,
-                            size.gzipped as i64 - base.gzipped as i64
-                        )
+                        crate::opt::size_delta(raw, gzip)
                     ));
                     best.get_or_insert(bytes);
                 }
             }
+            self.facts.findings.push(c.finding);
         }
         out.push_str("  Experimental only. Check skipped traps, memory effects and values carried between passes before adopting a move.\n");
         (out, best)

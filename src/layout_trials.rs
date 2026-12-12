@@ -112,7 +112,12 @@ fn fits(m: &Module, old: &[Region], new: &[Region]) -> bool {
 
 /// None leaves the generic numeric-export hint available. Once we recognize a
 /// layout pointer, show only measured alternatives, even if none qualify.
-pub(crate) fn suggestions(src: &str, goal: Goal, wasm: &[u8]) -> Option<Vec<String>> {
+pub(crate) fn suggestions(
+    src: &str,
+    goal: Goal,
+    wasm: &[u8],
+    facts: &mut crate::Facts,
+) -> Option<Vec<String>> {
     if goal == Goal::Speed || !src.contains("layout") {
         return None;
     }
@@ -184,6 +189,22 @@ pub(crate) fn suggestions(src: &str, goal: Goal, wasm: &[u8]) -> Option<Vec<Stri
             if let Some(after) = trial(index, at, ptr)
                 && after.shipped < baseline.shipped
             {
+                facts.findings.push(
+                    crate::Finding::new(
+                        "layout",
+                        format!("Move {name} to {at} ({ptr} = {cap})"),
+                        "measured",
+                    )
+                    .delta(
+                        after.shipped as i64 - baseline.shipped as i64,
+                        after.gzipped as i64 - baseline.gzipped as i64,
+                    )
+                    .metric("region", name.as_str())
+                    .metric("address", at as u64)
+                    .metric("pointer", ptr)
+                    .metric("capacity", cap)
+                    .warn("Check host pointers and absolute offsets."),
+                );
                 hints.push(format!(
                     "suggestion: layout trial `{name} at {at}` makes {ptr} match {cap} with unchanged capacities. \
                      {} -> {} shipped bytes (-{}), {} -> {} gzipped ({:+}). \

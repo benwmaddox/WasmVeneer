@@ -938,10 +938,20 @@ impl BrOn {
     }
 }
 
-/// A function's locals in index order: those at the start of the body, then
-/// those declared later, in source order.
+/// A function's locals in declaration order, including declarations
+/// nested inside the initializers of leading locals.
 pub fn all_locals(f: &Func) -> Vec<&Local> {
-    let mut out: Vec<&Local> = f.locals.iter().collect();
+    let mut out = Vec::with_capacity(f.locals.len());
+    for l in &f.locals {
+        out.push(l);
+        if let Some(init) = &l.init {
+            stmts_in_expr(init, &mut |s| {
+                if let Stmt::Local(inner) = s {
+                    out.push(inner);
+                }
+            });
+        }
+    }
     stmts_in_order(&f.body, &mut |s| {
         if let Stmt::Local(l) = s {
             out.push(l);
@@ -950,44 +960,45 @@ pub fn all_locals(f: &Func) -> Vec<&Local> {
     out
 }
 
-/// Calls `f` on every statement in `b` and in blocks inside it, in source order.
-pub fn stmts_in_order<'a>(b: &'a Block, f: &mut dyn FnMut(&'a Stmt)) {
-    fn expr<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Stmt)) {
-        match e {
-            Expr::Lit(..) | Expr::Var(_) => {}
-            Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Tee(_, x) => expr(x, f),
-            Expr::Binary(_, a, b) => {
-                expr(a, f);
-                expr(b, f);
-            }
-            Expr::Call(_, xs) | Expr::Op { args: xs, .. } | Expr::Tuple(xs) => {
-                xs.iter().for_each(|x| expr(x, f))
-            }
-            Expr::BrIf { value, cond, .. } => {
-                expr(value, f);
-                expr(cond, f);
-            }
-            Expr::BrOn { value, .. } => expr(value, f),
-            Expr::If {
-                params,
-                cond,
-                then,
-                els,
-                ..
-            } => {
-                params.iter().for_each(|p| expr(&p.init, f));
-                expr(cond, f);
-                stmts_in_order(then, f);
-                if let Some(b) = els {
-                    stmts_in_order(b, f);
-                }
-            }
-            Expr::Block { params, body, .. } | Expr::Loop { params, body, .. } => {
-                params.iter().for_each(|p| expr(&p.init, f));
-                stmts_in_order(body, f);
+fn stmts_in_expr<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Stmt)) {
+    match e {
+        Expr::Lit(..) | Expr::Var(_) => {}
+        Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Tee(_, x) => stmts_in_expr(x, f),
+        Expr::Binary(_, a, b) => {
+            stmts_in_expr(a, f);
+            stmts_in_expr(b, f);
+        }
+        Expr::Call(_, xs) | Expr::Op { args: xs, .. } | Expr::Tuple(xs) => {
+            xs.iter().for_each(|x| stmts_in_expr(x, f))
+        }
+        Expr::BrIf { value, cond, .. } => {
+            stmts_in_expr(value, f);
+            stmts_in_expr(cond, f);
+        }
+        Expr::BrOn { value, .. } => stmts_in_expr(value, f),
+        Expr::If {
+            params,
+            cond,
+            then,
+            els,
+            ..
+        } => {
+            params.iter().for_each(|p| stmts_in_expr(&p.init, f));
+            stmts_in_expr(cond, f);
+            stmts_in_order(then, f);
+            if let Some(b) = els {
+                stmts_in_order(b, f);
             }
         }
+        Expr::Block { params, body, .. } | Expr::Loop { params, body, .. } => {
+            params.iter().for_each(|p| stmts_in_expr(&p.init, f));
+            stmts_in_order(body, f);
+        }
     }
+}
+
+/// Calls `f` on every statement in `b` and in blocks inside it, in source order.
+pub fn stmts_in_order<'a>(b: &'a Block, f: &mut dyn FnMut(&'a Stmt)) {
     for s in &b.stmts {
         f(s);
         match s {
@@ -997,22 +1008,22 @@ pub fn stmts_in_order<'a>(b: &'a Block, f: &mut dyn FnMut(&'a Stmt)) {
             | Stmt::BrIf(_, e)
             | Stmt::Return(Some(e))
             | Stmt::Br(_, Some(e))
-            | Stmt::Local(Local { init: Some(e), .. }) => expr(e, f),
+            | Stmt::Local(Local { init: Some(e), .. }) => stmts_in_expr(e, f),
             Stmt::BrTable(_, _, v, i) => {
                 if let Some(v) = v {
-                    expr(v, f);
+                    stmts_in_expr(v, f);
                 }
-                expr(i, f);
+                stmts_in_expr(i, f);
             }
             Stmt::While { cond, body, .. } => {
-                expr(cond, f);
+                stmts_in_expr(cond, f);
                 stmts_in_order(body, f);
             }
             _ => {}
         }
     }
     if let Some(t) = &b.tail {
-        expr(t, f);
+        stmts_in_expr(t, f);
     }
 }
 

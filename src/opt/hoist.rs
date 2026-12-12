@@ -1,7 +1,7 @@
 //! Move pure, nontrivial integer work into a while loop's preheader for the speed goal.
 use super::*;
 
-pub(super) fn run(m: &mut Module, notes: &mut Notes) {
+pub(super) fn run(m: &mut Module, notes: &mut Notes, mut report: Option<&mut Facts>) {
     for item in &mut m.items {
         let Item::Func(f) = item else { continue };
         // These names are in scope at every preheader. In particular this excludes
@@ -29,6 +29,17 @@ pub(super) fn run(m: &mut Module, notes: &mut Notes) {
         });
         block(&mut f.body, &locals, &mut serial);
         if serial > 0 {
+            if let Some(facts) = report.as_deref_mut() {
+                facts.findings.push(
+                    Finding::new(
+                        "hoist",
+                        format!("Moved invariant arithmetic before loops in {}", f.name),
+                        "applied",
+                    )
+                    .metric("function", f.name.as_str())
+                    .metric("expressions", serial),
+                );
+            }
             notes.speed.push(format!(
                 "fn {}: moved {serial} invariant integer expression{} before while loops",
                 f.name,
