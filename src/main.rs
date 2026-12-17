@@ -31,7 +31,11 @@ const USAGE: &str = "usage:
 
   --goal speed inlines every function it can; --goal size inlines only where the module does not grow.
   With no goal, small functions and functions with one caller are inlined.
-  wasmveneer decompile <file.wasm|file.wat> [--plain]
+  wasmveneer decompile <file.wasm|file.wat> [--plain | --readable] [--wrapper glue.js]
+                    [--functions | --function NAME_OR_INDEX | --calls NAME_OR_INDEX]
+                                             --readable simplifies names, loops and reused locals
+                                             --wrapper recovers parameter names and implies --readable
+                                             list functions, show one body, or inspect its direct calls
                                              print source for a wasm module, typed where the code shows
                                              it (--plain: as it is)
   wasmveneer roundtrip <file>                check source -> wasm -> source -> wasm gives the same bytes";
@@ -285,11 +289,48 @@ fn run(args: &[String]) -> Result<(), String> {
             print!("{report}");
         }
         "decompile" => {
-            // typed unless asked for the plain form (both compile back to the same code)
-            let src = if rest.iter().any(|a| a == "--plain") {
-                wasmveneer::decompile_bytes(&read(file)?)
+            let bytes = read(file)?;
+            use wasmveneer::reading::{Options, Show};
+            let mut options = Options::default();
+            let mut navigation = None;
+            let mut plain = false;
+            let mut wrapper = None;
+            let mut args = rest[1..].iter().map(String::as_str);
+            while let Some(flag) = args.next() {
+                let mut value = || {
+                    args.next()
+                        .filter(|v| !v.starts_with("--"))
+                        .ok_or_else(|| format!("{flag} needs a value"))
+                };
+                match flag {
+                    "--plain" => plain = true,
+                    "--readable" => options.readable = true,
+                    "--wrapper" => wrapper = Some(text(value()?)?),
+                    "--functions" | "--function" | "--calls" => {
+                        if navigation.is_some() {
+                            return Err("choose one of --functions, --function or --calls".into());
+                        }
+                        navigation = Some(match flag {
+                            "--function" => Show::Function(value()?),
+                            "--calls" => Show::Calls(value()?),
+                            _ => Show::Functions,
+                        });
+                    }
+                    _ => return Err(format!("unknown decompile option {flag}")),
+                }
+            }
+            options.wrapper = wrapper.as_deref();
+            let reading = options.readable || wrapper.is_some();
+            if plain && reading {
+                return Err("--plain cannot be combined with --readable or --wrapper".into());
+            }
+            let src = if reading || navigation.is_some() {
+                options.show = navigation.unwrap_or_default();
+                wasmveneer::reading::view(&bytes, &options)
+            } else if plain {
+                wasmveneer::decompile_bytes(&bytes)
             } else {
-                wasmveneer::typed::decompile_typed(&read(file)?)
+                wasmveneer::typed::decompile_typed(&bytes)
             };
             print!("{}", src.map_err(|e| format!("{file}: {e}"))?);
         }
