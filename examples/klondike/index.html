@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Klondike</title>
+<style>
+  body { margin: 0; min-height: 100svh; display: grid; place-items: center; background: #081f19; color: #f8efda; }
+  canvas { display: block; width: min(100%, 840px); height: auto; touch-action: none; border-radius: 22px; }
+  p { padding: 1rem; text-align: center; font: 1rem system-ui, sans-serif; }
+</style>
+<canvas width="1680" height="1240" aria-label="Klondike solitaire. Drag cards or tap a card, then a destination.">
+  This game requires Canvas and WebAssembly.
+</canvas>
+<p hidden></p>
+<script type="module">
+const canvas = document.querySelector("canvas");
+const ctx = canvas.getContext("2d");
+const decoder = new TextDecoder();
+const color = rgb => "#" + rgb.toString(16).padStart(6, "0");
+let game;
+try {
+  const response = await fetch("klondike.wasm");
+  if (!response.ok) throw new Error(response.statusText);
+  const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), { canvas: {
+    viewport(w, h) {
+      if (canvas.width !== w * 2 || canvas.height !== h * 2) {
+        canvas.width = w * 2;
+        canvas.height = h * 2;
+      }
+      ctx.setTransform(2, 0, 0, 2, 0, 0);
+    },
+    fill(x, y, w, h, radius, rgb) {
+      ctx.fillStyle = color(rgb);
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, h, radius);
+      ctx.fill();
+    },
+    label(x, y, size, rgb, style, address, length) {
+      ctx.fillStyle = color(rgb);
+      ctx.font = `${style & 4 ? 700 : 400} ${size}px ${style & 2 ? "Georgia, serif" : "system-ui, sans-serif"}`;
+      ctx.textAlign = style & 1 ? "center" : "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(decoder.decode(new Uint8Array(game.memory.buffer, address, length)), x, y);
+    }
+  } });
+  game = instance.exports;
+  game.begin(crypto.getRandomValues(new Uint32Array(1))[0]);
+  for (const [kind, name] of ["pointerdown", "pointermove", "pointerup", "pointercancel"].entries()) {
+    canvas.addEventListener(name, event => {
+      if (!event.isPrimary || (kind === 0 && event.button !== 0)) return;
+      if (kind === 0) canvas.setPointerCapture(event.pointerId);
+      const bounds = canvas.getBoundingClientRect();
+      game.pointer(kind, (event.clientX - bounds.left) * canvas.width / (2 * bounds.width),
+        (event.clientY - bounds.top) * canvas.height / (2 * bounds.height));
+    });
+  }
+} catch (error) {
+  canvas.hidden = true;
+  canvas.style.display = "none";
+  const message = document.querySelector("p");
+  message.hidden = false;
+  message.textContent = "The game could not load. Build klondike.wasm and open this page from a local web server.";
+  console.error(error);
+}
+</script>
+</html>

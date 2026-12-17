@@ -9,6 +9,8 @@ fn multiply(int a, int b) : int {
 }
 ```
 
+The [Klondike example](examples/klondike/) is a playable browser game with a small Canvas 2D host.
+
 ## Commands
 
 ```
