@@ -20,6 +20,10 @@ use wasmparser::{
 type R<T> = Result<T, String>;
 
 pub fn decompile(bytes: &[u8]) -> R<Module> {
+    decompile_with(bytes, None)
+}
+
+pub(crate) fn decompile_with(bytes: &[u8], reading: Option<&crate::reading::Hints>) -> R<Module> {
     wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all())
         .validate_all(bytes)
         .map_err(|e| format!("invalid wasm: {e}"))?;
@@ -269,6 +273,11 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
     }
     for (i, _) in all_func_types.iter().enumerate() {
         let i = i as u32;
+        if reading.is_some()
+            && let Some(n) = names.get_mut(&(Space::Func, i))
+        {
+            *n = crate::reading::short_name(n).to_owned();
+        }
         let fallback = imp_funcs
             .get(i as usize)
             .map(|(k, _)| imports[*k].1.clone())
@@ -562,11 +571,26 @@ pub fn decompile(bytes: &[u8]) -> R<Module> {
         }
     }
     let n_imp = imp_funcs.len();
+    if let Some(hints) = reading {
+        for (export, kind, idx) in &exports {
+            if *kind == ExternalKind::Func
+                && let Some(args) = hints.get(export)
+                && args.len() == ctx.funcs[*idx as usize].params.len()
+            {
+                let locals = local_names.entry(*idx).or_default();
+                for (i, arg) in args.iter().enumerate() {
+                    if let Some(name) = arg {
+                        locals.entry(i as u32).or_insert_with(|| name.clone());
+                    }
+                }
+            }
+        }
+    }
     let mut func_items = Vec::new();
     for (k, body) in bodies.iter().enumerate() {
         let idx = (n_imp + k) as u32;
         let lnames = local_names.get(&idx).unwrap_or(&no_names);
-        let f = decompile_func(&ctx, idx, body, lnames, gnamer.clone())?;
+        let f = decompile_func(&ctx, idx, body, lnames, gnamer.clone(), reading.is_some())?;
         func_items.push(Func {
             export: prefix_export(4, idx),
             ..f
@@ -1088,6 +1112,7 @@ fn decompile_func(
     body: &FunctionBody,
     names: &HashMap<u32, String>,
     mut namer: Namer,
+    readable: bool,
 ) -> R<Func> {
     let sig = &ctx.funcs[idx as usize];
     let fname = sig.name.clone();
@@ -1150,7 +1175,7 @@ fn decompile_func(
 
     // Each local is declared where it is first used.
     crate::place::place_locals(&mut body, locals);
-    Ok(Func {
+    let mut func = Func {
         export: None,
         name: fname,
         ty: None,
@@ -1158,7 +1183,11 @@ fn decompile_func(
         results,
         locals: vec![],
         body,
-    })
+    };
+    if readable {
+        crate::reading::recover(&mut func, &mut d.namer.used, names);
+    }
+    Ok(func)
 }
 
 /// Several values as `(a, b)`. When they are exactly what the last statement's

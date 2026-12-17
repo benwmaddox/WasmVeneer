@@ -18,6 +18,7 @@ pub mod parser;
 mod place;
 pub mod print;
 mod reach;
+pub mod reading;
 pub mod reports;
 use reports::{Facts, Finding};
 pub mod sizes;

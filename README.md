@@ -24,6 +24,10 @@ cargo run -- report file.vn --compare-goals  (balanced, size and speed side by s
 cargo run -- report file.vn --wasm-opt   (compared with Binaryen's wasm-opt -Oz and -O3)
 cargo run -- build file.vn --count       (counters on each loop, for report --counts)
 cargo run -- decompile file.wasm   (or file.wat)
+cargo run -- decompile file.wasm --readable
+cargo run -- decompile file.wasm --functions
+cargo run -- decompile file.wasm --calls 3
+cargo run -- decompile file.wasm --function resize --wrapper glue.js
 cargo run -- roundtrip file        (.vn, .wasm or .wat)
 ```
 
@@ -848,6 +852,35 @@ integer code. Optimized builds can already have removed some of these tests.
   `uint8` took the module from 3,995 bytes to 3,947, at the same speed.
 
 ## How the decompiler works
+
+### Reading an unfamiliar module
+
+Start with `decompile file.wasm --readable --functions`. The columns give the original
+function index, body size in bytes (or `import`), and source name. Indices include
+imported functions and stay the same across views. Use `--calls 3` to see direct
+callers and callees, including tail calls. Indirect calls made by the selected
+function are counted separately because their targets depend on runtime values.
+Use `--function 3` to print just its declaration and body. Both commands also
+accept the source name shown by `--functions` with the same options.
+
+`--readable` starts from the plain decompilation. It shortens hashed Rust paths,
+labels unnamed parameters by direct loads, stores and countdowns, and splits a
+reused local when an independent assignment in the outer function body starts a
+new lifetime. It writes a guarded loop as a `while` when the branch targets allow
+it. More complex branches and assignments inside loops can retain their original
+form. Inferred names describe observed uses and may differ from the author's names.
+
+`--wrapper glue.js` implies `--readable`. It reads simple named JavaScript functions
+that call `wasm.exportName(...)`, including common wasm-bindgen array pointer and
+length pairs. The argument order at the call determines the names. Existing Wasm
+debug names take precedence. The wrapper is never executed. Unsupported JavaScript
+can leave parameters unnamed.
+
+The reading view can change instructions and local counts. For byte comparisons
+use the default decompile or `--plain`, then build with `--exact`. A single-function
+listing is an excerpt and may depend on other declarations in the module.
+
+### Reconstructing source
 
 Wasm runs on a value stack. The decompiler replays the instructions with a
 pretend stack of expression trees: `local.get a; local.get b; i32.mul` builds `a * b`.
