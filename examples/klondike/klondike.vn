@@ -1,5 +1,5 @@
-// Each pile has a count byte followed by bottom-to-top card bytes.
-// Cards are 1–52 in suit order (clubs, diamonds, spades, hearts). Bit 6 marks a back.
+use "std/types";
+
 export memory 1;
 import "canvas" "viewport" fn viewport(int w, int h);
 import "canvas" "fill" fn fill(int x, int y, int w, int h, int radius, int rgb);
@@ -10,11 +10,40 @@ const int WASTE = 1;
 const int FOUNDATION = 2;
 const int TABLEAU = 6;
 const int PILES = 13;
-const int STRIDE = 53;
-const int STATE = PILES * STRIDE;
-const int HISTORY = 1024;
+const int DECK_SIZE = 52;
 const int UNDO_LIMIT = 64;
-const int BACK = 64;
+
+// IDs run from 1 to 52 in suit order (clubs, diamonds, spades, hearts).
+type Card = Bits(uint8, "id:6 face_down:1");
+type Pointer = Enum(uint8, "Down Move Up Cancel");
+
+// A pile stores its count followed by bottom-to-top cards.
+record PileHeader { uint8 count; }
+record CardSlot { Card value; }
+const int PILE_SIZE = PileHeader.size + DECK_SIZE * CardSlot.size;
+
+layout {
+  BOARD: PILES * PILE_SIZE;
+  HISTORY: UNDO_LIMIT * BOARD.size;
+  NUMBER: 10;
+  RANKS: 26;
+  SUITS: 12;
+  TITLE: 8;
+  VARIANT: 18;
+  UNDO_LABEL: 4;
+  DEAL_LABEL: 8;
+  STOCK_LABEL: 5;
+  WASTE_LABEL: 5;
+  FOUNDATION_LABEL: 11;
+  TABLEAU_LABEL: 7;
+  RECYCLE_LABEL: 3;
+  KING_LABEL: 1;
+  WIN_LABEL: 8;
+  HELP_LABEL: 45;
+  MOVES_LABEL: 5;
+  HOME_LABEL: 4;
+  TOTAL_LABEL: 3;
+}
 
 global mut uint rng = 1u;
 global mut int moves = 0;
@@ -28,24 +57,26 @@ global mut int drag_y = 0;
 global mut bool held = false;
 global mut bool dragging = false;
 
-fn get(int pile, int index) : int { i32.load8_u(pile * STRIDE + 1 + index) }
-fn put(int pile, int index, int card) { i32.store8(pile * STRIDE + 1 + index, card); }
-fn count(int pile) : int { i32.load8_u(pile * STRIDE) }
-fn resize(int pile, int n) { i32.store8(pile * STRIDE, n); }
-fn top(int pile) : int { get(pile, count(pile) - 1) }
-fn push(int pile, int card) {
+fn pile_address(int pile) : int { BOARD + pile * PILE_SIZE }
+fn card_address(int pile, int index) : int { pile_address(pile) + PileHeader.size + index * CardSlot.size }
+fn get(int pile, int index) : Card { CardSlot[card_address(pile, index)].value }
+fn put(int pile, int index, Card card) { CardSlot[card_address(pile, index)].value = card; }
+fn count(int pile) : int { PileHeader[pile_address(pile)].count }
+fn resize(int pile, int n) { PileHeader[pile_address(pile)].count = n; }
+fn top(int pile) : Card { get(pile, count(pile) - 1) }
+fn push(int pile, Card card) {
   int n = count(pile);
   put(pile, n, card);
   resize(pile, n + 1);
 }
-fn pop(int pile) : int {
+fn pop(int pile) : Card {
   int n = count(pile) - 1;
   resize(pile, n);
   get(pile, n)
 }
-fn suit(int card) : int { (card - 1) / 13 }
-fn rank(int card) : int { (card - 1) % 13 + 1 }
-fn red(int card) : bool { (suit(card) & 1) != 0 }
+fn suit(Card card) : int { (card.id() - 1) / 13 }
+fn rank(Card card) : int { (card.id() - 1) % 13 + 1 }
+fn red(Card card) : bool { (suit(card) & 1) != 0 }
 
 fn random() : uint {
   rng = rng ^ (rng << 13u);
@@ -61,25 +92,25 @@ fn deal() {
     p = p + 1;
   }
   int i = 0;
-  while i < 52 {
-    put(STOCK, i, i + 1);
+  while i < DECK_SIZE {
+    put(STOCK, i, Card.NONE.set_id(i + 1));
     i = i + 1;
   }
-  i = 51;
+  i = DECK_SIZE - 1;
   while i > 0 {
     int j = (random() % ((i + 1) as uint)) as int;
-    int card = get(STOCK, i);
+    Card card = get(STOCK, i);
     put(STOCK, i, get(STOCK, j));
     put(STOCK, j, card);
     i = i - 1;
   }
-  resize(STOCK, 52);
+  resize(STOCK, DECK_SIZE);
   int row = 0;
   while row < 7 {
     int col = row;
     while col < 7 {
-      int dealt = pop(STOCK);
-      push(TABLEAU + col, if row == col { dealt } else { dealt | BACK });
+      Card dealt = pop(STOCK);
+      push(TABLEAU + col, dealt.set_face_down((row != col) as int));
       col = col + 1;
     }
     row = row + 1;
@@ -91,14 +122,14 @@ fn deal() {
 
 fn copy_state(int from, int to) {
   int i = 0;
-  while i < STATE {
+  while i < BOARD.size {
     i32.store8(to + i, i32.load8_u(from + i));
     i = i + 1;
   }
 }
 
 fn remember() {
-  copy_state(0, HISTORY + (moves % UNDO_LIMIT) * STATE);
+  copy_state(BOARD, HISTORY + (moves % UNDO_LIMIT) * BOARD.size);
   moves = moves + 1;
   if undo_count < UNDO_LIMIT { undo_count = undo_count + 1; }
 }
@@ -107,7 +138,7 @@ fn undo() {
   if undo_count == 0 { return; }
   moves = moves - 1;
   undo_count = undo_count - 1;
-  copy_state(HISTORY + (moves % UNDO_LIMIT) * STATE, 0);
+  copy_state(HISTORY + (moves % UNDO_LIMIT) * BOARD.size, BOARD);
   selected = -1;
 }
 
@@ -124,13 +155,13 @@ fn draw_stock() {
 
 fn can_move(int from, int index, int to) : bool {
   if from == to || to < FOUNDATION || index < 0 || index >= count(from) { return false; }
-  int card = get(from, index);
-  if (card & BACK) != 0 { return false; }
+  Card card = get(from, index);
+  if card.face_down() != 0 { return false; }
   if to < TABLEAU {
     return index == count(from) - 1 && suit(card) == to - FOUNDATION && rank(card) == count(to) + 1;
   }
   if count(to) == 0 { return rank(card) == 13; }
-  int base = top(to);
+  Card base = top(to);
   red(card) != red(base) && rank(card) + 1 == rank(base)
 }
 
@@ -143,7 +174,7 @@ fn move_run(int from, int index, int to) : bool {
     i = i + 1;
   }
   resize(from, index);
-  if from >= TABLEAU && index != 0 { put(from, index - 1, top(from) & 63); }
+  if from >= TABLEAU && index != 0 { put(from, index - 1, top(from).set_face_down(0)); }
   selected = -1;
   true
 }
@@ -173,11 +204,23 @@ const int CENTER = 1;
 const int SERIF = 2;
 const int BOLD = 4;
 
-const int RANKS = 736;
-const int SUITS = 762;
-const int NUMBER = 776;
 data mem[RANKS] = "A 2 3 4 5 6 7 8 9 10J Q K ";
 data mem[SUITS] = "\e2\99\a3\e2\99\a6\e2\99\a0\e2\99\a5";
+data mem[TITLE] = "Klondike";
+data mem[VARIANT] = "SOLITAIRE / DRAW 1";
+data mem[UNDO_LABEL] = "Undo";
+data mem[DEAL_LABEL] = "New deal";
+data mem[STOCK_LABEL] = "STOCK";
+data mem[WASTE_LABEL] = "WASTE";
+data mem[FOUNDATION_LABEL] = "FOUNDATIONS";
+data mem[TABLEAU_LABEL] = "TABLEAU";
+data mem[RECYCLE_LABEL] = "\e2\86\bb";
+data mem[KING_LABEL] = "K";
+data mem[WIN_LABEL] = "You won!";
+data mem[HELP_LABEL] = "Drag cards or tap a card, then a destination.";
+data mem[MOVES_LABEL] = "MOVES";
+data mem[HOME_LABEL] = "HOME";
+data mem[TOTAL_LABEL] = "/52";
 
 fn col_x(int col) : int { LEFT + col * STEP }
 fn pile_x(int pile) : int {
@@ -190,7 +233,7 @@ fn offset(int pile, int index) : int {
   int i = 0;
   int y = 0;
   while i < index {
-    y = y + (if (get(pile, i) & BACK) != 0 { 13 } else { 22 });
+    y = y + (if get(pile, i).face_down() != 0 { 13 } else { 22 });
     i = i + 1;
   }
   y
@@ -206,15 +249,15 @@ fn suit_mark(int x, int y, int size, int color, int s) {
 }
 
 fn number(int x, int y, int color, int value) {
-  int digit = NUMBER + 10;
+  int digit = NUMBER.end;
   int rest = value;
   loop 'digits {
     digit = digit - 1;
-    i32.store8(digit, 48 + rest % 10);
+    i32.store8(digit, '0' + rest % 10);
     rest = rest / 10;
     br_if 'digits rest > 0;
   }
-  label(x, y, 15, color, BOLD, text(digit, NUMBER + 10 - digit));
+  label(x, y, 15, color, BOLD, text(digit, NUMBER.end - digit));
 }
 
 fn slot(int x, int y) {
@@ -222,10 +265,10 @@ fn slot(int x, int y) {
   fill(x + 1, y + 1, CARD_W - 2, CARD_H - 2, 8, FELT);
 }
 
-fn card_face(int x, int y, int card, bool active) {
+fn card_face(int x, int y, Card card, bool active) {
   fill(x, y + 3, CARD_W, CARD_H, 9, 0x092c25);
   if active { fill(x - 3, y - 3, CARD_W + 6, CARD_H + 6, 11, GOLD); }
-  if (card & BACK) != 0 {
+  if card.face_down() != 0 {
     fill(x, y, CARD_W, CARD_H, 9, GOLD);
     fill(x + 2, y + 2, CARD_W - 4, CARD_H - 4, 8, 0x246451);
     fill(x + 7, y + 7, CARD_W - 14, CARD_H - 14, 5, 0x638572);
@@ -263,18 +306,18 @@ fn render() {
   fill(0, 0, WIDTH, height, 0, 0x0b3027);
   fill(12, 12, 816, height - 24, 15, LINE);
   fill(13, 13, 814, height - 26, 14, FELT);
-  label(32, 52, 40, IVORY, SERIF, text(790, 8));
-  label(34, 86, 13, GOLD, BOLD, text(800, 18));
+  label(32, 52, 40, IVORY, SERIF, text(TITLE, TITLE.size));
+  label(34, 86, 13, GOLD, BOLD, text(VARIANT, VARIANT.size));
   fill(LEFT, 105, 776, 1, 0, LINE);
   fill(578, 38, 86, 38, 7, if undo_count > 0 { LINE } else { 0x204b3d });
-  label(621, 57, 15, if undo_count > 0 { IVORY } else { MUTED }, CENTER | BOLD, text(820, 4));
+  label(621, 57, 15, if undo_count > 0 { IVORY } else { MUTED }, CENTER | BOLD, text(UNDO_LABEL, UNDO_LABEL.size));
   fill(680, 38, 128, 38, 7, GOLD);
-  label(744, 57, 15, INK, CENTER | BOLD, text(826, 8));
-  label(32, 122, 12, MUTED, BOLD, text(836, 5));
-  label(146, 122, 12, MUTED, BOLD, text(843, 5));
-  label(374, 122, 12, MUTED, BOLD, text(850, 11));
+  label(744, 57, 15, INK, CENTER | BOLD, text(DEAL_LABEL, DEAL_LABEL.size));
+  label(32, 122, 12, MUTED, BOLD, text(STOCK_LABEL, STOCK_LABEL.size));
+  label(146, 122, 12, MUTED, BOLD, text(WASTE_LABEL, WASTE_LABEL.size));
+  label(374, 122, 12, MUTED, BOLD, text(FOUNDATION_LABEL, FOUNDATION_LABEL.size));
   fill(LEFT, 274, 776, 1, 0, LINE);
-  label(32, 292, 12, MUTED, BOLD, text(863, 7));
+  label(32, 292, 12, MUTED, BOLD, text(TABLEAU_LABEL, TABLEAU_LABEL.size));
 
   int p = 0;
   while p < PILES {
@@ -283,8 +326,8 @@ fn render() {
     slot(x, y);
     int n = count(p);
     if p == STOCK {
-      if n > 0 { card_face(x, y, BACK, false); }
-      else if count(WASTE) > 0 { label(x + 46, y + 58, 35, GOLD, CENTER, text(872, 3)); }
+      if n > 0 { card_face(x, y, Card.NONE.set_face_down(1), false); }
+      else if count(WASTE) > 0 { label(x + 46, y + 58, 35, GOLD, CENTER, text(RECYCLE_LABEL, RECYCLE_LABEL.size)); }
     } else if p < TABLEAU {
       if n > 0 && !(dragging && p == selected) {
         card_face(x, y, top(p), p == selected);
@@ -292,7 +335,7 @@ fn render() {
         suit_mark(x + 46, y + 58, 38, LINE, p - FOUNDATION);
       }
     } else {
-      if n == 0 { label(x + 46, y + 58, 27, LINE, CENTER | SERIF, text(877, 1)); }
+      if n == 0 { label(x + 46, y + 58, 27, LINE, CENTER | SERIF, text(KING_LABEL, KING_LABEL.size)); }
       int i = 0;
       while i < n && !(dragging && p == selected && i >= first) {
         card_face(x, card_y(p, i), get(p, i), p == selected && i >= first);
@@ -304,16 +347,16 @@ fn render() {
 
   int baseline = footer + 15;
   fill(LEFT, footer, 776, 1, 0, LINE);
-  if home_count() == 52 {
-    label(32, baseline, 14, GOLD, BOLD, text(880, 8));
+  if home_count() == DECK_SIZE {
+    label(32, baseline, 14, GOLD, BOLD, text(WIN_LABEL, WIN_LABEL.size));
   } else {
-    label(32, baseline, 14, MUTED, 0, text(890, 45));
+    label(32, baseline, 14, MUTED, 0, text(HELP_LABEL, HELP_LABEL.size));
   }
-  label(612, baseline, 12, MUTED, BOLD, text(937, 5));
+  label(612, baseline, 12, MUTED, BOLD, text(MOVES_LABEL, MOVES_LABEL.size));
   number(663, baseline, IVORY, moves);
-  label(717, baseline, 12, MUTED, BOLD, text(944, 4));
+  label(717, baseline, 12, MUTED, BOLD, text(HOME_LABEL, HOME_LABEL.size));
   number(762, baseline, GOLD, home_count());
-  label(782, baseline, 12, MUTED, 0, text(950, 3));
+  label(782, baseline, 12, MUTED, 0, text(TOTAL_LABEL, TOTAL_LABEL.size));
 
   if dragging {
     int card_index = first;
@@ -325,22 +368,6 @@ fn render() {
     }
   }
 }
-
-data mem[790] = "Klondike";
-data mem[800] = "SOLITAIRE / DRAW 1";
-data mem[820] = "Undo";
-data mem[826] = "New deal";
-data mem[836] = "STOCK";
-data mem[843] = "WASTE";
-data mem[850] = "FOUNDATIONS";
-data mem[863] = "TABLEAU";
-data mem[872] = "\e2\86\bb";
-data mem[877] = "K";
-data mem[880] = "You won!";
-data mem[890] = "Drag cards or tap a card, then a destination.";
-data mem[937] = "MOVES";
-data mem[944] = "HOME";
-data mem[950] = "/52";
 
 fn inside(int x, int y, int left, int top_y, int w, int h) : bool {
   x >= left && x < left + w && y >= top_y && y < top_y + h
@@ -365,7 +392,7 @@ fn hit_index(int pile, int y) : int {
   if pile < TABLEAU { return i; }
   while i >= 0 {
     if y >= card_y(pile, i) {
-      return if (get(pile, i) & BACK) == 0 { i } else { -1 };
+      return if get(pile, i).face_down() == 0 { i } else { -1 };
     }
     i = i - 1;
   }
@@ -378,41 +405,26 @@ export fn begin(uint seed) {
   render();
 }
 
-// kind: 0 = down, 1 = move, 2 = up, 3 = cancel.
-export fn pointer(int kind, int x, int y) {
-  if kind == 0 {
-    held = true;
-    down_x = x;
-    down_y = y;
-    return;
+fn pointer_move(int x, int y) {
+  int dx = x - down_x;
+  int dy = y - down_y;
+  if !dragging && dx * dx + dy * dy >= 49 {
+    int source = hit_pile(down_x, down_y, false);
+    int index = hit_index(source, down_y);
+    if index >= 0 {
+      selected = source;
+      first = index;
+      dragging = true;
+    }
   }
-  if !held { return; }
-  if kind == 3 {
-    held = false;
-    if dragging { selected = -1; }
-    dragging = false;
+  if dragging {
+    drag_x = x;
+    drag_y = y;
     render();
-    return;
   }
-  if kind == 1 {
-    int dx = x - down_x;
-    int dy = y - down_y;
-    if !dragging && dx * dx + dy * dy >= 49 {
-      int source = hit_pile(down_x, down_y, false);
-      int index = hit_index(source, down_y);
-      if index >= 0 {
-        selected = source;
-        first = index;
-        dragging = true;
-      }
-    }
-    if dragging {
-      drag_x = x;
-      drag_y = y;
-      render();
-    }
-    return;
-  }
+}
+
+fn pointer_up(int x, int y) {
   held = false;
   if dragging {
     int dest = hit_pile(x, y, true);
@@ -436,6 +448,25 @@ export fn pointer(int kind, int x, int y) {
   render();
 }
 
+export fn pointer(Pointer event, int x, int y) {
+  if event != Pointer.Down && !held { return; }
+  match event {
+    Down => {
+      held = true;
+      down_x = x;
+      down_y = y;
+    }
+    Move => pointer_move(x, y);
+    Up => pointer_up(x, y);
+    Cancel => {
+      held = false;
+      if dragging { selected = -1; }
+      dragging = false;
+      render();
+    }
+  };
+}
+
 test "deal uses the full deck and turns only the top card of each column" {
   deal();
   assert(count(STOCK) == 24);
@@ -447,16 +478,16 @@ test "deal uses the full deck and turns only the top card of each column" {
     else if p != STOCK { assert(n == 0); }
     int i = 0;
     while i < n {
-      int card = get(p, i);
-      assert(((card & BACK) != 0) == (p >= TABLEAU && i < n - 1));
-      ulong bit = 1uL << (((card & 63) - 1) as ulong);
+      Card card = get(p, i);
+      assert((card.face_down() != 0) == (p >= TABLEAU && i < n - 1));
+      ulong bit = 1uL << ((card.id() - 1) as ulong);
       assert((seen & bit) == 0uL);
       seen = seen | bit;
       i = i + 1;
     }
     p = p + 1;
   }
-  assert(seen == (1uL << 52uL) - 1uL);
+  assert(seen == (1uL << (DECK_SIZE as ulong)) - 1uL);
 }
 
 test "stock recycling preserves draw order and undo restores the waste" {
@@ -476,7 +507,8 @@ test "stock recycling preserves draw order and undo restores the waste" {
 }
 
 test "tableau runs alternate colors and undo hides an exposed card again" {
-  push(TABLEAU, 4 | BACK);
+  Card covered = 4;
+  push(TABLEAU, covered.set_face_down(1));
   push(TABLEAU, 19);
   push(TABLEAU, 5);
   push(TABLEAU + 1, 7);
@@ -487,7 +519,7 @@ test "tableau runs alternate colors and undo hides an exposed card again" {
   assert(move_run(TABLEAU, 1, TABLEAU + 1));
   assert(top(TABLEAU) == 4 && count(TABLEAU + 1) == 3 && top(TABLEAU + 1) == 5);
   undo();
-  assert(get(TABLEAU, 0) == (4 | BACK) && top(TABLEAU) == 5 && top(TABLEAU + 1) == 7);
+  assert(get(TABLEAU, 0) == covered.set_face_down(1) && top(TABLEAU) == 5 && top(TABLEAU + 1) == 7);
   push(WASTE, 13);
   assert(move_run(WASTE, 0, TABLEAU + 3));
 }
@@ -497,7 +529,7 @@ test "foundations build by suit and undo reverses a win" {
   while s < 4 {
     int r = 1;
     while r <= 13 {
-      int card = s * 13 + r;
+      Card card = Card.NONE.set_id(s * 13 + r);
       push(WASTE, card);
       assert(!move_run(WASTE, 0, FOUNDATION + (s + 1) % 4));
       assert(move_run(WASTE, 0, FOUNDATION + s));
@@ -505,7 +537,7 @@ test "foundations build by suit and undo reverses a win" {
     }
     s = s + 1;
   }
-  assert(home_count() == 52);
+  assert(home_count() == DECK_SIZE);
   undo();
   assert(home_count() == 51 && top(WASTE) == 52);
 }
