@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Bellwake · Island editor</title>
+<style>
+*{box-sizing:border-box}
+:root{font:14px system-ui,sans-serif;color-scheme:dark;color:#eef3eb;background:#0c2029;--edge:#36505a;--mint:#86ebce}
+body{margin:0;display:grid;grid-template: auto 1fr auto / minmax(0,1fr) 285px;height:100dvh}
+header,footer,.row{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+header,footer{grid-column:1/-1;padding:10px 16px;background:#112731;border-bottom:1px solid var(--edge)}
+header strong{font:600 23px Georgia;color:#ffda83;margin-right:auto}
+footer{border-top:1px solid var(--edge);font-size:12px;justify-content:space-between}
+button,select,input,.file{font:inherit;min-width:0;color:inherit;background:#203c48;padding:8px 10px;border:1px solid var(--edge);border-radius:7px}
+button,.file,select{cursor:pointer}button:hover,.file:hover{border-color:var(--mint)}
+button[aria-pressed=true],#test{background:var(--mint);color:#0c3132;border-color:transparent;font-weight:650}
+button:disabled{opacity:.35;cursor:auto}
+aside{overflow:auto;border-left:1px solid var(--edge);padding:16px;background:#112731;scrollbar-width:thin}
+fieldset{margin:0 0 16px;padding:0 0 16px;border:0;border-bottom:1px solid var(--edge)}
+legend{font-size:11px;text-transform:uppercase;letter-spacing:1.8px;color:#ffd685;font-weight:700;padding:0 0 10px}
+label{display:flex;flex-direction:column;gap:4px;font-size:12px;margin-bottom:9px;color:#cadcdd}
+label input,label select{font-size:14px;color:#fff;width:100%}
+.row>*{flex:1}.row{flex-wrap:nowrap}p{color:#b9cdd0;font-size:12px;line-height:1.55;margin:8px 0 0}
+#view{position:relative;overflow:hidden}
+canvas{display:block;width:100%;height:100%;touch-action:none;cursor:crosshair}
+#view nav{position:absolute;bottom:12px;left:12px;display:flex;gap:5px}
+#tools{display:grid;grid-template-columns:1fr 1fr;gap:5px}
+#tools button{padding:9px 3px}
+[hidden]{display:none!important}#status{color:var(--mint)}
+#world{max-width:174px}
+label:has(input[type=checkbox]){flex-direction:row;align-items:center;gap:7px}input[type=checkbox]{width:auto;accent-color:var(--mint)}
+input[type=range]{accent-color:var(--mint);padding:0}
+#fields{display:grid;grid-template-columns:1fr 1fr;gap:0 8px}
+#panel{display:none}
+@media(max-width:800px){
+ body{grid-template-columns:100%}
+ aside{position:absolute;right:0;top:0;bottom:0;width:min(290px,84vw);z-index:2}
+ aside:not(.shown){display:none}
+ #panel,#close{display:block}
+ header{gap:4px;padding:6px}
+ header strong{font-size:19px}
+ #world{max-width:130px}
+ button,.file,select{font-size:13px;padding:8px}
+ footer{padding:6px 10px}
+}
+@media(min-width:801px){#close{display:none}}
+</style>
+</head>
+<body>
+<header>
+  <strong>Bellwake</strong>
+  <select id="world" aria-label="Shipped island"></select><button id="load">Load</button>
+  <button id="new">New</button><button id="import">Import</button><input type="file" id="file" hidden accept=".json,.bw">
+  <button id="undo" title="Ctrl Z">Undo</button><button id="redo" title="Ctrl Shift Z">Redo</button>
+  <button id="json">JSON ↓</button><button id="bw">Pack ↓</button>
+  <button id="panel">Tools</button><button id="test">▶ Playtest</button>
+</header>
+<div id="view">
+  <canvas id="map" aria-label="Island height map and object placement"></canvas>
+  <nav aria-label="View"><button id="fit">Fit</button><button id="flat">Top</button><button id="orbit">3D</button><button id="out">−</button><button id="in">+</button></nav>
+</div>
+<aside>
+  <button id="close">Close tools</button>
+  <fieldset><legend>Island</legend>
+    <label>Name<input id="name" maxlength="60"></label>
+    <div class="row"><label>Slot<input id="slot" type="number" min="0" max="12"></label>
+      <label style="flex:2">Theme<select id="theme"></select></label></div>
+  </fieldset>
+  <fieldset><legend>Tools</legend>
+    <div id="tools"></div>
+    <p id="help"></p>
+  </fieldset>
+  <fieldset id="brush"><legend>Terrain brush</legend>
+    <label id="paintLabel">Surface<select id="paint"><option>Natural</option><option>Grass</option><option>Sand</option><option>Stone</option><option>Path</option></select></label>
+    <label>Radius <output id="brushSize"></output><input type="range" id="size" min="2" max="24" value="6"></label>
+    <label id="powerLabel">Strength <output id="brushPower"></output><input type="range" id="power" min=".1" max="3" step=".1" value=".8"></label>
+    <label><input type="checkbox" id="follow" checked>Move grounded objects with terrain</label>
+  </fieldset>
+  <fieldset id="object"><legend id="objectTitle">Object settings</legend>
+    <label>Kind<select id="kind"></select></label>
+    <div id="fields"></div>
+    <div class="row"><button id="land">Ground</button><button id="delete">Delete</button></div>
+    <p id="kindHelp"></p>
+  </fieldset>
+  <fieldset><legend>View</legend>
+    <label><input type="checkbox" id="plants" checked>Show trees and flowers</label>
+    <label>Orbit<input type="range" min="-180" max="180" id="angle"></label>
+    <label>Elevation<input type="range" min="20" max="90" id="tilt"></label>
+    <p>Wheel to zoom. Right drag to orbit. Use Pan to move the map. Hollow circles show object radii. Dashed lines show movement paths.</p>
+  </fieldset>
+  <p>Export before leaving. Playtest opens a separate tab with your current island.</p>
+</aside>
+<footer><span id="status" role="status"></span><span id="coords"></span><span id="stats"></span></footer>
+<script type="module" src="editor.mjs"></script>
+</body>
+</html>

@@ -1,0 +1,112 @@
+use "game/collision";
+use "game/camera";
+global mut double px = 0.0;
+global mut double py = 0.0;
+global mut double pz = 0.0;
+global mut double vx = 0.0;
+global mut double vy = 0.0;
+global mut double vz = 0.0;
+global mut double face = 0.0;
+global mut double stride = 0.0;
+global mut double grace = 0.0;
+global mut double buffer = 0.0;
+global mut bool grounded = false;
+global mut bool swimming = false;
+global mut bool gliding = false;
+global mut bool sliding = false;
+global mut int riding = 0;
+global mut double oldX = 0.0;
+global mut double oldY = 0.0;
+global mut double oldZ = 0.0;
+const double STEP = 0.008333333333333333;
+fn finishPose() { oldX = px; oldY = py; oldZ = pz; }
+
+fn resolve(int p,int kind,double dx,double dz,double r) {
+  double base = Object[p].y;
+  double top = base+(if kind == 1 { 12.0 } else if kind == 2 { r*1.6 } else if kind == 7 { 0.6 } else { r*2.0 });
+  if collision_landing(oldY,py,top,vy) {
+    py = top; vy = 0.0; grounded = true;
+    if kind == 7 { riding = p; }
+  } else if kind != 7 && py < top && py+1.55 > base {
+    if dx == 0.0 && dz == 0.0 { dx = 0.001; }
+    double push = collision_push(dx,dz,r+0.41);
+    px = px+dx*push; pz = pz+dz*push;
+    double inward = f64.min(0.0,(vx*dx+vz*dz)/(dx*dx+dz*dz));
+    vx = vx-dx*inward; vz = vz-dz*inward;
+  }
+}
+fn contacts(int p) {
+  while p != 0 {
+    int k = Object[p].kind;
+    double r = Object[p].radius;
+    double dx = px-Object[p].x;
+    double dz = pz-Object[p].z;
+    if k != 0 && k != 8 && Object[p].hp > 0 && collision_overlap(dx,dz,r+0.42) {
+      if k == 1 || k == 2 || k == 7 || k == 9 { resolve(p,k,dx,dz,r); }
+      else { encounter(p,k,dx,dz,r); }
+    }
+    p = Object[p].next;
+  }
+}
+fn move(double direction,double force,bool jump,bool slide) {
+  finishPose();
+  grace = if grounded || swimming { 0.11 } else { grace-STEP };
+  buffer = buffer-STEP;
+  if buffer > 0.0 && grace > 0.0 {
+    vy = if swimming { 8.2 } else { 11.8 };
+    grounded = false; riding = 0; swimming = false; grace = 0.0; buffer = 0.0;
+    sound(1,px,pz);
+  }
+  sliding = slide && grounded && !swimming;
+  gliding = jump && !grounded && vy < -1.0 && !swimming;
+  if force > 0.01 { face = camera_turn(face,direction+yaw,STEP*13.0); }
+  double speed = force*(if swimming { 5.8 } else if sliding { 12.0 } else { 8.8 });
+  double steer = STEP*(if sliding { 2.9 } else if grounded { 16.0 } else { 5.4 });
+  vx = math_lerp(vx,speed*math_sin(direction+yaw),steer);
+  vz = math_lerp(vz,speed*math_cos(direction+yaw),steer);
+  if sliding {
+    vx = vx+STEP*22.0*(ground(px-0.5,pz)-ground(px+0.5,pz));
+    vz = vz+STEP*22.0*(ground(px,pz-0.5)-ground(px,pz+0.5));
+  }
+  px = math_clamp(px+STEP*vx,-62.0,62.0);
+  pz = math_clamp(pz+STEP*vz,-62.0,62.0);
+  vy = f64.max(if gliding { -2.7 } else { -28.0 },vy-STEP*27.0);
+  py = py+vy*STEP;
+  double floor = ground(px,pz);
+  swimming = floor < -0.6 && py <= -0.6;
+  if swimming { py = -0.6; vy = 0.0; }
+  double snap = if grounded && riding == 0 && vy <= 0.0 { 0.17 } else { 0.0 };
+  riding = 0; grounded = false;
+  if py <= floor+snap && vy <= 0.0 { py = floor; vy = 0.0; grounded = true; }
+  if swimming || grounded { stride = stride+STEP*vec2_length(vx,vz)*1.8; }
+  contacts(movers);
+  double reach = widest+0.5;
+  int a = cell(px-reach);
+  int b = cell(px+reach);
+  int end = cell(pz+reach);
+  while a <= b {
+    int j = cell(pz-reach);
+    while j <= end { contacts(head(a,j)); j = j+1; }
+    a = a+1;
+  }
+}
+export fn update(double dt,double direction,double force,double turn,double tilt,bool pressed,bool held,bool slide) {
+  yaw = yaw+turn;
+  pitch = math_clamp(pitch+tilt,0.08,1.1);
+  if pressed { buffer = 0.15; }
+  debt = debt+math_clamp(dt,0.0,0.1);
+  while debt >= STEP {
+    debt = debt-STEP; clock = clock+STEP;
+    advance();
+    move(direction,math_clamp(force,0.0,1.0),held,slide);
+    if life <= 0 { spawn(); sound(5,px,pz); }
+  }
+  view(dt);
+}
+export fn position() : (double,double,double) { (px,py,pz) }
+export fn heading() : double { yaw }
+export fn seconds() : double { clock }
+export fn health() : int { life }
+export fn locomotion() : int {
+  if swimming { 2 } else if gliding { 3 } else if sliding { 4 } else if !grounded { 1 } else { 0 }
+}

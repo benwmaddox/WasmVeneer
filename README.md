@@ -13,6 +13,25 @@ The [Klondike example](examples/klondike/) is a playable browser game with a sma
 
 [Cape Pines](examples/minigolf/) is a 3D mini golf game with a WebGL 2 host.
 
+[Tideglass](examples/reef/) uses multiple WasmVeneer files to simulate a reef.
+[Bellwake](examples/bellwake/) is a third-person platformer with a harbor, 12 islands,
+a level editor, a Blender asset converter and deterministic campaign replays.
+
+## Projects and optional libraries
+
+Use `use "island";` to share declarations from a sibling file or
+`use "movement/physics" as physics;` to call `physics.step(dt)` through a local
+namespace. Relative paths start at the importing file. Build the entry file
+with the usual CLI. The compiler resolves each dependency once, checks for
+cycles and optimizes the project as one module. See [project imports](docs/modules.md)
+for visibility, diagnostics and the Rust API.
+
+The [optional libraries](docs/libraries.md) cover arenas, reusable slots, seeded
+random numbers, quaternions, geometry, joint animation, spatial cells, culling,
+collision, camera movement and spatial sound. Choose individual libraries with
+`use "std/geometry";` or `use "game/camera";`. Unused helpers disappear from
+optimized builds.
+
 ## Commands
 
 ```

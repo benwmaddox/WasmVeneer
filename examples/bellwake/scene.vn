@@ -1,0 +1,131 @@
+use "game/camera";
+global mut double yaw = 0.0;
+global mut double pitch = 0.37;
+global mut double boom = 7.0;
+global mut double focusY = 0.0;
+global mut double tx = 0.0;
+global mut double tz = 0.0;
+global mut double ex = 0.0;
+global mut double ey = 0.0;
+global mut double ez = 0.0;
+global mut int visible = 0;
+global mut double reach = 0.0;
+global mut double across = 0.0;
+global mut double fx = 0.0;
+global mut double fz = 1.0;
+
+fn obstruction(int p,double limit,double slope) : double {
+  while p != 0 {
+    int k = Object[p].kind;
+    if k == 1 || k == 2 || k == 9 || k == 7 {
+      double a = tx-Object[p].x;
+      double c = tz-Object[p].z;
+      double d = a*fx+c*fz;
+      double lateral = a*fz-c*fx;
+      double r = Object[p].radius;
+      double padded = r+0.23;
+      double top = Object[p].y+(if k == 1 { 12.0 } else if k == 7 { 0.6 } else { 2.0*r })+0.25;
+      // Start shortening before the sightline grazes the obstacle. At the
+      // padded footprint the full clearance constraint always takes effect.
+      if d > 0.0 && d < limit+padded && f64.abs(lateral) < padded+1.1 {
+        double entry = f64.max(0.0,d-f64.sqrt(f64.max(0.0,padded*padded-lateral*lateral)));
+        if focusY+slope*entry < top && focusY+slope*limit > Object[p].y-0.25 {
+          double fade = math_clamp((f64.abs(lateral)-padded)/1.1,0.0,1.0);
+          limit = f64.min(limit,math_lerp(entry,7.0,fade*fade*(3.0-2.0*fade)));
+        }
+      }
+    }
+    p = Object[p].next;
+  }
+  limit
+}
+fn view(double dt) {
+  tx = math_lerp(oldX,px,debt/STEP);
+  tz = math_lerp(oldZ,pz,debt/STEP);
+  focusY = camera_follow(focusY,math_lerp(oldY,py,debt/STEP)+1.06,dt,0.85);
+  fx = math_sin(yaw); fz = math_cos(yaw);
+  double limit = 7.0*math_cos(pitch);
+  double slope = math_sin(pitch)/math_cos(pitch);
+  double d = 0.12;
+  while d < limit+0.12 {
+    if ground(tx-d*fx,tz-d*fz)+0.28 > focusY+d*slope { limit = d-0.12; break; }
+    d = d+0.12;
+  }
+  double pad = widest+1.4;
+  int x = cell(tx-f64.max(0.0,fx*limit)-pad);
+  int endX = cell(tx-f64.min(0.0,fx*limit)+pad);
+  int endZ = cell(tz-f64.min(0.0,fz*limit)+pad);
+  while x <= endX {
+    int z = cell(tz-f64.max(0.0,fz*limit)-pad);
+    while z <= endZ {
+      limit = obstruction(head(x,z),limit,slope);
+      z = z+1;
+    }
+    x = x+1;
+  }
+  limit = obstruction(movers,limit,slope);
+  boom = camera_boom(boom,f64.max(0.04,limit),dt);
+  ex = tx-boom*fx; ey = focusY+boom*slope; ez = tz-boom*fz;
+}
+export fn cameraPose() : (double,double,double,double,double,double) {
+  (ex,ey,ez,tx,focusY,tz)
+}
+fn draw(int k,double x,double y,double z,double r,double angle,double phase,int variant) {
+  int p = DRAW+visible*Instance.size;
+  Instance[p].kind = k as float;
+  Instance[p].x = x as float; Instance[p].y = y as float; Instance[p].z = z as float;
+  Instance[p].radius = r as float; Instance[p].yaw = angle as float;
+  Instance[p].phase = phase as float; Instance[p].variant = variant as float;
+  visible = visible+1;
+}
+fn batch(int p) {
+  while p != 0 {
+    int k = Object[p].kind;
+    if k > 0 && k <= 12 && Object[p].hp > 0 {
+      double x = Object[p].x; double z = Object[p].z;
+      double a = x-ex; double c = z-ez;
+      double r = Object[p].radius;
+      double along = a*fx+c*fz;
+      double width = if k == 1 { 4.5 } else { r*2.0+1.0 };
+      int lod = render_lod(a*a+c*c,reach*0.5,reach);
+      if (lod < 2 || k == 6) && (k != 8 || lod == 0) && along > -width &&
+         f64.abs(a*fz-c*fx) < (along+width)*across+width {
+        int v = Object[p].variant;
+        if k == 6 && total < requirement(v) { v = -v; }
+        double y = Object[p].y;
+        if k == 3 || k == 4 { y = y+0.11*math_sin(clock*2.7+x); }
+        draw(k,x,y,z,r,Object[p].yaw,clock+x,v);
+      }
+    }
+    p = Object[p].next;
+  }
+}
+export fn scene(double aspect,double quality) : int {
+  visible = 0;
+  reach = 34.0+quality*32.0;
+  across = f64.max(0.85,aspect*0.88)+pitch*0.65;
+  int x = cell(ex-reach);
+  int endX = cell(ex+reach);
+  int endZ = cell(ez+reach);
+  while x <= endX {
+    int z = cell(ez-reach);
+    while z <= endZ { batch(head(x,z)); z = z+1; }
+    x = x+1;
+  }
+  batch(movers);
+  if boom > 1.0 {
+    double phase = if swimming { -2.0 } else if gliding { -3.0 } else if !grounded { -1.0 } else { stride };
+    draw(0,tx,math_lerp(oldY,py,debt/STEP),tz,0.45,face,phase,0);
+  }
+  if burst > 0.0 {
+    int j = 0;
+    while j < 18 {
+      double angle = (j as double)*2.4;
+      double d = (0.55-burst)*3.4;
+      draw(13,burstX+math_sin(angle)*d,burstY+d*(1.4-0.5*d+0.4*math_cos(angle*3.1)),
+        burstZ+math_cos(angle)*d,burst*0.19,angle,clock,0);
+      j = j+1;
+    }
+  }
+  visible
+}

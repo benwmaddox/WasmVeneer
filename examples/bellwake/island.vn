@@ -1,0 +1,97 @@
+use "game/collision";
+// Coordinates in metres. Float32 for the GPU, double for simulation.
+export memory 8;
+record Object {
+  int kind; int variant; int next; int hp;
+  double x; double y; double z; double radius; double yaw;
+  double ox; double oy; double oz; double dx; double dz; double timer;
+}
+record Instance {
+  float kind; float x; float y; float z; float radius; float yaw; float phase; float variant;
+}
+layout {
+  GROUND: 65*65*4;
+  CELLS: 16*16*4;
+  OBJECTS: 2048*Object.size;
+  DRAW: 2113*Instance.size;
+}
+global mut int count = 0;
+global mut int movers = 0;
+global mut int island = 0;
+global mut double clock = 0.0;
+global mut double debt = 0.0;
+global mut double startX = 0.0;
+global mut double startY = 0.0;
+global mut double startZ = 0.0;
+global mut double startYaw = 0.0;
+global mut double widest = 0.0;
+
+export fn terrain() : int { GROUND }
+export fn instances() : int { DRAW }
+fn objectAt(int i) : int { OBJECTS+i*Object.size }
+fn cell(double x) : int { world_cell(math_clamp(x+64.0,0.0,127.99),8.0) }
+fn head(int a,int b) : int {
+  if a < 0 || b < 0 || a >= 16 || b >= 16 { return 0; }
+  i32.load(CELLS+4*(b*16+a))
+}
+export fn ground(double x,double z) : double {
+  double u = math_clamp(x*0.5+32.0,0.0,63.999999);
+  double v = math_clamp(z*0.5+32.0,0.0,63.999999);
+  int p = GROUND+4*((v as int)*65+(u as int));
+  collision_surface(f32.load(p) as double,f32.load(p+4) as double,
+    f32.load(p+260) as double,f32.load(p+264) as double,u-f64.floor(u),v-f64.floor(v))
+}
+export fn begin(int id,int earned) {
+  island = id;
+  total = earned;
+  count = 0; movers = 0; widest = 0.0;
+  clock = 0.0; debt = 0.0;
+  startX = 0.0; startY = ground(0.0,0.0); startZ = 0.0; startYaw = 0.0;
+  int i = 0;
+  while i < 256 { i32.store(CELLS+i*4,0); i = i+1; }
+  resetMissions();
+}
+export fn add(int kind,double x,double y,double z,double radius,double yaw,int variant,double dx,double dz,bool taken) {
+  if count >= 2048 { return; }
+  int p = objectAt(count);
+  count = count+1;
+  Object[p].kind = kind;
+  Object[p].variant = variant;
+  Object[p].x = x; Object[p].ox = x;
+  Object[p].y = y; Object[p].oy = y;
+  Object[p].z = z; Object[p].oz = z;
+  Object[p].radius = radius; Object[p].yaw = yaw;
+  Object[p].dx = dx; Object[p].dz = dz;
+  Object[p].timer = 0.0;
+  Object[p].hp = if kind == 5 && variant >= 30 { 3 } else { 1 };
+  if kind == 0 { startX = x; startY = y; startZ = z; startYaw = yaw; }
+  if kind == 3 || kind == 4 {
+    if taken {
+      Object[p].hp = 0;
+      if kind == 4 { gems = gems+1; } else { bells = bells+1; }
+    }
+  }
+  if kind == 5 || kind == 7 {
+    Object[p].next = movers; movers = p;
+  } else {
+    widest = f64.max(widest,radius);
+    int h = CELLS+(cell(z)*16+cell(x))*4;
+    Object[p].next = i32.load(h); i32.store(h,p);
+  }
+}
+export fn collected(int i) : bool {
+  if i < 0 || i >= count { return false; }
+  int p = objectAt(i);
+  (Object[p].kind == 3 || Object[p].kind == 4) && Object[p].hp == 0
+}
+export fn spawn() {
+  px = startX; py = startY; pz = startZ;
+  vx = 0.0; vy = 0.0; vz = 0.0;
+  yaw = startYaw; face = yaw; pitch = 0.37;
+  grounded = true; riding = 0; stride = 0.0;
+  life = 3; invulnerable = 1.2; grace = 0.1; buffer = 0.0;
+  sliding = false; swimming = false; gliding = false;
+  finishPose();
+  focusY = py+1.06; boom = 7.0;
+  view(0.0);
+}

@@ -1,0 +1,119 @@
+use "game/camera";
+global mut int total = 0;
+global mut int bells = 0;
+global mut int gems = 0;
+global mut int life = 3;
+global mut int gate = -1;
+global mut int notice = 0;
+global mut int eventId = 0;
+global mut double pan = 0.0;
+global mut double invulnerable = 0.0;
+global mut double timer = 0.0;
+global mut double burst = 0.0;
+global mut double burstX = 0.0;
+global mut double burstY = 0.0;
+global mut double burstZ = 0.0;
+global mut bool bossDown = false;
+global mut int race = 0;
+global mut int bossLife = 0;
+fn resetMissions() {
+  gems = 0; bells = 0; gate = -1; notice = 0; eventId = 0;
+  timer = 0.0; burst = 0.0; bossDown = false; race = 0; bossLife = 0;
+}
+fn sound(int id,double x,double z) {
+  eventId = id;
+  pan = audio_pan((px-x)*math_cos(yaw)+(z-pz)*math_sin(yaw),
+    (x-px)*math_sin(yaw)+(z-pz)*math_cos(yaw));
+}
+export fn audioEvent() : (int,double) {
+  int id = eventId; eventId = 0; (id,pan)
+}
+export fn status() : (int,int,int,int,int,int,int,int) {
+  (bells,gems,total,gate,notice,race,f64.ceil(timer) as int,bossLife)
+}
+export fn requirement(int dest) : int {
+  if dest <= 1 { 0 } else if dest == 12 { 55 } else { (dest-1)*4 }
+}
+// Variant 1 is guarded, 2 is the relay finish, 3 is a crystal exchange.
+fn locked(int v) : bool {
+  (v == 1 && !bossDown) || (v == 2 && race != 2) || (v == 3 && gems < 10)
+}
+fn celebrate(double x,double y,double z) {
+  burst = 0.55; burstX = x; burstY = y; burstZ = z;
+}
+fn encounter(int p,int k,double dx,double dz,double r) {
+  double y = Object[p].y;
+  int v = Object[p].variant;
+  if py+1.6 < y || py > y+r*2.0+0.8 { return; }
+  if k == 3 || k == 4 {
+    if k == 3 && locked(v) { notice = v; return; }
+    Object[p].hp = 0;
+    if k == 3 { bells = bells+1; total = total+1; } else { gems = gems+1; }
+    celebrate(px,py+1.0,pz); sound(k,px-dx,pz-dz);
+  } else if k == 5 && Object[p].timer <= 0.0 {
+    if (vy < -0.2 && oldY >= y+r*0.85) || (sliding && v < 30 && v%5 != 4) {
+      Object[p].hp = Object[p].hp-1;
+      Object[p].timer = 0.7;
+      if v >= 30 && Object[p].hp == 0 { bossDown = true; }
+      vy = 10.0; grounded = false; celebrate(px,y+r,pz); sound(2,px-dx,pz-dz);
+    } else if invulnerable <= 0.0 {
+      life = life-1; invulnerable = 1.6; vy = 7.0;
+      double len = f64.max(0.01,vec2_length(dx,dz));
+      vx = dx*12.0/len; vz = dz*12.0/len; grounded = false;
+      sound(5,px-dx,pz-dz);
+    }
+  } else if k == 6 { gate = v; }
+  else if k == 10 {
+    notice = if v >= 100 { 5 } else { 4 };
+    life = 3;
+  }
+  else if k == 11 && vy <= 0.0 && py < y+0.45 {
+    vy = 21.0; grounded = false; grace = 0.0; sound(2,px,pz);
+  } else if k == 12 && (startX != Object[p].x || startZ != Object[p].z) {
+    startX = Object[p].x; startY = y; startZ = Object[p].z; startYaw = Object[p].yaw;
+    life = 3; sound(6,px,pz); celebrate(px,py+1.0,pz);
+  } else if k == 14 {
+    yaw = camera_turn(yaw,Object[p].yaw,STEP*0.85);
+  } else if k == 15 {
+    if v == 0 && race == 0 { timer = 18.0; race = 1; sound(6,px,pz); }
+    if v == 1 && race == 1 { timer = 0.0; race = 2; sound(6,px,pz); }
+  }
+}
+fn advance() {
+  gate = -1; notice = 0; bossLife = 0;
+  invulnerable = invulnerable-STEP; burst = burst-STEP;
+  if race == 1 {
+    timer = f64.max(0.0,timer-STEP);
+    if timer == 0.0 { race = 0; }
+  }
+  int p = movers;
+  while p != 0 {
+    double x = Object[p].x;
+    double z = Object[p].z;
+    int v = Object[p].variant;
+    bool platform = Object[p].kind == 7;
+    double dx = px-x; double dz = pz-z;
+    double d2 = dx*dx+dz*dz;
+    if Object[p].hp > 0 && (platform || d2 < 1600.0) {
+      Object[p].timer = Object[p].timer-STEP;
+      double t = clock*(if platform { 0.9 } else { 1.0+0.12*((v/5) as double) });
+      double path = math_sin(t);
+      double height = 0.0;
+      if !platform {
+        if v%5 == 1 { height = 1.4*f64.abs(math_sin(2.0*t)); }
+        if v%5 == 2 { path = math_clamp(3.0*path,-1.0,1.0); }
+        if v%5 == 3 { height = 1.0+0.45*math_sin(2.5*t); }
+        if v%5 == 4 { Object[p].yaw = clock*5.0; }
+        if v >= 30 && d2 < 196.0 { bossLife = Object[p].hp; }
+      }
+      Object[p].x = Object[p].ox+Object[p].dx*path;
+      Object[p].z = Object[p].oz+Object[p].dz*path;
+      if platform {
+        if p == riding { px = px+Object[p].x-x; pz = pz+Object[p].z-z; }
+      } else {
+        Object[p].y = height+f64.max(-0.15,ground(Object[p].x,Object[p].z));
+      }
+    }
+    p = Object[p].next;
+  }
+}

@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Bellwake · The Sunbell Isles</title>
+<style>
+:root{color:#fff7db;font:700 15px/1.3 system-ui,sans-serif;--ink:#112e40;--gold:#ffdb67;--pad:max(14px,env(safe-area-inset-top))}
+*{box-sizing:border-box;user-select:none;touch-action:none;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:#387788;overflow:hidden}
+canvas,#ui,.veil{position:fixed;inset:0;width:100%;height:100%}
+#ui{pointer-events:none}
+button{cursor:pointer;border:0;background:var(--ink);color:inherit;border-radius:26px;min-height:44px;padding:0 18px;font:inherit;pointer-events:auto;box-shadow:0 3px 0 #071f3655}
+button:hover,button:focus-visible{outline:3px solid white}
+button:active,.press{transform:translateY(2px)}
+[hidden]{display:none!important}
+.stats,#buttons,.row{display:flex;align-items:center;gap:9px}
+.stats,#buttons,#hint,#world,#enter,#prof{position:absolute}
+.stats,#buttons{top:var(--pad)}
+.stats{left:16px;background:#102e40ec;border-radius:25px;height:46px;padding:0 16px;font-size:17px;font-variant-numeric:tabular-nums}
+.stats span{display:flex;align-items:center;gap:6px}
+#life{color:#ff806d;font-size:21px;letter-spacing:1px}
+svg{width:22px;height:22px;fill:var(--gold)}
+#buttons{right:16px}
+#buttons button{width:46px;padding:0;font-size:20px}
+#world,#hint,#enter{left:50%;transform:translateX(-50%);text-align:center}
+#world{top:var(--pad);font-size:17px;text-shadow:0 2px 5px #071f36,0 0 12px #071f36}
+#guide{display:block;font-size:13px;color:white}
+#hint{bottom:max(22px,env(safe-area-inset-bottom));background:#102e40e8;border-radius:22px;padding:10px 18px;font-size:13px;white-space:nowrap}
+#enter{bottom:20%;z-index:1}
+.gold{background:var(--gold);color:var(--ink);box-shadow:0 4px 0 #bd742e}
+.veil{background:#0d263f61;display:grid;place-items:center;backdrop-filter:blur(6px);z-index:4}
+.panel{padding:24px 28px;background:#102f42f5;border-radius:26px;box-shadow:0 10px 60px #07304466;width:min(460px,92vw);max-height:95dvh;overflow:auto;touch-action:pan-y}
+.panel *{touch-action:pan-y}
+h1{letter-spacing:-2px;font-size:42px;margin:0;line-height:1.05}
+small{display:block;letter-spacing:3px;font-size:11px;text-transform:uppercase;color:var(--gold);margin-bottom:6px}
+p{font-weight:500;font-size:14px;line-height:1.55}
+.row{flex-wrap:wrap}
+.row button:not(.gold),#chart button{background:#22506a}
+#chart{display:grid;gap:6px;grid-template-columns:1fr 1fr;margin:15px 0}
+#chart button{border-radius:10px;font-size:13px;padding:4px}
+#chart button:disabled{opacity:.65;cursor:default}
+#prof{top:88px;left:14px;background:#071f36df;padding:10px;font:12px/1.5 monospace}
+#touch{display:none}
+#stick,#jump,#slide{position:absolute;bottom:max(22px,env(safe-area-inset-bottom));border-radius:50%;border:2px solid #fffc}
+#stick{left:26px;width:112px;height:112px;background:#14365155;display:grid;place-items:center;pointer-events:auto}
+#knob{width:46px;height:46px;border-radius:50%;background:#fff9e5cf;box-shadow:0 3px 4px #1235}
+#jump{right:22px;width:80px;height:80px;padding:0;font-size:17px}
+#slide{right:108px;width:58px;height:58px;padding:0;background:#102e40be;font-size:13px}
+@media(pointer:coarse),(max-width:700px){
+ #touch{display:block}#hint{bottom:150px;font-size:12px;white-space:normal;max-width:80%;width:max-content}
+ #enter{bottom:32%}#buttons{gap:5px;right:10px}.stats{left:10px;gap:7px;padding:0 10px;font-size:14px}#life{font-size:17px}
+}
+@media(max-width:760px){#world{top:calc(var(--pad) + 53px);width:100%}#prof{top:100px}}
+@media(max-height:500px){#hint{bottom:8px;max-width:40%}#enter{bottom:18%}#world{font-size:14px}#stick{width:96px;height:96px}}
+</style></head>
+<body>
+<canvas aria-label="Bellwake island adventure"></canvas>
+<div id="ui">
+  <div class="stats"><span id="life">♥♥♥</span>
+    <span><svg viewBox="0 0 24 24"><path d="M10 4a2 2 0 0 1 4 0q5 1 5 9l3 5H2l3-5q0-8 5-9M9 20h6q-3 6-6 0"/></svg><b id="bells">0</b></span>
+    <span><svg viewBox="0 0 24 24"><path fill="#65edf8" d="M12 0 21 11 12 24 3 11Z"/><path fill="#eff" d="M12 0v12L3 11Z"/></svg><b id="gems">0</b></span>
+  </div>
+  <div id="world"><b id="title">Bellwake</b><span id="guide"></span></div>
+  <div id="buttons"><button id="sound" aria-label="Toggle sound">♪</button><button id="pause" aria-label="Pause and map">Ⅱ</button></div>
+  <div id="hint">Opening the sea chart…</div><button id="enter" class="gold" hidden></button>
+  <div id="touch"><div id="stick"><div id="knob"></div></div><button id="slide">Slide</button><button class="gold" id="jump">Jump</button></div>
+  <pre id="prof" hidden></pre>
+</div>
+<div class="veil" hidden id="menu"><div class="panel">
+  <small>The Sunbell Isles</small><h1>Bellwake</h1>
+  <p id="story"></p>
+  <div class="row"><button class="gold" id="resume">Resume</button><button id="map">Sea chart</button><button id="reset">Rescue</button></div>
+  <div id="chart" hidden></div>
+  <p>Move with WASD, arrows or the stick. Drag to look. Press Space or Jump, then hold to glide. Hold Shift or Slide to rush downhill. Stomp guardians three times. Slide into smaller foes, except spinners.</p>
+  <p>Follow the compass to a bell. Red pads launch you. Run between pennants in 18 seconds for a relay bell. Gather 10 crystals for the exchange. Use E to enter a gate.</p>
+  <div class="row"><button id="home">Harbor</button><button id="debug">Performance</button></div>
+</div></div>
+<script type="module" src="./host.js"></script></body></html>
