@@ -11,6 +11,8 @@ fn multiply(int a, int b) : int {
 
 The [Klondike example](examples/klondike/) is a playable browser game with a small Canvas 2D host.
 
+[Cape Pines](examples/minigolf/) is a 3D mini golf game with a WebGL 2 host.
+
 ## Commands
 
 ```

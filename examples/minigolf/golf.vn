@@ -1,0 +1,485 @@
+// Coordinates are metres. Positive z points down the fairway.
+export memory 160;
+const double PI = 3.141592654;
+const double R = 0.145;
+const double W = 3.5;
+global mut int hole = 0;
+global mut int shots = 0;
+global mut int total = 0;
+global mut double x = 0.0;
+global mut double z = 0.0;
+global mut double vx = 0.0;
+global mut double vz = 0.0;
+global mut double angle = 0.0;
+global mut double power = 0.0;
+global mut double clock = 0.0;
+global mut double debt = 0.0;
+global mut bool rolling = false;
+global mut bool sunk = false;
+
+fn sin(double a) : double {
+  double b = a - 2.0 * PI * f64.nearest(a / (2.0 * PI));
+  if b > PI * 0.5 { b = PI - b; }
+  if b < -PI * 0.5 { b = -PI - b; }
+  double q = b * b;
+  b * (1.0 - q * (0.166666667 - q * (0.008333333 - q * (0.000198413 - q * 0.000002756))))
+}
+fn cos(double a) : double { sin(a + PI * 0.5) }
+fn length(double a, double b) : double { f64.sqrt(a*a + b*b) }
+fn clamp(double a) : double { f64.min(1.0, f64.max(0.0, a)) }
+fn finish() : double { 16.0 + 3.0 * (hole as double) }
+fn bend(double t) : double {
+  double s = sin(PI * clamp(t / finish()));
+  if hole == 0 { -1.15*s*s }
+  else if hole == 1 { 2.7*s*s }
+  else { 2.2*sin(2.0*PI*clamp(t/finish()))*s }
+}
+fn hill(double t) : double {
+  double u = clamp((t - 2.0) / (finish() - 4.0));
+  double s = sin(PI*u);
+  if hole == 0 { 0.88*s*s + 0.45*u }
+  else if hole == 1 { 1.35*s*s - 0.7*u }
+  else { 1.1*sin(2.0*PI*u)*s + 0.8*u }
+}
+fn cup() : double { if hole == 1 { -1.4 } else { 1.1 } }
+fn count() : int { 2 + hole }
+fn postZ(int i) : double { 5.6 + (i as double) * 4.1 }
+fn postX(int i) : double {
+  bend(postZ(i)) + (if i % 2 == 0 { -1.4 } else { 1.5 }) * (if hole == 1 { -1.0 } else { 1.0 })
+}
+fn radius(int i) : double { if i == 0 { 0.72 } else { 0.91 } }
+
+export fn status() : int { if sunk { 2 } else { rolling as int } }
+export fn number() : int { hole + 1 }
+export fn strokes() : int { shots }
+export fn score() : int { total + shots }
+export fn distance() : double { length(cup()-x, finish()-z) }
+export fn strength() : double { power }
+export fn aim(double yaw, double force) {
+  if status() == 0 { angle = yaw; power = clamp(force); }
+}
+export fn shoot() {
+  if status() != 0 || power < 0.025 { return; }
+  shots = shots + 1;
+  debt = 0.0;
+  rolling = true;
+  vx = sin(angle)*power*12.0;
+  vz = cos(angle)*power*12.0;
+  power = 0.0;
+}
+
+// Reflect only the inward velocity. A small restitution loss prevents endless banking.
+fn bounce(double nx, double nz, double depth) {
+  x = x + nx*depth;
+  z = z + nz*depth;
+  double d = 1.74*f64.min(0.0, vx*nx + vz*nz);
+  vx = vx - nx*d;
+  vz = vz - nz*d;
+}
+fn step(double dt) {
+  double slope = (hill(z+0.01)-hill(z-0.01))*50.0;
+  vz = vz - 7.0*slope*dt;
+  x = x + vx*dt;
+  z = z + vz*dt;
+  if z < R-2.0 { bounce(0.0, 1.0, R-2.0-z); }
+  if z > finish()+2.0-R { bounce(0.0, -1.0, z-finish()-2.0+R); }
+  double side = x-bend(z);
+  double tangent = (bend(z+0.01)-bend(z-0.01))*50.0;
+  double norm = length(1.0,tangent);
+  double overlap = (f64.abs(side)-W)/norm + R;
+  if overlap > 0.0 {
+    double nx = (if side > 0.0 { -1.0 } else { 1.0 })/norm;
+    bounce(nx, -nx*tangent, overlap);
+  }
+  int i = 0;
+  while i < count() {
+    double dx = x-postX(i);
+    double dz = z-postZ(i);
+    double d = length(dx,dz);
+    if d < radius(i)+R && d > 0.0 { bounce(dx/d,dz/d,radius(i)+R-d); }
+    i = i+1;
+  }
+  double speed = length(vx,vz);
+  if distance() < 0.245 && speed < 5.4 {
+    sunk = true;
+    x = cup();
+    z = finish();
+  }
+  double loss = 2.05*dt;
+  if speed <= loss + 0.012 || sunk {
+    rolling = false;
+    vx = 0.0;
+    vz = 0.0;
+  } else {
+    vx = vx*(1.0-loss/speed);
+    vz = vz*(1.0-loss/speed);
+  }
+}
+export fn tick(double elapsed) {
+  debt = debt + f64.min(0.1,elapsed);
+  clock = clock + elapsed;
+  while debt >= 0.005 {
+    if rolling { step(0.005); }
+    debt = debt - 0.005;
+  }
+}
+
+// Interleaved WebGL vertices. Static scenery stays on the GPU between shots.
+global mut int cursor = 0;
+global mut int fixed = 0;
+global mut int material = 0;
+global mut uint seed = 1u;
+fn rand() : double {
+  seed = seed*1664525u + 1013904223u;
+  (seed as double)/4294967296.0
+}
+fn point(double a,double b,double c,int color) {
+  f32.store(cursor,a as float);
+  f32.store(cursor+4,b as float);
+  f32.store(cursor+8,c as float);
+  i32.store(cursor+12,color | (material << 24));
+  cursor = cursor+16;
+}
+// A tapered ring, including cones and discs.
+fn ring(double a,double b,double c,double r,double top,double h,int n,int color) {
+  int i = 0;
+  double u = 1.0;
+  double v = 0.0;
+  while i < n {
+    i = i+1;
+    double theta = 2.0*PI*(i as double)/(n as double);
+    double p = cos(theta);
+    double q = sin(theta);
+    point(a+u*r,b,c+v*r,color);
+    point(a+p*r,b,c+q*r,color);
+    point(a+p*top,b+h,c+q*top,color);
+    if top > 0.0 {
+      point(a+p*top,b+h,c+q*top,color);
+      point(a+u*top,b+h,c+v*top,color);
+      point(a+u*r,b,c+v*r,color);
+    }
+    u = p;
+    v = q;
+  }
+}
+fn drum(double a,double b,double c,double r,double h,int color) {
+  ring(a,b,c,r,r,h,32,color);
+  ring(a,b+h,c,r,0.0,0.0,32,color);
+}
+fn pine(double a,double b,double c,double h) {
+  ring(a,b,c,h*0.046,h*0.022,h*0.7,7,0x583833);
+  int i = 0;
+  while i < 5 {
+    double t = (i as double)*0.145;
+    double r = h*(0.235-0.22*t);
+    double y = b+h*(0.18+t);
+    ring(a,y-h*0.06,c,0.0,r,h*0.06,9,0x123d39);
+    ring(a,y,c,r,0.0,h*(0.40-0.2*t),9,0x176150+i*0x060802);
+    i = i+1;
+  }
+}
+fn beacon(double a,double b,double c) {
+  int i = 0;
+  while i < 5 {
+    double r = 1.65-(i as double)*0.14;
+    ring(a,b+(i as double)*1.65,c,r,r-0.14,1.65,16,if i%2 == 0 { 0xffefd2 } else { 0xdc4930 });
+    i = i+1;
+  }
+  drum(a,b+8.25,c,1.39,0.27,0x263444);
+  drum(a,b+8.52,c,0.82,1.38,0xffbd4a);
+  i = 0;
+  while i < 12 {
+    double t = (i as double)*PI/6.0;
+    ring(a+0.84*cos(t),b+8.52,c+0.84*sin(t),0.052,0.052,1.4,5,0x273346);
+    i = i+1;
+  }
+  ring(a,b+9.9,c,1.27,0.14,0.99,16,0x963331);
+  drum(a,b+10.89,c,0.07,0.77,0x233449);
+}
+fn island(double a,double c,double r,double b) {
+  ring(a,-4.5,c,r*1.24,r,b+4.5,11,0x70616a);
+  ring(a,b,c,r,0.82*r,0.65,11,0xb68367);
+  ring(a,b+0.65,c,r*0.82,0.0,0.12,11,0x86a640);
+}
+fn scenery() {
+  seed = 91u;
+  int i = 0;
+  while i < 95 {
+    double t = (i as double)*2.4;
+    double r = 55.0+rand()*60.0;
+    ring(cos(t)*r,-5.0,sin(t)*r,10.0+rand()*24.0,rand()*5.0,4.0+rand()*8.0,7,0x505476);
+    i = i+1;
+  }
+  island(-12.0,43.0,7.4,0.2);
+  beacon(-12.0,0.94,43.0);
+  forest();
+  shore();
+}
+fn forest() {
+  int i = 0;
+  while i < 46 {
+    double t = rand()*6.28;
+    double d = 24.0+rand()*31.0;
+    double a = cos(t)*d;
+    double c = sin(t)*d;
+    if a > 19.0 || a < -19.0 || c < -12.0 {
+      double b = rand()*4.0-2.1;
+      island(a,c,6.0,b);
+      int j = 0;
+      while j < 8 {
+        pine(a+rand()*6.0-3.0,b+0.7,c+rand()*5.0-2.5,1.5+rand()*3.6);
+        j = j+1;
+      }
+    }
+    i = i+1;
+  }
+}
+fn shore() {
+  int i = 0;
+  while i < 60 {
+    double t = rand()*(finish()+5.0)-2.5;
+    double sign = if i%2 == 0 { 1.0 } else { -1.0 };
+    double a = bend(t)+sign*(4.6+rand()*2.7);
+    double b = hill(t)-rand()*1.55-0.48;
+    island(a,t,1.35+rand()*1.45,b-0.73);
+    if i%4 < 2 && sign*a > 5.55 && (sign > 0.0 || t < 3.0 || t > 14.0) {
+      pine(a,b,t,1.6+rand()*3.4);
+    }
+    int j = 0;
+    while j < 15 {
+      double u = a+rand()*1.7-0.85;
+      double v = t+rand()*1.7-0.85;
+      double h = 0.14+rand()*0.45;
+      ring(u,b,v,0.12,0.0,h,5,0x769535);
+      if j%3 == 0 { ring(u,b+h*0.65,v,0.105,0.04,0.11,6,if i%3 == 0 { 0xff7643 } else { 0xffcc43 }); }
+      j = j+1;
+    }
+    i = i+1;
+  }
+}
+// Sweep a cross section along the centre line.
+fn strip(double t,double end,double l,double y,double r,double h,int color) {
+  double a = bend(t);
+  double b = bend(end);
+  double u = hill(t);
+  double v = hill(end);
+  point(a+l,u+y,t,color);
+  point(a+r,u+h,t,color);
+  point(b+l,v+y,end,color);
+  point(b+l,v+y,end,color);
+  point(b+r,v+h,end,color);
+  point(a+r,u+h,t,color);
+}
+fn course() {
+  int i = -8;
+  while i < ((finish() as int)+2)*4 {
+    double t = (i as double)*0.25;
+    double e = t+0.25;
+    material = 1;
+    strip(t,e,-W,0.0,W,0.0,0x51ad56);
+    material = 0;
+    double s = -1.0;
+    while s <= 1.0 {
+      double a = s*W;
+      strip(t,e,a,-0.02,a,0.19,0x713a29);
+      strip(t,e,a,0.19,a,0.23,0xffc779);
+      strip(t,e,a,0.23,a+s*0.38,0.23,if i%8 == 0 { 0xdba35f } else { 0xb56839 });
+      strip(t,e,a+s*0.38,0.23,a+s*0.38,-4.0,0x633c37);
+      s = s+2.0;
+    }
+    i = i+1;
+  }
+  double end = -2.0;
+  while end < finish()+3.0 {
+    double dir = if end < 0.0 { -0.32 } else { 0.32 };
+    strip(end,end+dir,-W,0.23,W,0.23,0xc37b47);
+    double b = hill(end);
+    point(-W,b-3.0,end,0x703e31);
+    point(W,b-3.0,end,0x703e31);
+    point(W,b+0.23,end,0x703e31);
+    point(W,b+0.23,end,0x703e31);
+    point(-W,b+0.23,end,0x703e31);
+    point(-W,b-3.0,end,0x703e31);
+    end = end+finish()+4.0;
+  }
+  obstacles();
+}
+fn obstacles() {
+  int i = 0;
+  while i < count() {
+    double a = postX(i);
+    double c = postZ(i);
+    double b = hill(c);
+    double r = radius(i);
+    material = 7;
+    drum(a,b-0.45,c,r,0.95,0x184451);
+    drum(a,b+0.29,c,r+0.012,0.075,0xffc35e);
+    drum(a,b+0.5,c,r,0.11,0xe79649);
+    drum(a,b+0.61,c,r-0.09,0.016,0x214555);
+    drum(a,b+0.63,c,r*0.64,0.012,0xffc05a);
+    drum(a,b+0.65,c,r*0.58,0.012,0x214555);
+    i = i+1;
+  }
+  material = 0;
+  double base = hill(finish());
+  drum(cup(),base+0.004,finish(),0.31,0.002,0xfff4cc);
+  drum(cup(),base+0.007,finish(),0.27,0.002,0x112524);
+  i = 0;
+  while i < 10 {
+    ring(cup(),base+(i as double)*0.29,finish(),0.036,0.036,0.29,10,if i%2 == 0 { 0x263844 } else { 0xffffff });
+    i = i+1;
+  }
+}
+export fn reset(bool advance) : int {
+  if advance && sunk && hole < 2 {
+    total = total+shots;
+    hole = hole+1;
+  } else {
+    hole = 0;
+    total = 0;
+  }
+  shots = 0;
+  x = 0.0;
+  z = 0.0;
+  vx = 0.0;
+  vz = 0.0;
+  power = 0.0;
+  angle = 0.0;
+  rolling = false;
+  sunk = false;
+  cursor = 0;
+  material = 6;
+  scenery();
+  material = 0;
+  course();
+  fixed = cursor;
+  fixed
+}
+
+
+
+
+
+export fn ballX() : double { x }
+export fn ballY() : double { hill(z)+R }
+export fn ballZ() : double { z }
+export fn targetX() : double { cup()-x }
+export fn targetZ() : double { finish()-z }
+fn cloth(double t,double v) {
+  point(cup()+t*1.23,hill(finish())+2.87-v*0.81+0.06*t*sin(7.0*t-clock*4.0),
+        finish()+0.18*t*sin(9.0*t-clock*4.0),0xff3823);
+}
+export fn frame() : int {
+  cursor = fixed;
+  material = 4;
+  int i = 0;
+  while i < 16 {
+    double a = (i as double)/16.0;
+    double b = a+0.0625;
+    cloth(a,0.0);
+    cloth(b,0.0);
+    cloth(a,1.0);
+    cloth(b,0.0);
+    cloth(a,1.0);
+    cloth(b,1.0);
+    i = i+1;
+  }
+  // A flock glides over the bay.
+  material = 0;
+  int bird = 0;
+  while bird < 7 {
+    double k = bird as double;
+    double bx = 7.0 + k*0.93 + 4.0*sin(clock*0.14);
+    double by = 6.0 + sin(k*1.3) + 0.4*cos(clock*0.41+k);
+    double w = 36.0+2.0*cos(k);
+    double wing = 0.19*sin(clock*3.4+k);
+    double side = -1.0;
+    while side < 2.0 {
+      point(bx,by,w,0x283242);
+      point(bx+side*0.29,by+0.14+wing*0.6,w,0x283242);
+      point(bx+side*0.58,by+wing,w,0x283242);
+      side = side+2.0;
+    }
+    bird = bird+1;
+  }
+  if !sunk {
+    material = 2;
+    i = -12;
+    while i < 12 {
+      double t = (i as double)*PI/24.0;
+      double e = t+PI/24.0;
+      ring(x,ballY()+R*sin(t),z,R*cos(t),R*cos(e),R*(sin(e)-sin(t)),48,0xffffff);
+      i = i+1;
+    }
+    if !rolling {
+      material = 3;
+      i = 0;
+      while i < 14 {
+        double d = 0.38+(i as double)*0.28;
+        double u = x+d*sin(angle);
+        double v = z+d*cos(angle);
+        if f64.abs(u-bend(v)) > W || v < -2.0 || v > finish()+2.0 { break; }
+        int j = 0;
+        while j < count() {
+          if length(u-postX(j),v-postZ(j)) < radius(j) { break; }
+          j = j+1;
+        }
+        if j < count() { break; }
+        ring(u,hill(v)+0.025,v,0.048,0.0,0.0,12,if d < power*4.1 { 0xffd147 } else { 0xffffff });
+        i = i+1;
+      }
+    }
+  }
+  material = 0;
+  cursor-fixed
+}
+
+
+
+
+test "a weak tap and a shot in flight" {
+  assert(reset(false) > 0);
+  aim(0.0,0.01);
+  shoot();
+  assert(strokes() == 0);
+  aim(0.0,0.6);
+  shoot();
+  aim(0.3,1.0);
+  shoot();
+  assert(strokes() == 1 && status() == 1);
+  tick(0.1);
+  assert(ballZ() > 0.6);
+}
+
+test "the rail reflects an outgoing ball and absorbs energy" {
+  x = W-R-0.001;
+  z = 0.0;
+  vx = 4.0;
+  step(0.005);
+  assert(x <= W-R && vx < 0.0 && vx > -4.0);
+}
+
+test "a complete round, including a downhill bank and a short return putt" {
+  assert(reset(false) > 0);
+  int i = 0;
+  while i < 4 {
+    if i == 0 { aim(0.14,0.74); }
+    if i == 1 { aim(-0.3,0.97); }
+    if i == 2 { aim(-0.26,0.92); }
+    if i == 3 { aim(-1.86766,0.18818); }
+    shoot();
+    int j = 0;
+    while rolling && j < 150 {
+      tick(0.1);
+      j = j+1;
+    }
+    assert(!rolling && score() == i+1);
+    if i == 2 { assert(!sunk && distance() < 1.3); }
+    else {
+      assert(sunk);
+      assert(reset(true) > 0);
+    }
+    i = i+1;
+  }
+  assert(number() == 1 && score() == 0 && !sunk);
+}

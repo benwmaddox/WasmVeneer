@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cape Pines · Mini Golf</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#122e37;color:white;font:600 15px system-ui;user-select:none}
+canvas{outline:none;width:100%;height:100dvh;display:block;touch-action:none;cursor:grab}
+canvas:active{cursor:grabbing}
+header,aside,footer,section{position:fixed;display:flex;align-items:center;gap:18px}
+header,aside{top:24px;background:#09232ee8;border:1px solid #ffffff40;border-radius:18px;padding:13px 21px;height:82px;box-shadow:0 5px 22px #13223926}
+header{left:3%}aside{right:3%}b{display:block;font-size:23px;letter-spacing:-.7px}
+small{font-size:10px;letter-spacing:2px;text-transform:uppercase;color:#ffda80;font-weight:800}
+i{width:1px;height:36px;background:#ffffff40}button{cursor:pointer;border:none;color:inherit;background:transparent;font:inherit;padding:8px}
+button:hover{color:#ffda80}aside{text-align:center}aside button{font-size:26px;padding:0}
+footer{bottom:0;width:100%;flex-direction:column;gap:10px;padding:60px 0 4vh;background:linear-gradient(transparent,#031c28bd);pointer-events:none;text-shadow:0 1px 4px #152525}
+#bar{width:min(320px,70vw);height:10px;background:#0b2635b3;outline:2px solid #ffffffa1;border-radius:8px;overflow:hidden}
+#fill{height:100%;background:#ffce57;transform-origin:left;transform:scaleX(0)}
+section{inset:0;background:#08252b99;justify-content:center;flex-direction:column;backdrop-filter:blur(6px)}
+[hidden]{display:none}h1{font-size:clamp(36px,6vw,72px);margin:0;letter-spacing:-2px}
+section button{color:#112d31;background:#ffda80;border-radius:40px;padding:14px 32px}section button:hover{color:#112d31;background:white}
+@media(max-width:700px){header,aside{top:12px;gap:9px;padding:10px;height:64px;border-radius:12px}b{font-size:17px}small{font-size:9px;letter-spacing:1px}svg,aside i,#yardage{display:none}footer{font-size:13px}}
+</style>
+<canvas aria-label="Cape Pines mini golf. Drag down to putt. Arrow keys aim and hold space for power." tabindex="0"></canvas>
+<header>
+<svg width="46" height="48" viewBox="0 0 46 48" fill="#ffda80" aria-hidden="true"><path d="M15 1 5 18h5L1 32h12v7h4v-7h11l-8-14h5zM32 9l-7 12 8 13h11l-7-12h4zM2 44q20-12 43-4Q20 37 2 47"/></svg>
+<div><small>Cape Pines</small><b id="name"></b></div><i></i>
+<div><small id="hole"></small><b id="par"></b></div>
+</header>
+<aside><div id="yardage"><small>To pin</small><b id="distance"></b></div><i></i><div><small>Strokes</small><b id="shots"></b></div><i></i><button id="reset" aria-label="Restart round" title="Restart round">↻</button></aside>
+<footer><div id="hint"></div><div id="bar"><div id="fill"></div></div></footer>
+<section hidden><small id="result"></small><h1></h1><div id="summary"></div><button id="next"></button></section>
+<script type="module">
+const $=s=>document.querySelector(s), canvas=$('canvas'), gl=canvas.getContext('webgl2',{antialias:true})
+if(!gl){$('#hint').textContent='This game needs WebGL 2. Enable hardware acceleration and reload.';throw Error('WebGL 2 unavailable')}
+const {instance:{exports:g}}=await WebAssembly.instantiateStreaming(fetch('golf.wasm'))
+const program=gl.createProgram()
+for(const [type,path] of [[gl.VERTEX_SHADER,'scene.vert'],[gl.FRAGMENT_SHADER,'scene.frag']]){
+  const shader=gl.createShader(type)
+  gl.shaderSource(shader,await (await fetch(path)).text())
+  gl.compileShader(shader)
+  if(!gl.getShaderParameter(shader,gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(shader))
+  gl.attachShader(program,shader)
+}
+gl.linkProgram(program)
+if(!gl.getProgramParameter(program,gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program))
+gl.useProgram(program)
+const locations=new Map()
+function uniform(name){
+  if(!locations.has(name))locations.set(name,gl.getUniformLocation(program,name))
+  return locations.get(name)
+}
+gl.enable(gl.DEPTH_TEST)
+gl.depthFunc(gl.LEQUAL)
+const buffer=gl.createBuffer(), map=gl.createTexture(), shadow=gl.createFramebuffer()
+gl.bindBuffer(gl.ARRAY_BUFFER,buffer)
+gl.bufferData(gl.ARRAY_BUFFER,g.memory.buffer.byteLength,gl.DYNAMIC_DRAW)
+gl.vertexAttribPointer(0,3,gl.FLOAT,false,16,0)
+gl.vertexAttribPointer(1,4,gl.UNSIGNED_BYTE,true,16,12)
+gl.enableVertexAttribArray(0)
+gl.enableVertexAttribArray(1)
+gl.bindTexture(gl.TEXTURE_2D,map)
+gl.texStorage2D(gl.TEXTURE_2D,1,gl.DEPTH_COMPONENT24,2048,2048)
+gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_COMPARE_MODE,gl.COMPARE_REF_TO_TEXTURE)
+gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR)
+gl.bindFramebuffer(gl.FRAMEBUFFER,shadow)
+gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.TEXTURE_2D,map,0)
+const draw=(pass,size)=>{
+  gl.uniform1i(uniform('pass'),pass)
+  gl.drawArrays(gl.TRIANGLES,0,size/16)
+}
+let fixed, yaw, camera, drag, charge, last=0, was=0
+function begin(advance){
+  canvas.focus()
+  fixed=g.reset(advance)
+  camera=yaw=was=0
+  drag=charge=null
+  $('section').hidden=true
+  $('#name').textContent=['Beacon Bay','Pine Ridge','Twin Peaks'][g.number()-1]
+  $('#hole').textContent='Hole 0'+g.number()+' / 03'
+  $('#par').textContent='Par '+(g.number()+2)
+  gl.bufferSubData(gl.ARRAY_BUFFER,0,new Uint8Array(g.memory.buffer,0,fixed))
+  gl.bindFramebuffer(gl.FRAMEBUFFER,shadow)
+  gl.bindTexture(gl.TEXTURE_2D,null)
+  gl.viewport(0,0,2048,2048)
+  gl.clear(gl.DEPTH_BUFFER_BIT)
+  draw(0,fixed)
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null)
+  gl.bindTexture(gl.TEXTURE_2D,map)
+}
+$('#reset').onclick=()=>begin(false)
+$('#next').onclick=()=>begin(true)
+canvas.onpointerdown=e=>{
+  if(g.status()||drag||charge||e.button) return
+  canvas.focus()
+  canvas.setPointerCapture(e.pointerId)
+  drag={x:e.clientX,y:e.clientY,yaw,id:e.pointerId}
+}
+canvas.onpointermove=e=>{
+  if(drag?.id!==e.pointerId)return
+  yaw=drag.yaw+(drag.x-e.clientX)*3.5/innerWidth
+  g.aim(yaw,(e.clientY-drag.y)/Math.min(210,innerHeight*.21))
+}
+canvas.onpointerup=e=>{if(drag?.id===e.pointerId){drag=null;g.shoot()}}
+canvas.onpointercancel=window.onblur=()=>{drag=charge=null;g.aim(yaw,0)}
+window.onkeydown=e=>{
+  if(g.status()||drag||e.target.tagName==='BUTTON')return
+  if(e.code==='Space'){e.preventDefault();charge??=performance.now()}
+  if(e.key.startsWith('Arrow'))yaw+=({ArrowLeft:-1,ArrowRight:1}[e.key]||0)*(e.shiftKey?.005:.035)
+}
+window.onkeyup=e=>{if(e.code==='Space'&&charge){charge=null;g.shoot()}}
+function label(id,value){
+  const el=$(id)
+  if(el.textContent!==String(value))el.textContent=value
+}
+function render(now){
+  const dt=(now-last)/1000
+  g.tick(dt)
+  last=now
+  const state=g.status(), n=g.number()
+  if(was===1&&!state)yaw=Math.atan2(g.targetX(),g.targetZ())
+  if(!state)g.aim(yaw,charge?(now-charge)/1300:g.strength())
+  if(state===2&&was!==2){
+    $('#result').textContent='Hole 0'+n+' complete'
+    $('h1').textContent=n===3?'Round complete':g.strokes()===1?'Hole in one!':({0:'Par',1:'Bogey','-1':'Birdie','-2':'Eagle'})[g.strokes()-n-2]||'Holed out'
+    $('#summary').textContent=g.strokes()+' this hole  ·  '+g.score()+' total  ·  Par '+[3,7,12][n-1]
+    $('#next').textContent=n===3?'Play again':'Next hole  →'
+    $('section').hidden=false
+  }
+  was=state
+  label('#distance',g.distance().toFixed(1)+' m')
+  label('#shots',g.strokes())
+  label('#hint',state?'':drag||charge?'Power  '+Math.round(g.strength()*100)+'%':'Drag sideways to aim  ·  Pull down and release')
+  $('#fill').style.transform='scaleX('+g.strength()+')'
+  const ratio=Math.min(devicePixelRatio,2), w=Math.round(innerWidth*ratio), h=Math.round(innerHeight*ratio)
+  if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}
+  gl.viewport(0,0,w,h)
+  const zoom=Math.max(.56,Math.min(.85,.418*h/w))
+  gl.uniform2f(uniform('scale'),zoom*w/h,zoom)
+  const delta=yaw-camera
+  camera+=Math.atan2(Math.sin(delta),Math.cos(delta))*(drag||state?1:1-Math.exp(-dt*10))
+  gl.uniform2f(uniform('heading'),Math.sin(camera),Math.cos(camera))
+  gl.uniform3f(uniform('ball'),g.ballX(),g.ballY(),g.ballZ())
+  gl.uniform1f(uniform('time'),now/1000)
+  const bytes=g.frame()
+  gl.bufferSubData(gl.ARRAY_BUFFER,fixed,new Uint8Array(g.memory.buffer,fixed,bytes))
+  gl.clear(gl.DEPTH_BUFFER_BIT)
+  draw(1,48)
+  draw(2,fixed+bytes)
+  requestAnimationFrame(render)
+}
+begin(false)
+requestAnimationFrame(render)
+</script>
+</html>
