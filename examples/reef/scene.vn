@@ -1,0 +1,86 @@
+// Camera-relative culling and consecutive batches of identical models.
+fn place(int kind,double a,double b,double c,double size,double dir,double up,double seed,double tint) {
+  int n = i32.load(COUNTS+kind*4);
+  if n >= 256 { return; }
+  int p = POSES+(kind*256+n)*Pose.size;
+  Pose[p].x = a as float;
+  Pose[p].y = b as float;
+  Pose[p].z = c as float;
+  Pose[p].scale = size as float;
+  Pose[p].yaw = dir as float;
+  Pose[p].pitch = up as float;
+  Pose[p].phase = seed as float;
+  Pose[p].tint = tint as float;
+  i32.store(COUNTS+kind*4,n+1);
+}
+global mut double viewWidth = 1.0;
+global mut double reach = 20.0;
+fn visible(double a,double c,double radius,double range) : bool {
+  double u = a-px;
+  double v = c-pz;
+  double along = u*fx+v*fz;
+  double across = f64.abs(u*fz-v*fx);
+  u*u+v*v < range*range && (along+3.4)*viewWidth+radius > across
+}
+fn shoal(int species,double a,double b,double c,double r,int n,double size,double rate) {
+  int j = 0;
+  while j < n {
+    double k = j as double;
+    double t = time*rate+k*0.135+a;
+    double u = a+r*math_cos(t)+math_sin(k*7.6)*1.5;
+    double v = c+r*math_sin(t)+math_cos(k*4.9)*1.8;
+    if visible(u,v,size,f64.min(24.0,reach+size*5.0)) {
+      double h = f64.max(bed(u,v)+1.25,b+math_cos(k*2.4+time*0.47)*0.87);
+      place(species,u,h,v,size*(0.93+0.16*math_cos(k*3.1)),-t,0.13*math_sin(time+k),k,0.92+0.1*math_sin(k));
+    }
+    j = j+1;
+  }
+}
+export fn scene(double range,double aspect) {
+  viewWidth = aspect*0.65+f64.abs(math_sin(pitch))*0.55;
+  reach = range;
+  int i = 0;
+  while i < 22 { i32.store(COUNTS+i*4,0); i = i+1; }
+  place(19,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0);
+  place(21,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0);
+  i = 0;
+  while i < colonies {
+    int p = GARDEN+i*Colony.size;
+    double a = Colony[p].x;
+    double c = Colony[p].z;
+    double size = Colony[p].scale;
+    int k = Colony[p].kind;
+    double d = (a-px)*(a-px)+(c-pz)*(c-pz);
+    bool sparse = range < 16.0 && k != 14 && d > 49.0 && i%3 != 0;
+    if range > 80.0 || (!sparse && visible(a,c,size*0.78,range+size)) {
+      double phase = (i as double)*1.73;
+      place(k,a,Colony[p].y,c,size,phase,0.0,phase,0.9+0.14*math_sin(phase));
+    }
+    i = i+1;
+  }
+  // The player turns broadside to rest when there is no input.
+  double rest = math_clamp(idle*0.7,0.0,1.0);
+  place(0,px,py+0.055*math_sin(time*2.0),pz,1.15,yaw+rest*1.18+0.12*math_sin(time*2.0)*(1.0-rest),pitch*(1.0-rest),0.0,1.0);
+  shoal(1,-2.0,3.3,8.0,3.0,9,0.81,0.29);
+  shoal(2,3.0,3.5,6.0,2.3,7,0.65,0.31);
+  shoal(3,1.0,5.7,8.0,4.5,1,2.85,0.18);
+  shoal(4,-4.0,8.3,13.0,6.0,1,5.0,0.13);
+  shoal(6,1.0,5.0,13.0,5.0,29,0.47,0.24);
+  i = 0;
+  while i < 16 {
+    double t = (i as double)*2.4;
+    double r = 14.0+((i%3) as double)*6.0;
+    double a = r*math_sin(t);
+    double c = r*math_cos(t);
+    if visible(a,c,9.0,30.0) {
+      if i%4 == 0 { shoal(3,a,6.0,c,4.0,2,2.6,0.15); }
+      else if i%4 == 1 { shoal(4,a,8.5,c,5.0,1,4.6,0.18); }
+      else { shoal(1+i%2,a,4.0,c,4.0,10,0.87,0.26); }
+      shoal(6,a,6.5,c,6.0,17,0.49,0.32);
+    }
+    i = i+1;
+  }
+  if mode == 1 { place(20,targetX(),targetY(),targetZ(),0.44,0.0,0.0,0.0,1.0); }
+  if mode == 2 { place(5,sharkX,sharkY,sharkZ,4.4,0.0,0.0,0.0,1.0); }
+  else { shoal(5,18.0,6.0,-11.0,10.0,1,4.3,0.16); }
+}

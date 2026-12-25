@@ -1,0 +1,335 @@
+// Twelve reusable habitat meshes. Keep all variation in model space so the
+// renderer can instance a single copy of each species throughout the reef.
+fn reefAzimuth(int i, int n) : double {
+  2.0 * MATH_PI * (i as double) / (n as double)
+}
+
+// Segmented branches with tapered ends and a gradient along the growth axis.
+fn reefStem(double x, double y, double z, double u, double v, double w,
+            double base, double tip, int dark, int light, int sides) {
+  int i = 0;
+  double a = 1.0;
+  double b = 0.0;
+  while i < sides {
+    i = i+1;
+    double angle = reefAzimuth(i,sides);
+    double c = math_cos(angle);
+    double d = math_sin(angle);
+    vert(x+a*base,y,z+b*base,dark);
+    vert(x+c*base,y,z+d*base,dark);
+    vert(u+a*tip,v,w+b*tip,light);
+    if tip > 0.0 {
+      vert(x+c*base,y,z+d*base,dark);
+      vert(u+c*tip,v,w+d*tip,light);
+      vert(u+a*tip,v,w+b*tip,light);
+    }
+    a = c;
+    b = d;
+  }
+}
+
+fn reefAntlers(bool mint) {
+  int root = if mint { 0x126e79 } else { 0x8b2546 };
+  int body = if mint { 0x42d8ba } else { 0xff4744 };
+  int endColor = if mint { 0xdaffc0 } else { 0xffcb8c };
+  reefStem(0.0,-0.08,0.0,0.0,0.18,0.0,0.16,0.075,root,body,8);
+  int i = 0;
+  while i < 7 {
+    double a = reefAzimuth(i,7);
+    double x = 0.216*math_cos(a);
+    double z = 0.216*math_sin(a);
+    double y = 0.26+0.09*math_sin(4.0*a);
+    reefStem(0.0,0.05,0.0,x,y,z,0.075,0.048,root,body,6);
+    int j = 0;
+    while j < 3 {
+      double dir = a+((j as double)-1.0)*1.28;
+      double u = x+0.178*math_cos(dir);
+      double v = y+0.17+0.082*math_cos(7.7*dir);
+      double w = z+0.178*math_sin(dir);
+      reefStem(x,y-0.03,z,u,v,w,0.045,0.029,body,body,5);
+      int k = 0;
+      while k < 2 {
+        double t = dir+1.3-2.6*(k as double);
+        double h = v+0.106+0.063*math_sin(t*6.1);
+        double p = u+0.066*math_cos(t);
+        double q = w+0.066*math_sin(t);
+        reefStem(u,v-0.027,w,p,h,q,0.028,0.016,body,endColor,5);
+        reefStem(p,h,q,p,h+0.021,q,0.016,0.0,endColor,endColor,5);
+        k = k+1;
+      }
+      j = j+1;
+    }
+    i = i+1;
+  }
+}
+
+// Warped layers on a shared polar grid. Consecutive layers use the same
+// angles so curled margins, ridges and the hollow sponge interiors line up.
+fn reefLayerPoint(double x, double y, double z, double r, double t, int color, int style) {
+  double h = y;
+  double size = r;
+  if style == 1 {
+    size = r*(1.0+0.097*math_sin(t*7.0+z*14.0)+0.075*math_sin(t*3.0));
+    h = y+r*(0.055*math_cos(t*9.0)+0.068*math_sin(t*4.0));
+  } else if style == 2 {
+    size = r*(1.0+0.12*math_sin(5.0*t+y*9.0)+0.05*math_cos(3.0*t));
+    h = y+r*0.082*math_sin(t*4.0);
+  } else if style == 3 {
+    double groove = math_cos(11.0*t+2.1*math_sin(2.0*t+y*26.0)+1.36*math_cos(7.0*t-y*19.0));
+    size = r*(1.0+0.055*groove);
+    h = y+0.048*r*groove;
+    if groove < -0.3 { color = 0x47723d; }
+    else if groove < 0.22 { color = 0x94b442; }
+  } else if style == 7 {
+    size = r*(1.0+0.143*math_cos(t*5.0+x*24.0)+0.08*math_sin(t*3.0));
+    h = y+r*0.14*math_sin(t*3.0);
+  } else if style == 10 {
+    double wave = math_sin(t*8.0);
+    h = y+r*0.26*wave;
+    size = r*(1.0+0.1*wave);
+  } else if style == 11 {
+    size = r*(1.0+0.05*math_cos(10.0*t+0.57*math_sin(y*5.0)));
+    h = y+r*0.14*math_sin(t*3.0);
+  }
+  double stretch = if style == 10 { 0.54 } else { 1.0 };
+  vert(x+size*math_cos(t),h,z+size*math_sin(t)*stretch,color);
+}
+
+fn reefLayer(double x, double z, double low, double high, double r, double s,
+             int a, int b, int n, int style) {
+  int i = 0;
+  while i < n {
+    double t = reefAzimuth(i,n);
+    double u = reefAzimuth(i+1,n);
+    reefLayerPoint(x,low,z,r,t,a,style);
+    reefLayerPoint(x,low,z,r,u,a,style);
+    reefLayerPoint(x,high,z,s,t,b,style);
+    if s > 0.0 {
+      reefLayerPoint(x,low,z,r,u,a,style);
+      reefLayerPoint(x,high,z,s,u,b,style);
+      reefLayerPoint(x,high,z,s,t,b,style);
+    }
+    i = i+1;
+  }
+}
+
+fn reefTables() {
+  reefStem(0.0,-0.11,0.0,0.0,0.58,0.0,0.16,0.058,0x873a34,0xff8642,8);
+  int i = 0;
+  while i < 6 {
+    double a = (i as double)*2.4;
+    double x = 0.22*math_cos(a);
+    double z = 0.22*math_sin(a);
+    double y = 0.14+0.085*(i as double);
+    double r = 0.31-0.019*(i as double);
+    reefLayer(x,z,y-0.12,y,r*0.13,r,0x843437,0xfd7350,20,1);
+    reefLayer(x,z,y,y+0.026,r,r*0.98,0xff8662,0xffedab,20,1);
+    reefLayer(x,z,y+0.026,y+0.007,r*0.98,r*0.86,0xffedab,0xff9d39,20,1);
+    reefLayer(x,z,y+0.007,y-0.022,r*0.86,r*0.64,0xff9d39,0xd1542f,20,1);
+    reefLayer(x,z,y-0.022,y-0.044,r*0.64,0.0,0xd1542f,0xb7412c,20,1);
+    i = i+1;
+  }
+}
+
+fn reefTubes() {
+  int i = 0;
+  while i < 8 {
+    double a = (i as double)*2.4;
+    double d = 0.13*f64.sqrt(i as double);
+    double x = d*math_cos(a);
+    double z = d*math_sin(a);
+    double h = 0.49+0.22*math_cos(3.17*a)-0.29*d;
+    double r = 0.089+0.04*math_sin(5.4*a);
+    reefLayer(x,z,-0.05,h*0.67,r*0.89,r,0x361357,0x883bcd,12,2);
+    reefLayer(x,z,h*0.67,h,r,r*1.095,0x883bcd,0xf18df8,12,2);
+    reefLayer(x,z,h,h+0.015,r*1.095,r*0.87,0xf18df8,0xffd477,12,2);
+    reefLayer(x,z,h+0.015,h-0.017,r*0.87,r*0.76,0xffd477,0xbf4a53,12,2);
+    reefLayer(x,z,h-0.017,h*0.72,r*0.76,r*0.67,0xbf4a53,0x231344,12,2);
+    reefLayer(x,z,h*0.72,h*0.64,r*0.67,0.0,0x231344,0x160d2b,12,2);
+    i = i+1;
+  }
+}
+
+fn reefBrain() {
+  int i = 0;
+  while i < 13 {
+    double t = (i as double)*0.147-0.34;
+    double u = t+0.147;
+    double a = 0.086+0.45*math_sin(t);
+    double b = 0.086+0.45*math_sin(u);
+    double r = 0.47*math_cos(t);
+    double s = if i == 12 { 0.0 } else { 0.47*math_cos(u) };
+    reefLayer(0.0,0.0,a,b,r,s,0xe4da62,0xe4da62,46,3);
+    i = i+1;
+  }
+}
+
+// Tapered, twisting ribbons with different pigments at root, midrib and tip.
+fn reefLeaf(double x, double y, double z, double angle, double h, double reach,
+            double width, double t, double side, int species) {
+  double s = math_sin(t*MATH_PI);
+  double turn = angle+0.75*math_sin(t*5.0+x*14.0);
+  double r = width*side*(0.24*(1.0-t)+s);
+  double d = reach*t+0.14*h*s*math_cos(t*4.0+angle);
+  double rise = h*t;
+  int color = 0x09674f;
+  if species == 5 {
+    color = if t < 0.24 { 0x545923 } else if side < 0.0 { 0xaf9921 } else { 0xd6c735 };
+    rise = h*(t+0.31*math_sin(t*MATH_PI));
+    d = d+0.016*math_sin(t*23.0);
+  } else if species == 9 {
+    color = if t < 0.2 { 0x702b82 } else if t > 0.78 { 0xffd8f3 } else { 0xe762ce };
+    r = width*side*(0.79+0.22*math_cos(t*7.0));
+    if t > 0.99 { r = 0.0; }
+  } else {
+    color = if t < 0.23 { 0x075642 } else if t > 0.78 { 0x91dd49 } else if side < 0.0 { 0x06946b } else { 0x3db952 };
+  }
+  vert(x+d*math_cos(angle)-r*math_sin(turn),y+rise,z+d*math_sin(angle)+r*math_cos(turn),color);
+}
+
+fn reefLeaves(int species) {
+  int clusters = if species == 5 { 3 } else { 1 };
+  int n = if species == 5 { 15 } else if species == 9 { 65 } else { 46 };
+  int k = 0;
+  while k < clusters {
+    double t = reefAzimuth(k,clusters);
+    double u = if clusters > 1 { 0.18*math_cos(t) } else { 0.0 };
+    double w = if clusters > 1 { 0.18*math_sin(t) } else { 0.0 };
+    double stalk = 1.63-0.19*(k as double);
+    if species == 5 {
+      reefStem(u,-0.09,w,u+0.18,stalk,w,0.028,0.009,0x4b5927,0xc7ce4c,6);
+    }
+    int i = 0;
+    while i < n {
+      double a = (i as double)*2.39996+t;
+      double f = (i as double)/(n as double);
+      double d = 0.31*f64.sqrt(f);
+      double x = u+d*math_cos(a);
+      double y = -0.038;
+      double z = w+d*math_sin(a);
+      double h = 0.63-0.24*f+0.16*math_sin(a*3.7);
+      double reach = 0.076+0.12*f;
+      double width = 0.027;
+      if species == 5 {
+        x = u+0.18*f;
+        y = f*stalk;
+        z = w;
+        h = 0.29+0.13*math_cos(5.0*a);
+        reach = 0.3-0.1*f;
+        width = 0.069;
+      }
+      if species == 9 {
+        h = 0.42-0.23*f+0.054*math_cos(3.2*a);
+        width = 0.024;
+      }
+      int j = 0;
+      while j < 8 {
+        double p = (j as double)*0.125;
+        double q = p+0.125;
+        reefLeaf(x,y,z,a,h,reach,width,p,-1.0,species);
+        reefLeaf(x,y,z,a,h,reach,width,p,1.0,species);
+        reefLeaf(x,y,z,a,h,reach,width,q,-1.0,species);
+        if j < 7 {
+          reefLeaf(x,y,z,a,h,reach,width,p,1.0,species);
+          reefLeaf(x,y,z,a,h,reach,width,q,-1.0,species);
+          reefLeaf(x,y,z,a,h,reach,width,q,1.0,species);
+        }
+        j = j+1;
+      }
+      i = i+1;
+    }
+    k = k+1;
+  }
+}
+
+fn reefFanPoint(double angle, double t, double side, int rgb) {
+  double r = t*(0.91+0.071*math_cos(10.0*angle));
+  double x = r*math_sin(angle)*0.67;
+  double y = 0.094+r*math_cos(angle);
+  vert(x+side*math_cos(angle),y-side*math_sin(angle),0.14*math_sin(x*8.0)*t,rgb);
+}
+
+fn reefFan() {
+  reefStem(0.0,-0.074,0.0,0.0,0.15,0.0,0.084,0.047,0x5e1736,0xf33c54,8);
+  int i = 0;
+  while i < 25 {
+    double a = (i as double)*0.092-1.104;
+    int j = 0;
+    while j < 12 {
+      double t = (j as double)/12.0;
+      double u = ((j+1) as double)/12.0;
+      double r = 0.017-0.011*t;
+      int tint = if j < 4 { 0x991b45 } else if j < 9 { 0xe42f51 } else { 0xff7757 };
+      reefFanPoint(a,t,-r,tint);
+      reefFanPoint(a,t,r,tint);
+      reefFanPoint(a,u,-r,tint);
+      if j > 0 {
+        reefFanPoint(a,t,r,tint);
+        reefFanPoint(a,u,r,tint);
+        reefFanPoint(a,u,-r,tint);
+      }
+      if j > 1 && i < 24 {
+        double v = if (i+j)%2 == 0 { u } else { t-0.04 };
+        reefFanPoint(a,t-0.006,0.0,tint);
+        reefFanPoint(a,t+0.006,0.0,tint);
+        reefFanPoint(a+0.092,v-0.006,0.0,tint);
+        reefFanPoint(a,t+0.006,0.0,tint);
+        reefFanPoint(a+0.092,v-0.006,0.0,tint);
+        reefFanPoint(a+0.092,v+0.006,0.0,tint);
+      }
+      j = j+1;
+    }
+    i = i+1;
+  }
+}
+
+fn reefRocks() {
+  int i = 0;
+  while i < 7 {
+    double a = 2.4*(i as double);
+    double d = if i == 0 { 0.0 } else { 0.367 };
+    double x = d*math_cos(a);
+    double z = d*math_sin(a);
+    double r = if i == 0 { 0.35 } else { 0.163+0.053*math_sin(3.0*a) };
+    double h = r*(1.0+0.21*math_cos(6.0*a));
+    reefLayer(x,z,-0.11,h*0.48,r,r*0.94,0x25333d,0x50656b,8,7);
+    reefLayer(x,z,h*0.48,h*0.92,r*0.94,r*0.62,0x50656b,0x80918a,8,7);
+    reefLayer(x,z,h*0.92,h,r*0.62,0.0,0x80918a,0xa5ac92,8,7);
+    i = i+1;
+  }
+}
+
+fn reefClam() {
+  reefLayer(0.0,0.0,-0.08,0.16,0.15,0.4,0x615070,0xac7395,48,10);
+  reefLayer(0.0,0.0,0.16,0.305,0.4,0.49,0xac7395,0xffd9c4,48,10);
+  reefLayer(0.0,0.0,0.305,0.33,0.49,0.465,0xffd9c4,0xffecbc,48,10);
+  reefLayer(0.0,0.0,0.33,0.352,0.465,0.448,0x12298a,0x364cd0,48,10);
+  reefLayer(0.0,0.0,0.352,0.35,0.448,0.418,0x364cd0,0x20f0ea,48,10);
+  reefLayer(0.0,0.0,0.35,0.323,0.418,0.36,0x20f0ea,0x0786cc,48,10);
+  reefLayer(0.0,0.0,0.323,0.282,0.36,0.28,0x0786cc,0x143c78,48,10);
+  reefLayer(0.0,0.0,0.282,0.22,0.28,0.21,0x143c78,0x3bd7db,48,10);
+  reefLayer(0.0,0.0,0.22,0.16,0.21,0.0,0x3bd7db,0x092b4d,48,10);
+}
+
+fn reefBarrel() {
+  reefLayer(0.0,0.0,-0.06,0.145,0.316,0.41,0x682022,0xb74316,40,11);
+  reefLayer(0.0,0.0,0.145,0.42,0.41,0.45,0xb74316,0xf97021,40,11);
+  reefLayer(0.0,0.0,0.42,0.66,0.45,0.374,0xf97021,0xc64b17,40,11);
+  reefLayer(0.0,0.0,0.66,0.81,0.374,0.355,0xc64b17,0xffb533,40,11);
+  reefLayer(0.0,0.0,0.81,0.84,0.355,0.317,0xffb533,0xffe397,40,11);
+  reefLayer(0.0,0.0,0.84,0.776,0.317,0.282,0xffe397,0xdb652b,40,11);
+  reefLayer(0.0,0.0,0.776,0.55,0.282,0.3,0xdb652b,0x7f2427,40,11);
+  reefLayer(0.0,0.0,0.55,0.13,0.3,0.0,0x7f2427,0x37172a,40,11);
+}
+
+fn habitat(int kind) {
+  if kind == 0 || kind == 8 { reefAntlers(kind == 8); }
+  else if kind == 1 { reefTables(); }
+  else if kind == 2 { reefTubes(); }
+  else if kind == 3 { reefBrain(); }
+  else if kind == 4 || kind == 5 || kind == 9 { reefLeaves(kind); }
+  else if kind == 6 { reefFan(); }
+  else if kind == 7 { reefRocks(); }
+  else if kind == 10 { reefClam(); }
+  else if kind == 11 { reefBarrel(); }
+}

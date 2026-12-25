@@ -1,0 +1,219 @@
+use "std/math";
+use "std/vector";
+use "std/buffer";
+export memory 96;
+record Vertex { float x; float y; float z; int color; }
+record Pose { float x; float y; float z; float scale; float yaw; float pitch; float phase; float tint; }
+record Colony { double x; double y; double z; double scale; int kind; }
+layout {
+  COUNTS: 24 * 4;
+  POSES: 24 * 256 * Pose.size;
+  GARDEN: 2200 * Colony.size;
+  MODEL: 350000 * Vertex.size;
+}
+type Vertices = Buffer(Vertex.size, 350000);
+global mut int vertices = 0;
+fn vert(double a,double b,double c,int rgb) {
+  Vertices model = MODEL;
+  int p = model.at(vertices);
+  Vertex[p].x = a as float;
+  Vertex[p].y = b as float;
+  Vertex[p].z = c as float;
+  Vertex[p].color = rgb;
+  vertices = vertices+1;
+}
+global mut uint rngState = 1u;
+fn randomUnit() : double {
+  rngState = rngState*1664525u+1013904223u;
+  (rngState as double)/4294967296.0
+}
+fn mound(double a,double b,double r) : double {
+  double q = f64.max(0.0,1.0-(a*a+b*b)/(r*r));
+  q*q
+}
+fn bed(double a,double c) : double {
+  double r = a*a+c*c;
+  double rim = math_clamp((r-900.0)/950.0,0.0,1.0);
+  0.42*math_sin(a*0.48+c*0.19)+0.29*math_cos(c*0.6-a*0.26)
+  + 0.26*math_sin(a*0.94-c*0.74) + 9.0*rim*rim
+  + 3.8*mound(a+8.0,c-7.0,7.0)+2.7*mound(a-7.0,c-4.0,6.0)
+  + 5.5*mound(a-13.0,c-18.0,10.0)+6.0*mound(a+15.0,c+12.0,11.0)
+  + 4.0*mound(a-19.0,c+14.0,9.0)+3.0*mound(a+4.0,c-23.0,7.0)
+}
+fn sand(double a,double c) { vert(a,bed(a,c),c,0xfbe4ba); }
+fn seabed() {
+  int i = -64;
+  while i < 64 {
+    int j = -64;
+    while j < 64 {
+      double a = (i as double)*0.75;
+      double c = (j as double)*0.75;
+      sand(a,c); sand(a+0.75,c); sand(a,c+0.75);
+      sand(a,c+0.75); sand(a+0.75,c); sand(a+0.75,c+0.75);
+      j = j+1;
+    }
+    i = i+1;
+  }
+}
+fn pearlPoint(double a,double b) {
+  vert(math_cos(a)*math_cos(b),math_sin(b),math_sin(a)*math_cos(b),0xffefac);
+}
+fn pearl() {
+  int i = 0;
+  while i < 16 {
+    int j = -4;
+    while j < 4 {
+      double a = (i as double)*MATH_PI/8.0;
+      double b = (j as double)*MATH_PI/8.0;
+      double d = MATH_PI/8.0;
+      pearlPoint(a,b); pearlPoint(a+d,b); pearlPoint(a,b+d);
+      pearlPoint(a,b+d); pearlPoint(a+d,b); pearlPoint(a+d,b+d);
+      j = j+1;
+    }
+    i = i+1;
+  }
+}
+export fn mesh(int kind) : int {
+  vertices = 0;
+  if kind < 7 { animal(kind); }
+  else if kind < 19 { habitat(kind-7); }
+  else if kind == 19 { seabed(); }
+  else if kind == 20 { pearl(); }
+  else {
+    int i = 0;
+    while i < 1500 {
+      vert(randomUnit()*26.0,randomUnit()*16.0,randomUnit()*26.0,0xffffff);
+      i = i+1;
+    }
+  }
+  vertices
+}
+export fn modelBase() : int { MODEL }
+export fn poses() : int { POSES }
+export fn counts() : int { COUNTS }
+global mut double px = 0.0;
+global mut double py = 3.1;
+global mut double pz = 0.0;
+global mut double yaw = 0.0;
+global mut double pitch = 0.0;
+global mut double speed = 0.0;
+global mut double time = 0.0;
+global mut double idle = 4.0;
+global mut double timer = 0.0;
+global mut double health = 1.0;
+global mut double energy = 1.0;
+global mut double sharkX = -9.0;
+global mut double sharkZ = 13.0;
+global mut double sharkY = 4.0;
+global mut int mode = 0;
+global mut int result = 0;
+global mut int found = 0;
+global mut int colonies = 0;
+global mut double fx = 0.0;
+global mut double fz = 1.0;
+fn plant(int kind,double a,double c,double size) {
+  int p = GARDEN + colonies*Colony.size;
+  Colony[p].x = a;
+  Colony[p].z = c;
+  Colony[p].y = bed(a,c)-size*0.055;
+  Colony[p].scale = size;
+  Colony[p].kind = kind;
+  colonies = colonies+1;
+}
+export fn init() {
+  rngState = 279u;
+  colonies = 0;
+  int i = 0;
+  while i < 175 {
+    double a = randomUnit()*72.0-36.0;
+    double c = randomUnit()*72.0-36.0;
+    if i < 18 {
+      a = (if i%2 == 0 { -1.0 } else { 1.0 })*(2.4+randomUnit()*4.0);
+      c = randomUnit()*14.0-2.0;
+    }
+    plant(14,a,c,1.35+randomUnit()*2.1);
+    int j = 0;
+    while j < 11 {
+      double t = randomUnit()*6.28;
+      double r = 0.8+randomUnit()*2.5;
+      double u = a+r*math_sin(t);
+      double v = c+r*math_cos(t);
+      int k = (randomUnit()*12.0) as int;
+      if j < 2 { k = 4; }
+      if u < -13.0 && j < 6 { k = 5; }
+      if i < 18 && j == 3 { k = 6; }
+      if f64.abs(u)>1.35 || v>12.0 || v < -3.0 {
+        plant(7+k,u,v,0.65+randomUnit()*1.42);
+      }
+      j = j+1;
+    }
+    i = i+1;
+  }
+}
+export fn restart(int choice) {
+  mode = choice;
+  result = 0; found = 0; timer = 0.0;
+  px = 0.0; py = 3.1; pz = 0.0;
+  yaw = 0.0; pitch = 0.0; speed = 0.0; idle = 4.0;
+  health = 1.0; energy = 1.0;
+  sharkX = -9.0; sharkZ = 13.0; sharkY = 4.0;
+  fx = 0.0; fz = 1.0;
+}
+fn targetX() : double {
+  if found == 0 { 0.0 } else if found == 1 { 9.0 } else if found == 2 { 4.0 }
+  else if found == 3 { -14.0 } else if found == 4 { -20.0 } else { 3.0 }
+}
+fn targetZ() : double {
+  if found == 0 { 8.0 } else if found == 1 { 15.0 } else if found == 2 { 24.0 }
+  else if found == 3 { 17.0 } else if found == 4 { -7.0 } else { -16.0 }
+}
+fn targetY() : double { bed(targetX(),targetZ())+2.4 }
+export fn dx() : double { (if mode == 2 { sharkX } else { targetX() })-px }
+export fn dz() : double { (if mode == 2 { sharkZ } else { targetZ() })-pz }
+export fn dy() : double { (if mode == 2 { sharkY } else { targetY() })-py }
+export fn distance() : double { vec3_length(dx(),dy(),dz()) }
+export fn update(double dt,double turn,double tilt,double thrust,bool dash) {
+  if result != 0 { return; }
+  time = time+dt;
+  timer = timer+dt;
+  yaw = yaw+turn;
+  pitch = math_clamp(pitch+tilt,-1.13,1.13);
+  fx = math_sin(yaw); fz = math_cos(yaw);
+  bool sprint = dash && energy > 0.02 && thrust > 0.0;
+  energy = math_clamp(energy+dt*(if sprint { -0.31 } else { 0.16 }),0.0,1.0);
+  speed = math_lerp(speed,thrust*(if sprint { 6.7 } else { 3.1 }),math_clamp(dt*4.5,0.0,1.0));
+  if speed > 0.1 || turn != 0.0 || tilt != 0.0 { idle = 0.0; }
+  else { idle = idle+dt; }
+  px = px+speed*fx*math_cos(pitch)*dt;
+  pz = pz+speed*fz*math_cos(pitch)*dt;
+  double r = vec2_length(px,pz);
+  if r > 34.0 { px = px*34.0/r; pz = pz*34.0/r; }
+  py = math_clamp(py+speed*math_sin(pitch)*dt,bed(px,pz)+1.1,12.8);
+  if mode == 1 && distance() < 1.6 {
+    found = found+1;
+    if found == 6 { result = 1; }
+  }
+  if mode == 2 {
+    double d = f64.max(0.001,distance());
+    double f = dt*(2.3+timer*0.037)/d;
+    sharkX = sharkX-dx()*f;
+    sharkZ = sharkZ-dz()*f;
+    sharkY = f64.max(bed(sharkX,sharkZ)+1.0,sharkY-dy()*f);
+    if d < 2.2 { health = health-dt*0.39; }
+    if health <= 0.0 { result = -1; }
+    else if timer >= 60.0 { result = 1; }
+  }
+}
+export fn x() : double { px }
+export fn y() : double { py }
+export fn z() : double { pz }
+export fn heading() : double { yaw }
+export fn elevation() : double { pitch }
+export fn clock() : double { time }
+export fn elapsed() : double { timer }
+export fn stamina() : double { energy }
+export fn life() : double { health }
+export fn collected() : int { found }
+export fn outcome() : int { result }
+export fn floorAt(double a,double c) : double { bed(a,c) }
+export fn velocity() : double { speed }

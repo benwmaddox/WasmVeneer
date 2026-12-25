@@ -1,0 +1,313 @@
+// All marine models face +Z. Sweep cross sections from tail to nose.
+// Per-sector colours wrap the markings across both sides of the animal.
+fn reefSkin(int species, int base, double z, double y) : int {
+  if species == 1 {
+    if y > 0.72 || (z < 0.11 && y > 0.18 && y < 0.44) ||
+       (z < -0.06 && y > -0.3) { return 0x101d51; }
+    if y < -0.50 { return 0x32c3f6; }
+  }
+  if species == 5 {
+    if y < -0.46 { return 0xe5f2ef; }
+    if y < -0.10 { return 0x8da7b2; }
+    if y > 0.60 { return 0x3b5269; }
+  }
+  if species == 6 {
+    if y < -0.3 { return 0xffb59e; }
+    if y > 0.55 { return 0xff923d; }
+    if y > 0.13 && y < 0.40 { return 0xffbb57; }
+  }
+  base
+}
+
+fn reefSection(int kind, int paint, int n, double z0, double y0, double w0, double h0,
+               double z1, double y1, double w1, double h1) {
+  int i = 0;
+  double u = 0.0;
+  double v = 1.0;
+  while i < n {
+    i = i+1;
+    double phi = 2.0*MATH_PI*(i as double)/(n as double);
+    double a = math_sin(phi);
+    double b = math_cos(phi);
+    int c = reefSkin(kind,paint,(z0+z1)*0.5,(v+b)*0.5);
+    if h0 > 0.0 {
+      vert(u*w0,y0+v*h0,z0,c);
+      vert(a*w0,y0+b*h0,z0,c);
+      vert(a*w1,y1+b*h1,z1,c);
+    }
+    if h1 > 0.0 {
+      vert(a*w1,y1+b*h1,z1,c);
+      vert(u*w1,y1+v*h1,z1,c);
+      vert(u*w0,y0+v*h0,z0,c);
+    }
+    u = a;
+    v = b;
+  }
+}
+
+// Convex lens or scale with a ring of colour and raised centre.
+fn reefSpot(double x,double y,double z,double side,double r,int c) {
+  int i = 0;
+  double a = r;
+  double b = 0.0;
+  while i < 12 {
+    i = i+1;
+    double t = MATH_PI*(i as double)/6.0;
+    double u = r*math_cos(t);
+    double v = r*math_sin(t);
+    vert(x,y+a,z+b,c);
+    vert(x,y+u,z+v,c);
+    vert(x+side*r*0.38,y,z,c);
+    a = u;
+    b = v;
+  }
+}
+
+fn reefEye(double side,double x,double y,double z,double r,int iris) {
+  reefSpot(side*x,y,z,side,r,0x13142a);
+  reefSpot(side*(x+r*0.15),y,z,side,r*0.84,iris);
+  reefSpot(side*(x+r*0.30),y,z+0.06*r,side,r*0.64,0x060d21);
+  reefSpot(side*(x+r*0.55),y+0.30*r,z+0.26*r,side,r*0.19,0xffffff);
+}
+
+fn reefBlade(double side, double x, double y, double z, double x1, double y1, double z1,
+             double x2, double y2, double z2, int shade, int edge) {
+  double a = (x1+x2)*0.5;
+  double b = (y1+y2)*0.5;
+  double c = (z1+z2)*0.5;
+  vert(side*x,y,z,shade);
+  vert(side*x1,y1,z1,shade);
+  vert(side*a,b,c,edge);
+  vert(side*x,y,z,shade);
+  vert(side*a,b,c,edge);
+  vert(side*x2,y2,z2,edge);
+}
+
+// Radial fin ribs and two concentric bands along the outer rim.
+fn fishFinFan(double x, double y, double z, double spread, double lift, double sweep,
+           double radius, int main, int line, int trim) {
+  int i = 0;
+  double a = -1.0;
+  double b = 0.7;
+  while i < 12 {
+    i = i+1;
+    double v = (i as double)/6.0-1.0;
+    double u = 1.0-0.30*v*v;
+    int c = if i%2 == 0 { main } else { trim };
+    vert(x,y,z,main);
+    vert(x+spread*b*0.8,y+(lift*b+a*radius)*0.8,z+sweep*b*0.8,c);
+    vert(x+spread*u*0.8,y+(lift*u+v*radius)*0.8,z+sweep*u*0.8,main);
+    int j = 0;
+    while j < 2 {
+      double k = if j == 0 { 0.8 } else { 0.94 };
+      double h = if j == 0 { 0.94 } else { 1.0 };
+      int color = if j == 0 { line } else { trim };
+      vert(x+spread*b*k,y+(lift*b+a*radius)*k,z+sweep*b*k,color);
+      vert(x+spread*u*k,y+(lift*u+v*radius)*k,z+sweep*u*k,color);
+      vert(x+spread*b*h,y+(lift*b+a*radius)*h,z+sweep*b*h,color);
+      vert(x+spread*b*h,y+(lift*b+a*radius)*h,z+sweep*b*h,color);
+      vert(x+spread*u*k,y+(lift*u+v*radius)*k,z+sweep*u*k,color);
+      vert(x+spread*u*h,y+(lift*u+v*radius)*h,z+sweep*u*h,color);
+      j = j+1;
+    }
+    a = v;
+    b = u;
+  }
+}
+
+fn reefTropical(int kind) {
+  int orange = 0xff5c0b;
+  int black = 0x181528;
+  int white = 0xfff8e9;
+  int skin = if kind == 0 { orange } else if kind == 1 { 0x1556f5 }
+    else if kind == 2 { 0xffd221 } else { 0xf3386e };
+  int fin = if kind == 1 { 0xffda18 } else { skin };
+  int edge = if kind == 6 { 0xff9777 } else { 0xffca54 };
+  int border = if kind == 6 { 0xaa245b } else { black };
+  if kind == 0 {
+    reefSection(0,orange,16,-0.34,0.0,0.0,0.0,-0.3,0.0,0.035,0.055);
+    reefSection(0,black,16,-0.3,0.0,0.035,0.055,-0.286,0.0,0.042,0.063);
+    reefSection(0,white,16,-0.286,0.0,0.042,0.063,-0.23,0.0,0.065,0.09);
+    reefSection(0,black,16,-0.23,0.0,0.065,0.09,-0.214,0.0,0.07,0.1);
+    reefSection(0,orange,16,-0.214,0.0,0.07,0.1,-0.08,0.01,0.101,0.166);
+    reefSection(0,black,16,-0.08,0.01,0.101,0.166,-0.055,0.01,0.108,0.18);
+    reefSection(0,white,16,-0.055,0.01,0.108,0.18,0.035,0.01,0.123,0.206);
+    reefSection(0,black,16,0.035,0.01,0.123,0.206,0.057,0.01,0.125,0.21);
+    reefSection(0,orange,16,0.057,0.01,0.125,0.21,0.16,0.01,0.136,0.216);
+    reefSection(0,orange,16,0.16,0.01,0.136,0.216,0.214,0.01,0.132,0.212);
+    reefSection(0,black,16,0.214,0.01,0.132,0.212,0.23,0.01,0.13,0.209);
+    reefSection(0,white,16,0.23,0.01,0.13,0.209,0.31,0.005,0.122,0.185);
+    reefSection(0,black,16,0.31,0.005,0.122,0.185,0.33,0.0,0.118,0.174);
+    reefSection(0,orange,16,0.33,0.0,0.118,0.174,0.425,-0.008,0.094,0.126);
+    reefSection(0,orange,16,0.425,-0.008,0.094,0.126,0.48,-0.02,0.055,0.065);
+    reefSection(0,orange,16,0.48,-0.02,0.055,0.065,0.5,-0.03,0.0,0.0);
+  } else {
+    double h = if kind == 2 { 0.285 } else if kind == 1 { 0.227 } else { 0.152 };
+    reefSection(kind,skin,12,-0.34,0.0,0.0,0.0,-0.295,0.0,0.034,0.057);
+    reefSection(kind,skin,12,-0.295,0.0,0.034,0.057,-0.18,0.012,0.066,h*0.62);
+    reefSection(kind,skin,12,-0.18,0.012,0.066,h*0.62,0.0,0.02,0.093,h*0.94);
+    reefSection(kind,skin,12,0.0,0.02,0.093,h*0.94,0.16,0.014,0.104,h);
+    reefSection(kind,skin,12,0.16,0.014,0.104,h,0.275,0.0,0.097,h*0.87);
+    reefSection(kind,if kind == 2 { white } else { skin },12,0.275,0.0,0.097,h*0.87,0.32,0.0,0.091,h*0.78);
+    reefSection(kind,if kind == 2 { black } else { skin },12,0.32,0.0,0.091,h*0.78,0.405,0.0,0.071,h*0.52);
+    reefSection(kind,skin,12,0.405,0.0,0.071,h*0.52,0.456,-0.006,0.048,h*0.26);
+    reefSection(kind,skin,12,0.456,-0.006,0.048,h*0.26,0.5,-0.015,0.0,0.0);
+  }
+  fishFinFan(0.0,0.0,-0.27,0.0,0.0,-0.23,0.134,fin,border,edge);
+  double side = -1.0;
+  while side <= 1.0 {
+    double w = if kind == 0 { 0.103 } else { 0.081 };
+    reefEye(side,w,0.04,0.38,if kind == 0 { 0.043 } else { 0.035 },0xffba38);
+    fishFinFan(side*w,-0.013,0.18,side*0.154,-0.06,-0.159,0.07,fin,border,edge);
+    reefBlade(side,0.045,-0.09,0.125,0.118,-0.218,-0.08,0.04,-0.11,-0.04,fin,border);
+    side = side+2.0;
+  }
+  double peak = if kind == 2 { 0.37 } else if kind == 6 { 0.208 } else { 0.275 };
+  reefBlade(1.0,0.0,0.12,0.268,0.0,peak,0.125,0.0,0.12,-0.206,skin,border);
+  reefBlade(1.0,0.0,0.11,-0.01,0.0,peak*0.79,-0.11,0.0,0.045,-0.28,skin,border);
+  reefBlade(1.0,0.0,-0.12,0.07,0.0,-0.19,-0.128,0.0,-0.05,-0.26,skin,border);
+}
+
+fn animal(int species) {
+  if species == 3 { reefTurtle(); }
+  else if species == 4 { reefRay(); }
+  else if species == 5 { reefShark(); }
+  else { reefTropical(species); }
+}
+
+fn reefShark() {
+  int grey = 0x55758c;
+  int dark = 0x21374a;
+  reefSection(5,grey,12,-0.355,0.02,0.0,0.0,-0.285,0.0,0.021,0.029);
+  reefSection(5,grey,12,-0.285,0.0,0.021,0.029,-0.1,0.0,0.055,0.064);
+  reefSection(5,grey,12,-0.1,0.0,0.055,0.064,0.11,0.0,0.081,0.093);
+  reefSection(5,grey,12,0.11,0.0,0.081,0.093,0.26,0.0,0.084,0.085);
+  reefSection(5,grey,12,0.26,0.0,0.084,0.085,0.376,0.0,0.074,0.060);
+  reefSection(5,grey,12,0.376,0.0,0.074,0.060,0.47,0.0,0.039,0.028);
+  reefSection(5,grey,12,0.47,0.0,0.039,0.028,0.5,0.0,0.0,0.0);
+  reefBlade(1.0,0.0,0.07,0.133,0.0,0.244,-0.033,0.0,0.046,-0.067,grey,dark);
+  reefBlade(1.0,0.0,0.043,-0.152,0.0,0.09,-0.24,0.0,0.021,-0.242,grey,dark);
+  reefBlade(1.0,0.0,-0.02,-0.292,0.0,0.205,-0.5,0.0,0.022,-0.38,grey,dark);
+  reefBlade(1.0,0.0,0.019,-0.303,0.0,-0.127,-0.434,0.0,0.022,-0.38,grey,dark);
+  double s = -1.0;
+  while s <= 1.0 {
+    reefEye(s,0.073,0.016,0.371,0.012,0xaac8bd);
+    reefBlade(s,0.056,-0.021,0.216,0.242,-0.083,-0.034,0.05,-0.05,0.079,grey,dark);
+    reefBlade(s,0.026,-0.046,-0.065,0.079,-0.086,-0.166,0.026,-0.028,-0.16,grey,dark);
+    reefBlade(s,0.066,-0.023,0.384,0.028,-0.024,0.465,0.059,-0.034,0.39,dark,dark);
+    int j = 0;
+    while j < 5 {
+      double z = 0.206+0.012*(j as double);
+      reefBlade(s,0.076,0.038,z,0.086,0.0,z+0.007,0.08,-0.034,z,dark,dark);
+      j = j+1;
+    }
+    s = s+2.0;
+  }
+}
+
+fn reefRay() {
+  int blue = 0x193047;
+  int light = 0xe2f5ef;
+  reefSection(5,blue,12,-0.50,0.0,0.0,0.0,-0.06,0.01,0.015,0.015);
+  reefSection(5,blue,12,-0.083,0.0,0.0,0.0,0.13,0.012,0.148,0.061);
+  reefSection(5,blue,12,0.13,0.012,0.148,0.061,0.306,0.0,0.151,0.081);
+  reefSection(5,blue,12,0.306,0.0,0.151,0.081,0.405,0.0,0.134,0.045);
+  reefSection(5,blue,12,0.405,0.0,0.134,0.045,0.416,-0.005,0.0,0.0);
+  reefBlade(1.0,0.0,0.0,-0.09,0.0,0.109,-0.066,0.0,0.032,0.06,blue,blue);
+  double s = -1.0;
+  while s <= 1.0 {
+    reefBlade(s,0.132,0.001,0.337,0.159,-0.053,0.50,0.072,-0.018,0.396,blue,light);
+    reefBlade(s,0.151,0.023,0.36,0.159,-0.053,0.50,0.107,0.009,0.493,blue,blue);
+    reefEye(s,0.150,0.01,0.336,0.016,0x9ed5c8);
+    int i = 0;
+    while i < 14 {
+      double t = (i as double)/14.0;
+      double u = t+1.0/14.0;
+      int j = 0;
+      while j < 10 {
+        double v = (j as double)*0.1;
+        double w = v+0.1;
+        double f = 1.0;
+        while f >= -1.0 {
+          int paint = if f < 0.0 { light } else if j == 9 || (i < 8 && j == 7-i/2) { 0x85a9b1 } else { blue };
+          rayPoint(s,t,v,f,paint);
+          rayPoint(s,t,w,f,paint);
+          rayPoint(s,u,v,f,paint);
+          rayPoint(s,u,v,f,paint);
+          rayPoint(s,t,w,f,paint);
+          rayPoint(s,u,w,f,paint);
+          f = f-2.0;
+        }
+        j = j+1;
+      }
+      i = i+1;
+    }
+    s = s+2.0;
+  }
+}
+fn rayPoint(double side,double t,double v,double f,int color) {
+  double z = 0.38-0.443*t-(0.449-0.1*math_sin(t*MATH_PI))*(1.0-t)*(1.0-v);
+  double y = 0.105*t*t-0.087*t + f*0.051*(1.0-t)*math_sin(v*MATH_PI);
+  vert(side*(0.042+0.678*t),y,z,color);
+}
+
+// Dome tiled with alternating warm scutes, narrow seams and a pale scalloped rim.
+fn reefCarapace(double t, double r, int c) {
+  double z = math_cos(t);
+  vert(math_sin(t)*r*0.259*(1.0+0.12*z),0.015+0.14*f64.sqrt(f64.max(0.0,1.0-r*r)),r*z*0.371-0.093,c);
+}
+fn reefTurtle() {
+  int sand = 0xe7c58a;
+  int green = 0x68904f;
+  int jade = 0x38624b;
+  int brown = 0x482d27;
+  reefSection(3,sand,16,-0.462,0.0,0.0,0.0,-0.25,-0.01,0.203,0.067);
+  reefSection(3,sand,16,-0.25,-0.01,0.203,0.067,-0.03,-0.013,0.253,0.084);
+  reefSection(3,sand,16,-0.03,-0.013,0.253,0.084,0.17,0.0,0.192,0.073);
+  reefSection(3,sand,16,0.17,0.0,0.192,0.073,0.285,0.0,0.0,0.0);
+  reefSection(3,green,12,0.201,0.0,0.069,0.053,0.322,0.039,0.065,0.069);
+  reefSection(3,green,12,0.322,0.039,0.065,0.069,0.395,0.046,0.09,0.077);
+  reefSection(3,green,12,0.395,0.046,0.09,0.077,0.464,0.034,0.068,0.06);
+  reefSection(3,sand,12,0.464,0.034,0.068,0.06,0.50,0.022,0.0,0.0);
+  double s = -1.0;
+  while s <= 1.0 {
+    reefEye(s,0.08,0.061,0.42,0.024,0xf4b133);
+    reefSpot(s*0.076,0.047,0.351,s,0.017,jade);
+    reefSpot(s*0.082,0.019,0.396,s,0.02,jade);
+    reefBlade(s,0.115,-0.013,0.105,0.38,-0.047,0.253,0.231,-0.011,0.015,green,jade);
+    reefBlade(s,0.231,-0.011,0.015,0.38,-0.047,0.253,0.578,-0.122,-0.094,jade,green);
+    reefBlade(s,0.231,-0.011,0.015,0.578,-0.122,-0.094,0.36,-0.057,-0.042,green,jade);
+    reefBlade(s,0.09,0.0,-0.225,0.264,-0.05,-0.394,0.17,-0.048,-0.488,jade,green);
+    reefBlade(s,0.048,0.0,-0.29,0.09,0.0,-0.225,0.17,-0.048,-0.488,jade,jade);
+    s = s+2.0;
+  }
+  int i = 0;
+  while i < 24 {
+    double t = (i as double)*MATH_PI/12.0;
+    double end = t+MATH_PI/12.0;
+    int j = 0;
+    while j < 6 {
+      double lo = if j == 0 { 0.0 } else if j == 1 { 0.24 } else if j == 2 { 0.48 }
+        else if j == 3 { 0.69 } else if j == 4 { 0.86 } else { 0.967 };
+      double hi = if j == 0 { 0.24 } else if j == 1 { 0.48 } else if j == 2 { 0.69 }
+        else if j == 3 { 0.86 } else if j == 4 { 0.967 } else { 1.0 };
+      int c = if j == 5 { sand } else if (i+j)%3 == 0 { 0xba743c } else { 0x8f542c };
+      double yc = (lo+hi)*0.5;
+      double tc = (t+end)*0.5;
+      reefCarapace(t,lo,brown);
+      reefCarapace(t,hi,brown);
+      reefCarapace(tc,yc,c);
+      reefCarapace(end,lo,brown);
+      reefCarapace(end,hi,brown);
+      reefCarapace(tc,yc,c);
+      reefCarapace(t,hi,c);
+      reefCarapace(end,hi,c);
+      reefCarapace(tc,yc,c);
+      reefCarapace(t,lo,brown);
+      reefCarapace(end,lo,brown);
+      reefCarapace(tc,yc,c);
+      j = j+1;
+    }
+    i = i+1;
+  }
+}
