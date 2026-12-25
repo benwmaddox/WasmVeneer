@@ -1,0 +1,14 @@
+// Keep a safety margin at the near plane. Obstructions constrain the eye
+// immediately, but the boom extends slowly enough to avoid pumping.
+use "std/math";
+fn camera_boom(double distance,double clear,double dt) : double {
+  f64.min(clear,math_lerp(distance,clear,math_clamp(dt*3.6,0.0,1.0)))
+}
+fn camera_follow(double old,double goal,double dt,double maxLag) : double {
+  math_clamp(math_lerp(old,goal,math_clamp(dt*8.0,0.0,1.0)),goal-maxLag,goal+maxLag)
+}
+fn camera_turn(double angle,double target,double step) : double {
+  double delta = target-angle;
+  delta = delta-2.0*MATH_PI*f64.nearest(delta/(2.0*MATH_PI));
+  angle+math_clamp(delta,-step,step)
+}

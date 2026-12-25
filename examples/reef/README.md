@@ -10,7 +10,7 @@ toggles the interface. The speaker enables synthesized current noise and bubble 
 
 From the WasmVeneer root with Rust and Node installed, run
 `node examples/reef/build.mjs --test`. Open `target/tideglass.html` in a WebGL 2 browser.
-The build joins the WasmVeneer sources, compiles the module, embeds shaders and browser
+The compiler resolves the imports in `main.vn`. The build compiles one module, embeds shaders and browser
 code, and checks the gzip size against 4,000,000 bytes. No asset server is needed.
 
 - `ocean.vn` contains movement, seabed height, placement, game rules and memory layout.

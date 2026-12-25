@@ -71,6 +71,35 @@ fn text(path: &str) -> Result<String, String> {
     String::from_utf8(read(path)?).map_err(|_| format!("{path}: not UTF-8 text"))
 }
 
+/// Source inputs retain the project's file map for diagnostics. Binary inputs
+/// and auxiliary text (counts and JS wrappers) are never expanded.
+enum Input {
+    Source(wasmveneer::Project),
+    Binary(Vec<u8>),
+}
+
+impl Input {
+    fn load(path: &str) -> Result<Self, String> {
+        if path.ends_with(".vn") {
+            wasmveneer::Project::load(path).map(Self::Source)
+        } else {
+            read(path).map(Self::Binary)
+        }
+    }
+    fn data(&self) -> (&[u8], bool) {
+        match self {
+            Self::Source(p) => (p.source().as_bytes(), true),
+            Self::Binary(b) => (b, false),
+        }
+    }
+    fn error(&self, path: &str, e: &str) -> String {
+        match self {
+            Self::Source(p) => p.diagnostic(e),
+            Self::Binary(_) => format!("{path}: {e}"),
+        }
+    }
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let mode = if args.iter().any(|a| a == "--exact") {
         wasmveneer::Mode::Exact
@@ -148,11 +177,14 @@ fn run(args: &[String]) -> Result<(), String> {
                 if mode == wasmveneer::Mode::Exact {
                     return Err("--count builds what the report looks at, which is optimized: leave out --exact".into());
                 }
-                wasmveneer::counting_build(&read(file)?, file.ends_with(".vn"), goal)
+                let input = Input::load(file)?;
+                let (bytes, source) = input.data();
+                wasmveneer::counting_build(bytes, source, goal)
+                    .map_err(|e| input.error(file, &e))?
             } else {
-                compile(&text(file)?)
-            }
-            .map_err(|e| format!("{file}: {e}"))?;
+                let project = wasmveneer::Project::load(file)?;
+                compile(project.source()).map_err(|e| project.diagnostic(&e))?
+            };
             if rest.iter().any(|a| a == "--strip-names") {
                 wasm = wasmveneer::without_names(&wasm)?;
             }
@@ -180,8 +212,9 @@ fn run(args: &[String]) -> Result<(), String> {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
-            let ts = wasmveneer::glue::glue(&text(file)?, &name, text_at)
-                .map_err(|e| format!("{file}: {e}"))?;
+            let project = wasmveneer::Project::load(file)?;
+            let ts = wasmveneer::glue::glue(project.source(), &name, text_at)
+                .map_err(|e| project.diagnostic(&e))?;
             let out = match rest.iter().position(|a| a == "-o") {
                 Some(i) => PathBuf::from(rest.get(i + 1).ok_or("-o needs a path")?),
                 None => Path::new(file).with_extension("ts"),
@@ -190,8 +223,9 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("wrote {}", out.display());
         }
         "test" => {
+            let project = wasmveneer::Project::load(file)?;
             let results =
-                wasmveneer::run_tests(&text(file)?).map_err(|e| format!("{file}: {e}"))?;
+                wasmveneer::run_tests(project.source()).map_err(|e| project.diagnostic(&e))?;
             if results.is_empty() {
                 return Err(format!(
                     "{file}: no tests: write `test \"name\" {{ assert(...); }}`"
@@ -207,7 +241,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     None => println!("ok    {} ({mode})", r.name),
                     Some(why) => {
                         failed += 1;
-                        println!("FAIL  {} ({mode}): {why}", r.name);
+                        println!("FAIL  {} ({mode}): {}", r.name, project.diagnostic(why));
                     }
                 }
             }
@@ -221,7 +255,8 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "wat" => {
             let wasm = if file.ends_with(".vn") {
-                compile(&text(file)?).map_err(|e| format!("{file}: {e}"))?
+                let project = wasmveneer::Project::load(file)?;
+                compile(project.source()).map_err(|e| project.diagnostic(&e))?
             } else {
                 read(file)?
             };
@@ -248,7 +283,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     let name = rest
                         .get(i + 1)
                         .ok_or("--against needs the earlier .vn or .wasm file")?;
-                    Ok::<_, String>((read(name)?, name.ends_with(".vn")))
+                    Ok::<_, String>((name, Input::load(name)?))
                 })
                 .transpose()?;
             let counts = match rest.iter().position(|a| a == "--counts") {
@@ -267,14 +302,23 @@ fn run(args: &[String]) -> Result<(), String> {
                 json: rest.iter().any(|a| a == "--json"),
                 compare_goals,
             };
+            let input = Input::load(file)?;
             let (report, trial) = wasmveneer::reports::generate(
-                (&read(file)?, file.ends_with(".vn")),
-                old.as_ref().map(|(bytes, src)| (bytes.as_slice(), *src)),
+                input.data(),
+                old.as_ref().map(|(_, input)| input.data()),
                 goal,
                 &extras,
                 &options,
             )
-            .map_err(|e| format!("{file}: {e}"))?;
+            .map_err(|e| {
+                if let Some((name, earlier)) = &old
+                    && let Some(problem) = e.strip_prefix("the module to compare against: ")
+                {
+                    earlier.error(name, problem)
+                } else {
+                    input.error(file, &e)
+                }
+            })?;
             if let Some(path) = trial_out {
                 use std::io::Write;
                 let bytes = trial.ok_or("no branch trial available for these counts")?;
@@ -335,11 +379,10 @@ fn run(args: &[String]) -> Result<(), String> {
             print!("{}", src.map_err(|e| format!("{file}: {e}"))?);
         }
         "roundtrip" => {
-            let bytes = read(file)?;
             let wasm1 = if file.ends_with(".vn") {
-                wasmveneer::compile_source(&text(file)?, wasmveneer::Mode::Exact)?
+                wasmveneer::Project::load(file)?.compile(wasmveneer::Mode::Exact)?
             } else {
-                wat::parse_bytes(&bytes)
+                wat::parse_bytes(&read(file)?)
                     .map_err(|e| e.to_string())?
                     .into_owned()
             };

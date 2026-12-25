@@ -1,9 +1,9 @@
 # Optional geometry library
 
-Deferred until the buffer API has seen more use. The intended next step is an
-opt-in `std/geometry` library for procedural boxes, cylinders, cones and spheres.
+The opt-in [std/geometry](../std/geometry.vn) library now provides surface samples
+for procedural boxes, cylinders, cones and spheres. See the [API notes](libraries.md)
+and [seam, winding and overflow tests](../tests/game_libraries.vn).
 
-Use the [vertex buffer example](../examples/vertex_buffer.vn) to evaluate how
-callers can choose a vertex layout, check capacity before writing and obtain
-vertex and index counts. Keep rendering, materials and GPU uploads in applications.
-Test winding, seams and bounds before adding terrain generation.
+Callers choose their own vertex layout, check capacity before writing and track
+vertex and index counts. The [vertex buffer example](../examples/vertex_buffer.vn)
+shows checked storage. Applications handle rendering, materials and GPU uploads.

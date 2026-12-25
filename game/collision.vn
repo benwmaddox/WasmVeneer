@@ -1,0 +1,18 @@
+// Circular footprints. The return value scales the vector from obstacle to body.
+use "std/math";
+fn collision_push(double dx,double dz,double separation) : double {
+  double d2 = dx*dx+dz*dz;
+  if d2 >= separation*separation || d2 == 0.0 { return 0.0; }
+  separation/f64.sqrt(d2)-1.0
+}
+fn collision_landing(double previous,double next,double top,double speed) : bool {
+  speed <= 0.0 && previous >= top-0.08 && next <= top
+}
+// Match the two planar triangles either side of the NE/SW diagonal.
+fn collision_surface(double a,double b,double c,double d,double u,double v) : double {
+  if u+v <= 1.0 { a+(b-a)*u+(c-a)*v }
+  else { d+(c-d)*(1.0-u)+(b-d)*(1.0-v) }
+}
+fn collision_overlap(double dx,double dz,double radius) : bool {
+  dx*dx+dz*dz < radius*radius
+}

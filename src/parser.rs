@@ -247,8 +247,23 @@ struct TemplateParam {
     default: Option<Vec<Token>>,
 }
 
+pub(crate) fn built_in(path: &str) -> bool {
+    LIBRARIES.iter().any(|(name, _)| *name == path)
+}
+
 /// The libraries `use` can bring in, built into the compiler.
 const LIBRARIES: &[(&str, &str)] = &[
+    ("std/arena", include_str!("../std/arena.vn")),
+    ("std/pool", include_str!("../std/pool.vn")),
+    ("std/random", include_str!("../std/random.vn")),
+    ("std/quaternion", include_str!("../std/quaternion.vn")),
+    ("std/geometry", include_str!("../std/geometry.vn")),
+    ("game/animation", include_str!("../game/animation.vn")),
+    ("game/world", include_str!("../game/world.vn")),
+    ("game/render", include_str!("../game/render.vn")),
+    ("game/camera", include_str!("../game/camera.vn")),
+    ("game/collision", include_str!("../game/collision.vn")),
+    ("game/audio", include_str!("../game/audio.vn")),
     ("std/buffer", include_str!("../std/buffer.vn")),
     ("std/types", include_str!("../std/types.vn")),
     ("std/math", include_str!("../std/math.vn")),

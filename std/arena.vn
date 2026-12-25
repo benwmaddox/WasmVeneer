@@ -1,0 +1,35 @@
+// Bump allocator over a caller-owned span. Keep metadata outside the span.
+record ArenaHeader { int base; int cursor; int limit; }
+const int ARENA_BYTES = ArenaHeader.size;
+
+fn arena_init(int p, int base, int bytes) {
+  long end = (base as long) + (bytes as long);
+  long headerEnd = (p as long) + (ARENA_BYTES as long);
+  long available = (memory.size() as long) * 65536L;
+  if p < 0 || base < 0 || bytes < 0 || end > 2147483647L ||
+     end > available || headerEnd > available ||
+     (bytes > 0 && (p as long) < end && headerEnd > (base as long)) { unreachable; }
+  ArenaHeader[p].base = base;
+  ArenaHeader[p].cursor = base;
+  ArenaHeader[p].limit = end as int;
+}
+
+fn arena_mark(int p) : int { ArenaHeader[p].cursor }
+
+fn arena_alloc(int p, int bytes, int alignment) : int {
+  if bytes < 0 || alignment <= 0 || (alignment & (alignment - 1)) != 0 { return -1; }
+  long mask = (alignment as long) - 1L;
+  long at = ((arena_mark(p) as long) + mask) & (-mask - 1L);
+  long end = at + (bytes as long);
+  if end > (ArenaHeader[p].limit as long) { return -1; }
+  ArenaHeader[p].cursor = end as int;
+  at as int
+}
+
+fn arena_rewind(int p, int mark) : bool {
+  if mark < ArenaHeader[p].base || mark > arena_mark(p) { return false; }
+  ArenaHeader[p].cursor = mark;
+  true
+}
+
+fn arena_reset(int p) { ArenaHeader[p].cursor = ArenaHeader[p].base; }

@@ -1,0 +1,23 @@
+use "std/math";
+
+// Listener-relative displacement on the horizontal plane.
+fn audio_pan(double right, double forward) : double {
+  double scale = f64.max(f64.abs(right), f64.abs(forward));
+  if scale == 0.0 { return 0.0; }
+  right = right / scale;
+  forward = forward / scale;
+  right / f64.sqrt(right*right + forward*forward)
+}
+
+// Unity at and inside reference, falling smoothly to zero at the cutoff.
+fn audio_gain(double distance, double reference, double limit) : double {
+  if reference < 0.0 || limit <= reference { return 0.0; }
+  double t = math_clamp((distance - reference) / (limit - reference), 0.0, 1.0);
+  1.0 - t*t*(3.0 - 2.0*t)
+}
+
+// Equal-power coefficients for mixing a mono signal into left and right channels.
+fn audio_stereo(double gain, double pan) : (double, double) {
+  double t = 0.5 * (math_clamp(pan, -1.0, 1.0) + 1.0);
+  (gain * f64.sqrt(1.0 - t), gain * f64.sqrt(t))
+}

@@ -1,0 +1,14 @@
+// Conservative sphere/frustum test in camera space, positive depth in front.
+// tanX and tanY are the tangents of the horizontal and vertical half-angles.
+fn render_visible(double x, double y, double depth, double radius,
+                  double tanX, double tanY, double near, double far) : bool {
+  radius >= 0.0 && tanX > 0.0 && tanY > 0.0 && near >= 0.0 && far >= near &&
+  depth + radius >= near && depth - radius <= far &&
+  f64.abs(x) <= depth*tanX + radius*f64.sqrt(1.0 + tanX*tanX) &&
+  f64.abs(y) <= depth*tanY + radius*f64.sqrt(1.0 + tanY*tanY)
+}
+
+// Thresholds use world units. The distance can come straight from a dot product.
+fn render_lod(double distanceSquared, double near, double far) : int {
+  if distanceSquared < near*near { 0 } else if distanceSquared < far*far { 1 } else { 2 }
+}

@@ -17,6 +17,8 @@ pub mod opt;
 pub mod parser;
 mod place;
 pub mod print;
+pub mod project;
+pub use project::Project;
 mod reach;
 pub mod reading;
 pub mod reports;

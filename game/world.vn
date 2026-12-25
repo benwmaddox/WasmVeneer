@@ -1,0 +1,29 @@
+// Cells cover half-open intervals. Floor preserves that convention west of zero.
+fn world_cell(double coordinate, double width) : int {
+  if !(width > 0.0) { unreachable; }
+  f64.floor(coordinate / width) as int
+}
+
+fn world_wrap(int cell, int span) : int {
+  if span <= 0 { unreachable; }
+  int r = cell % span;
+  if r < 0 { r + span } else { r }
+}
+
+// A rolling square cache. Store the full cell coordinates to verify a cache hit.
+fn world_slot(int x, int z, int span) : int {
+  if span > 46340 { unreachable; }
+  world_wrap(z, span) * span + world_wrap(x, span)
+}
+
+fn world_resident(int x, int z, int cx, int cz, int radius) : bool {
+  long dx = (x as long) - (cx as long);
+  long dz = (z as long) - (cz as long);
+  long r = radius as long;
+  dx >= -r && dx <= r && dz >= -r && dz <= r
+}
+
+// Iterate the new window and load only cells outside the previous one.
+fn world_entering(int x, int z, int oldX, int oldZ, int cx, int cz, int radius) : bool {
+  world_resident(x, z, cx, cz, radius) && !world_resident(x, z, oldX, oldZ, radius)
+}

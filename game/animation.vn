@@ -1,0 +1,52 @@
+use "std/quaternion";
+use "std/matrix";
+
+// A rigid local joint pose. No scale or padding, seven consecutive float32s.
+record JointPose { float x; float y; float z; float qx; float qy; float qz; float qw; }
+const int POSE_BYTES = JointPose.size;
+
+fn pose_set(int p, double x, double y, double z,
+            double qx, double qy, double qz, double qw) {
+  let a, b, c, d = quat_normalize(qx, qy, qz, qw);
+  JointPose[p].x = x as float;
+  JointPose[p].y = y as float;
+  JointPose[p].z = z as float;
+  JointPose[p].qx = a as float;
+  JointPose[p].qy = b as float;
+  JointPose[p].qz = c as float;
+  JointPose[p].qw = d as float;
+}
+
+// The destination can be either keyframe.
+fn pose_blend(int dst, int a, int b, double t) {
+  t = math_clamp(t, 0.0, 1.0);
+  double x = math_lerp(JointPose[a].x as double, JointPose[b].x as double, t);
+  double y = math_lerp(JointPose[a].y as double, JointPose[b].y as double, t);
+  double z = math_lerp(JointPose[a].z as double, JointPose[b].z as double, t);
+  let qx, qy, qz, qw = quat_nlerp(
+    JointPose[a].qx as double, JointPose[a].qy as double,
+    JointPose[a].qz as double, JointPose[a].qw as double,
+    JointPose[b].qx as double, JointPose[b].qy as double,
+    JointPose[b].qz as double, JointPose[b].qw as double, t);
+  pose_set(dst, x, y, z, qx, qy, qz, qw);
+}
+
+fn pose_matrix(int dst, int p) {
+  double x = JointPose[p].qx as double;
+  double y = JointPose[p].qy as double;
+  double z = JointPose[p].qz as double;
+  double w = JointPose[p].qw as double;
+  double tx = JointPose[p].x as double;
+  double ty = JointPose[p].y as double;
+  double tz = JointPose[p].z as double;
+  mat4_column(dst, 1.0-2.0*(y*y+z*z), 2.0*(x*y+w*z), 2.0*(x*z-w*y), 0.0);
+  mat4_column(dst+16, 2.0*(x*y-w*z), 1.0-2.0*(x*x+z*z), 2.0*(y*z+w*x), 0.0);
+  mat4_column(dst+32, 2.0*(x*z+w*y), 2.0*(y*z-w*x), 1.0-2.0*(x*x+y*y), 0.0);
+  mat4_column(dst+48, tx, ty, tz, 1.0);
+}
+
+// Process parents first. Keep the destination matrix separate from the parent.
+fn pose_world(int dst, int parent, int p) {
+  pose_matrix(dst, p);
+  mat4_mul(dst, parent, dst);
+}

@@ -1,0 +1,39 @@
+use "std/math";
+use "std/vector";
+
+// XYZW component order. A zero rotation axis and a zero quaternion give identity.
+fn quat_normalize(double x, double y, double z, double w) : (double, double, double, double) {
+  if x == 0.0 && y == 0.0 && z == 0.0 && w == 0.0 { return (0.0, 0.0, 0.0, 1.0); }
+  vec4_normalize(x, y, z, w)
+}
+
+fn quat_axis(double x, double y, double z, double angle) : (double, double, double, double) {
+  if x == 0.0 && y == 0.0 && z == 0.0 { return (0.0, 0.0, 0.0, 1.0); }
+  double s = math_sin(angle * 0.5);
+  let a, b, c = vec3_normalize(x, y, z);
+  quat_normalize(a * s, b * s, c * s, math_cos(angle * 0.5))
+}
+
+// Hamilton product. For rotations, apply the second argument first.
+fn quat_mul(double x, double y, double z, double w, double a, double b, double c, double d)
+    : (double, double, double, double) {
+  (w*a + x*d + y*c - z*b, w*b - x*c + y*d + z*a,
+   w*c + x*b - y*a + z*d, w*d - x*a - y*b - z*c)
+}
+
+// Rotate a vector by a unit quaternion.
+fn quat_rotate(double x, double y, double z, double w, double a, double b, double c)
+    : (double, double, double) {
+  double u = 2.0 * (y*c - z*b);
+  double v = 2.0 * (z*a - x*c);
+  double t = 2.0 * (x*b - y*a);
+  (a + w*u + y*t - z*v, b + w*v + z*u - x*t, c + w*t + x*v - y*u)
+}
+
+// Shortest-arc normalized linear blend between two unit rotations.
+fn quat_nlerp(double x, double y, double z, double w, double a, double b, double c, double d,
+              double t) : (double, double, double, double) {
+  double s = 1.0 - t;
+  double k = if vec4_dot(x, y, z, w, a, b, c, d) < 0.0 { -t } else { t };
+  quat_normalize(x*s + a*k, y*s + b*k, z*s + c*k, w*s + d*k)
+}

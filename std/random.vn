@@ -1,0 +1,15 @@
+// Deterministic game randomness. The caller owns each stream's state.
+// Full-period 32-bit linear congruential generator, including seed zero.
+fn random_next(uint state) : uint { state * 1664525u + 1013904223u }
+
+fn random_unit(uint bits) : double { (bits as double) / 4294967296.0 }
+
+fn random_range(uint bits, double lo, double hi) : double {
+  lo + (hi - lo) * random_unit(bits)
+}
+
+// Use the high half of the product to avoid short cycles in low bits.
+fn random_index(uint bits, int count) : int {
+  if count <= 0 { unreachable; }
+  (((bits as ulong) * (count as ulong)) >> 32uL) as int
+}

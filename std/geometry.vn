@@ -1,0 +1,48 @@
+use "std/math";
+
+// Independently sample surfaces into any vertex format. The Y axis points up.
+// Snap the duplicated seam and poles, preserving exact shared positions.
+fn geom_ring(double u) : (double, double) {
+  if u == 0.0 || u == 1.0 { return (1.0, 0.0); }
+  double a = u * (2.0 * MATH_PI);
+  (math_cos(a), math_sin(a))
+}
+
+fn geom_sphere(double u, double v) : (double, double, double) {
+  if v == 0.0 { return (0.0, -1.0, 0.0); }
+  if v == 1.0 { return (0.0, 1.0, 0.0); }
+  double latitude = (v - 0.5) * MATH_PI;
+  double r = math_cos(latitude);
+  let x, z = geom_ring(u);
+  (r * x, math_sin(latitude), r * z)
+}
+
+// Cylinder, frustum or cone side. End caps can use geom_ring and a centre point.
+fn geom_frustum(double u, double v, double bottom, double top, double height)
+    : (double, double, double) {
+  double r = math_lerp(bottom, top, v);
+  let x, z = geom_ring(u);
+  (x * r, v * height, z * r)
+}
+
+// Unit cube faces +X, -X, +Y, -Y, +Z, -Z, each with its own UV square.
+fn geom_box(int face, double u, double v) : (double, double, double) {
+  double a = u - 0.5;
+  double b = v - 0.5;
+  if face == 0 { return (0.5, b, a); }
+  if face == 1 { return (-0.5, b, -a); }
+  if face == 2 { return (a, 0.5, b); }
+  if face == 3 { return (a, -0.5, -b); }
+  if face == 4 { return (-a, b, 0.5); }
+  if face == 5 { return (a, b, -0.5); }
+  unreachable;
+}
+
+// Row-major vertices ordered by increasing u, then increasing v. Pass the
+// bottom-left vertex of a quad and the row stride in vertices, including seam.
+// Counterclockwise from outside. Skip the first triangle at a collapsed bottom
+// edge and the second at a collapsed top edge.
+fn geom_quad(int first, int stride) : (int, int, int, int, int, int) {
+  if first < 0 || stride < 2 || first >= 2147483647 - stride { unreachable; }
+  (first, first + stride, first + 1, first + 1, first + stride, first + stride + 1)
+}

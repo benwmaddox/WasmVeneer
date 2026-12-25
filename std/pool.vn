@@ -1,0 +1,47 @@
+// Fixed-capacity pool of integer indices. Payloads live in caller-owned arrays.
+// A link holds the next free index, -1 for the end of the list, -2 for a live slot.
+record PoolHeader { int capacity; int head; int used; }
+const int POOL_BYTES = PoolHeader.size;
+const int POOL_SLOT_BYTES = 4;
+
+fn pool_link(int p, int slot) : int { p + POOL_BYTES + slot * POOL_SLOT_BYTES }
+
+fn pool_init(int p, int capacity) {
+  long end = (p as long) + (POOL_BYTES as long) + (capacity as long) * (POOL_SLOT_BYTES as long);
+  if p < 0 || capacity < 0 || end > 2147483647L || end > (memory.size() as long) * 65536L {
+    unreachable;
+  }
+  PoolHeader[p].capacity = capacity;
+  PoolHeader[p].head = -1;
+  PoolHeader[p].used = 0;
+  int i = capacity;
+  while i > 0 {
+    i = i - 1;
+    i32.store(pool_link(p, i), PoolHeader[p].head);
+    PoolHeader[p].head = i;
+  }
+}
+
+fn pool_live(int p, int slot) : bool {
+  slot >= 0 && slot < PoolHeader[p].capacity && i32.load(pool_link(p, slot)) == -2
+}
+
+fn pool_count(int p) : int { PoolHeader[p].used }
+
+fn pool_take(int p) : int {
+  int slot = PoolHeader[p].head;
+  if slot == -1 { return -1; }
+  int addr = pool_link(p, slot);
+  PoolHeader[p].head = i32.load(addr);
+  i32.store(addr, -2);
+  PoolHeader[p].used = pool_count(p) + 1;
+  slot
+}
+
+fn pool_release(int p, int slot) : bool {
+  if !pool_live(p, slot) { return false; }
+  i32.store(pool_link(p, slot), PoolHeader[p].head);
+  PoolHeader[p].head = slot;
+  PoolHeader[p].used = pool_count(p) - 1;
+  true
+}
