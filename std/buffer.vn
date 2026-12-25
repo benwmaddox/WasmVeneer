@@ -1,0 +1,14 @@
+// A typed view over caller-owned storage. No allocation or length header.
+// Use a record's size as the stride and its fields for typed loads and stores.
+type Buffer(int stride, int count) {
+  stored int;
+  fn contains(Self self, int index) : bool {
+    index >= 0 && index < (count)
+  }
+  fn at(Self self, int index) : int {
+    if index < 0 || index >= (count) || (stride) <= 0 { unreachable; }
+    long address = ((self as int) as uint) as long + (index as long) * ((stride) as long);
+    if address + ((stride) as long) > 4294967296L { unreachable; }
+    address as int
+  }
+}

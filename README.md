@@ -93,6 +93,11 @@ Branches can carry values: `br_if 'L v if c` gives `v` when it does not jump, an
 `br_table ['a] 'b v, index;`. An `if` takes a label when a branch targets it
 (`if 'L c { ... }`), and `'fn` is the function body (`br 'fn v;`).
 
+Separate blocks may reuse a typed local name, even with different types. For example,
+`if c { int x = 1; log(x); } else { int x = 2; log(x); }` declares two locals.
+Each has its own storage and may have a distinct name when decompiled. Redeclaring
+an active local or parameter is an error. The rules for `let` and block parameters are unchanged.
+
 Wasm locals belong to the whole function, so a declaration inside a loop does not reset
 the local on each pass: `int x;` is zero only before its first assignment. Locals are
 numbered in the order they are declared.
@@ -467,6 +472,72 @@ type Flags   = Bits(uint8, "ready:1 lane:6");   // f.lane(), f.set_lane(5) (a co
 type Fixed16 = Fixed(16);                       // 1.5 is 98304; + - * / and compares; Fixed16.of(n), x.floor()
 type Offset  = Distinct(int);                   // Offset + int is an Offset; Offset - Offset is an int
 ```
+
+**Typed buffers.** With `use "std/buffer";`, instantiate a fixed-capacity view over existing
+memory. The view stores only its base byte address. A record supplies the field types
+and stride, as in [the vertex buffer example](examples/vertex_buffer.vn).
+
+```
+use "std/buffer";
+memory 1;
+record Sample { float value; int id; }
+layout { DATA: 32 * Sample.size; }
+type Samples = Buffer(Sample.size, 32);
+
+export fn read(int index) : float {
+  Samples samples = DATA;
+  Sample[samples.at(index)].value
+}
+```
+
+Use a positive byte stride and a nonnegative element count. `samples.contains(i)`
+checks the index. `samples.at(i)` traps on an invalid index, a nonpositive stride or an
+element crossing the 32-bit address space. The caller supplies the backing region
+and must ensure it is large enough. Wasm bounds checks still apply to loads and stores.
+
+**Optional numerical libraries.** Each `use` below is independent. Helpers are written in
+WasmVeneer and have no host imports. The compiler embeds the library sources. Optimized
+builds remove unreachable functions, while `--exact` keeps every function in a selected library.
+
+```
+use "std/math";
+use "std/vector";
+
+export fn direction(double angle) : (double, double) {
+  vec2_scale(math_cos(angle), math_sin(angle), 2.0)
+}
+```
+
+- [std/math](std/math.vn) provides `MATH_PI`, `math_clamp(x, lo, hi)` for ordered bounds,
+  `math_lerp(a, b, t)` without clamping, and approximate `math_sin` and `math_cos` in radians.
+  Keep angles small by wrapping accumulated rotations. Range reduction loses precision for large inputs.
+- [std/vector](std/vector.vn) uses separate `double` components and multiple results.
+  Each of `vec2_`, `vec3_` and `vec4_` supports `add`, `sub`, `scale`, `dot`, `length` and
+  `normalize`. Normalizing zero returns zero. For example,
+  `let x, y, z = vec3_cross(1.0, 0.0, 0.0, 0.0, 1.0, 0.0);` gives the positive Z axis.
+- [std/matrix](std/matrix.vn) uses caller-supplied byte addresses. Declare memory and reserve
+  `MAT4_BYTES` (64) per matrix. Values are stored as 16 column-major floats, with double
+  arithmetic. Constructors overwrite the destination. `mat4_mul(dst, a, b)` applies B first,
+  then A, and permits either input as the destination. `mat4_transform` returns four components
+  before perspective division. Use w = 1 for points and w = 0 for directions.
+
+```
+memory 1;
+use "std/matrix";
+layout { MODEL: MAT4_BYTES; PROJECTION: MAT4_BYTES; }
+
+export fn project(double x, double y, double z) : (double, double, double, double) {
+  mat4_translation(MODEL, 0.0, 0.0, -5.0);
+  mat4_perspective(PROJECTION, 1.0, 1.5, 0.1, 100.0);
+  mat4_mul(MODEL, PROJECTION, MODEL);
+  mat4_transform(MODEL, x, y, z, 1.0)
+}
+```
+
+`mat4_perspective(dst, focal, aspect, near, far)` looks down negative Z with WebGL depth
+from -1 to 1. Use positive cotangent of half the vertical field of view, width/height,
+and 0 < near < far. Other constructors are `mat4_identity(dst)`, `mat4_scale(dst, x, y, z)`
+and `mat4_rotation_y(dst, sine, cosine)`.
 
 **Match.** `match` tests a value of such a type against its names, written without the type's
 name. Each arm gives an expression and `;`, or a block:

@@ -1,0 +1,69 @@
+// WebGL column-major float32 storage, double precision arithmetic.
+// All addresses are byte offsets into the caller's memory.
+const int MAT4_BYTES = 64;
+
+fn mat4_column(int dst, double x, double y, double z, double w) {
+  f32.store(dst, x as float);
+  f32.store(dst + 4, y as float);
+  f32.store(dst + 8, z as float);
+  f32.store(dst + 12, w as float);
+}
+
+fn mat4_scale(int dst, double x, double y, double z) {
+  mat4_column(dst, x, 0.0, 0.0, 0.0);
+  mat4_column(dst + 16, 0.0, y, 0.0, 0.0);
+  mat4_column(dst + 32, 0.0, 0.0, z, 0.0);
+  mat4_column(dst + 48, 0.0, 0.0, 0.0, 1.0);
+}
+
+fn mat4_identity(int dst) {
+  mat4_scale(dst, 1.0, 1.0, 1.0);
+}
+
+fn mat4_translation(int dst, double x, double y, double z) {
+  mat4_identity(dst);
+  mat4_column(dst + 48, x, y, z, 1.0);
+}
+
+// Supply sin(angle) and cos(angle) so std/math remains optional.
+fn mat4_rotation_y(int dst, double s, double c) {
+  mat4_column(dst, c, 0.0, -s, 0.0);
+  mat4_column(dst + 16, 0.0, 1.0, 0.0, 0.0);
+  mat4_column(dst + 32, s, 0.0, c, 0.0);
+  mat4_column(dst + 48, 0.0, 0.0, 0.0, 1.0);
+}
+
+// Right-handed, looking down -Z. focal = cot(vertical field of view / 2).
+fn mat4_perspective(int dst, double focal, double aspect, double near, double far) {
+  mat4_column(dst, focal / aspect, 0.0, 0.0, 0.0);
+  mat4_column(dst + 16, 0.0, focal, 0.0, 0.0);
+  mat4_column(dst + 32, 0.0, 0.0, (far + near) / (near - far), -1.0);
+  mat4_column(dst + 48, 0.0, 0.0, 2.0 * far * near / (near - far), 0.0);
+}
+
+fn mat4_row_dot(int p, double x, double y, double z, double w) : double {
+  (f32.load(p) as double) * x + (f32.load(p + 16) as double) * y +
+  (f32.load(p + 32) as double) * z + (f32.load(p + 48) as double) * w
+}
+
+fn mat4_transform(int p, double x, double y, double z, double w) : (double, double, double, double) {
+  (mat4_row_dot(p, x, y, z, w), mat4_row_dot(p + 4, x, y, z, w),
+   mat4_row_dot(p + 8, x, y, z, w), mat4_row_dot(p + 12, x, y, z, w))
+}
+
+fn mat4_product_column(int a, int b) : (double, double, double, double) {
+  mat4_transform(a, f32.load(b) as double, f32.load(b + 4) as double,
+                 f32.load(b + 8) as double, f32.load(b + 12) as double)
+}
+
+// Read both operands before writing. dst may alias either input.
+fn mat4_mul(int dst, int a, int b) {
+  let x0, y0, z0, w0 = mat4_product_column(a, b);
+  let x1, y1, z1, w1 = mat4_product_column(a, b + 16);
+  let x2, y2, z2, w2 = mat4_product_column(a, b + 32);
+  let x3, y3, z3, w3 = mat4_product_column(a, b + 48);
+  mat4_column(dst, x0, y0, z0, w0);
+  mat4_column(dst + 16, x1, y1, z1, w1);
+  mat4_column(dst + 32, x2, y2, z2, w2);
+  mat4_column(dst + 48, x3, y3, z3, w3);
+}

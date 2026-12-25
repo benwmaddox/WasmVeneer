@@ -1,0 +1,110 @@
+// Vectors are multiple results, with no allocation or linear memory.
+
+fn vec2_add(double x, double y, double a, double b) : (double, double) {
+  (x + a, y + b)
+}
+
+fn vec2_sub(double x, double y, double a, double b) : (double, double) {
+  (x - a, y - b)
+}
+
+fn vec2_scale(double x, double y, double factor) : (double, double) {
+  (x * factor, y * factor)
+}
+
+fn vec2_dot(double x, double y, double a, double b) : double {
+  x * a + y * b
+}
+
+fn vec2_length(double x, double y) : double {
+  double m = f64.max(f64.abs(x), f64.abs(y));
+  if m == 0.0 || m == double.inf { return m; }
+  x = x / m;
+  y = y / m;
+  m * f64.sqrt(x * x + y * y)
+}
+
+fn vec2_normalize(double x, double y) : (double, double) {
+  double m = f64.max(f64.abs(x), f64.abs(y));
+  if m == 0.0 { return (0.0, 0.0); }
+  x = x / m;
+  y = y / m;
+  double len = f64.sqrt(x * x + y * y);
+  (x / len, y / len)
+}
+
+fn vec3_add(double x, double y, double z, double a, double b, double c) : (double, double, double) {
+  (x + a, y + b, z + c)
+}
+
+fn vec3_sub(double x, double y, double z, double a, double b, double c) : (double, double, double) {
+  (x - a, y - b, z - c)
+}
+
+fn vec3_scale(double x, double y, double z, double factor) : (double, double, double) {
+  (x * factor, y * factor, z * factor)
+}
+
+fn vec3_dot(double x, double y, double z, double a, double b, double c) : double {
+  x * a + y * b + z * c
+}
+
+fn vec3_length(double x, double y, double z) : double {
+  double m = f64.max(f64.max(f64.abs(x), f64.abs(y)), f64.abs(z));
+  if m == 0.0 || m == double.inf { return m; }
+  x = x / m;
+  y = y / m;
+  z = z / m;
+  m * f64.sqrt(x * x + y * y + z * z)
+}
+
+fn vec3_normalize(double x, double y, double z) : (double, double, double) {
+  double m = f64.max(f64.max(f64.abs(x), f64.abs(y)), f64.abs(z));
+  if m == 0.0 { return (0.0, 0.0, 0.0); }
+  x = x / m;
+  y = y / m;
+  z = z / m;
+  double len = f64.sqrt(x * x + y * y + z * z);
+  (x / len, y / len, z / len)
+}
+
+fn vec3_cross(double x, double y, double z, double a, double b, double c) : (double, double, double) {
+  (y * c - z * b, z * a - x * c, x * b - y * a)
+}
+
+fn vec4_add(double x, double y, double z, double w, double a, double b, double c, double d) : (double, double, double, double) {
+  (x + a, y + b, z + c, w + d)
+}
+
+fn vec4_sub(double x, double y, double z, double w, double a, double b, double c, double d) : (double, double, double, double) {
+  (x - a, y - b, z - c, w - d)
+}
+
+fn vec4_scale(double x, double y, double z, double w, double factor) : (double, double, double, double) {
+  (x * factor, y * factor, z * factor, w * factor)
+}
+
+fn vec4_dot(double x, double y, double z, double w, double a, double b, double c, double d) : double {
+  x * a + y * b + z * c + w * d
+}
+
+fn vec4_length(double x, double y, double z, double w) : double {
+  double m = f64.max(f64.max(f64.max(f64.abs(x), f64.abs(y)), f64.abs(z)), f64.abs(w));
+  if m == 0.0 || m == double.inf { return m; }
+  x = x / m;
+  y = y / m;
+  z = z / m;
+  w = w / m;
+  m * f64.sqrt(x * x + y * y + z * z + w * w)
+}
+
+fn vec4_normalize(double x, double y, double z, double w) : (double, double, double, double) {
+  double m = f64.max(f64.max(f64.max(f64.abs(x), f64.abs(y)), f64.abs(z)), f64.abs(w));
+  if m == 0.0 { return (0.0, 0.0, 0.0, 0.0); }
+  x = x / m;
+  y = y / m;
+  z = z / m;
+  w = w / m;
+  double len = f64.sqrt(x * x + y * y + z * z + w * w);
+  (x / len, y / len, z / len, w / len)
+}

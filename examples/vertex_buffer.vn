@@ -1,0 +1,25 @@
+use "std/buffer";
+export memory 1;
+
+record Vertex { float x; float y; float z; uint color; }
+const int CAPACITY = 256;
+layout { VERTICES: CAPACITY * Vertex.size; }
+type Vertices = Buffer(Vertex.size, CAPACITY);
+
+export fn put(int index, float x, float y, float z, uint color) {
+  Vertices vertices = VERTICES;
+  int p = vertices.at(index);
+  Vertex[p].x = x;
+  Vertex[p].y = y;
+  Vertex[p].z = z;
+  Vertex[p].color = color;
+}
+
+test "packed vertices" {
+  Vertices vertices = VERTICES;
+  put(255, 1.0f, 2.0f, 3.0f, 123u);
+  assert(vertices.contains(255) && !vertices.contains(256));
+  assert(vertices.at(255) == VERTICES + 4080);
+  assert(Vertex[vertices.at(255)].z == 3.0f);
+  assert(Vertex[vertices.at(255)].color == 123u);
+}

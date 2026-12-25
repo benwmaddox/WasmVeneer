@@ -173,7 +173,10 @@ fn scan_block(b: &mut Block, path: &mut Path, is_loop: bool, counter: &mut u32, 
         scan.order.insert((path.clone(), k), *counter);
         *counter += 1;
         for name in names {
-            scan.uses.entry(name).or_default().push((path.clone(), k));
+            scan.uses
+                .entry(name.clone())
+                .or_default()
+                .push((path.clone(), k));
         }
         for (c, (kid, l)) in kids.into_iter().enumerate() {
             path.push((k, c));
@@ -185,15 +188,15 @@ fn scan_block(b: &mut Block, path: &mut Path, is_loop: bool, counter: &mut u32, 
 
 /// The names a statement reads or writes itself, and the blocks inside it
 /// (each marked when it is a loop body), in source order.
-fn stmt_parts(s: &mut Stmt) -> (Vec<String>, Vec<(&mut Block, bool)>) {
+pub(crate) fn stmt_parts(s: &mut Stmt) -> (Vec<&mut String>, Vec<(&mut Block, bool)>) {
     let (mut names, mut kids) = (vec![], vec![]);
     match s {
         Stmt::Assign(n, e) => {
-            names.push(n.clone());
+            names.push(n);
             expr_parts(e, &mut names, &mut kids);
         }
         Stmt::Local(Local { name, init, .. }) => {
-            names.push(name.clone());
+            names.push(name);
             if let Some(e) = init {
                 expr_parts(e, &mut names, &mut kids);
             }
@@ -218,12 +221,16 @@ fn stmt_parts(s: &mut Stmt) -> (Vec<String>, Vec<(&mut Block, bool)>) {
     (names, kids)
 }
 
-fn expr_parts<'a>(e: &'a mut Expr, names: &mut Vec<String>, kids: &mut Vec<(&'a mut Block, bool)>) {
+pub(crate) fn expr_parts<'a>(
+    e: &'a mut Expr,
+    names: &mut Vec<&'a mut String>,
+    kids: &mut Vec<(&'a mut Block, bool)>,
+) {
     match e {
         Expr::Lit(..) => {}
-        Expr::Var(n) => names.push(n.clone()),
+        Expr::Var(n) => names.push(n),
         Expr::Tee(n, x) => {
-            names.push(n.clone());
+            names.push(n);
             expr_parts(x, names, kids);
         }
         Expr::Unary(_, x) | Expr::Cast(x, _) => expr_parts(x, names, kids),
@@ -298,7 +305,7 @@ fn mentions(e: &Expr, name: &str) -> bool {
     let mut e = e.clone();
     let (mut names, mut kids) = (vec![], vec![]);
     expr_parts(&mut e, &mut names, &mut kids);
-    if names.iter().any(|n| n == name) {
+    if names.iter().any(|n| n.as_str() == name) {
         return true;
     }
     // Names inside nested blocks count too.

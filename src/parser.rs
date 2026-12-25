@@ -62,7 +62,36 @@ fn parse_all(src: &str) -> Result<(Module, Vec<TestInfo>, Vec<RecordInfo>), Stri
         tests: vec![],
         asserts: None,
     };
-    let m = p.module()?;
+    let mut m = p.module()?;
+    // Only index source identifiers if a local actually needs a new name.
+    let reserved = std::cell::LazyCell::new(|| {
+        p.toks
+            .iter()
+            .filter_map(|t| match &t.tok {
+                Tok::Ident(n) => Some(n.as_str()),
+                _ => None,
+            })
+            .collect::<HashSet<_>>()
+    });
+    let taken = |name: &str| reserved.contains(name);
+    for item in &mut m.items {
+        match item {
+            Item::Func(f) => LocalNames::resolve(f, &taken)?,
+            Item::Build(b) => LocalNames::new(&taken).block(b)?,
+            Item::UserType(t) => {
+                for member in &mut t.members {
+                    match member {
+                        Member::Check(f)
+                        | Member::From(f)
+                        | Member::Op(_, f)
+                        | Member::Method(f) => LocalNames::resolve(f, &taken)?,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     let mut records: Vec<RecordInfo> = p
         .records
         .into_iter()
@@ -76,6 +105,100 @@ fn parse_all(src: &str) -> Result<(Module, Vec<TestInfo>, Vec<RecordInfo>), Stri
         .collect();
     records.sort_by(|a, b| a.name.cmp(&b.name));
     Ok((m, p.tests, records))
+}
+
+// Later passes key locals by name. Give disjoint declarations distinct, printable
+// names before type inference, preserving the original spelling on first use.
+struct LocalNames<'a> {
+    taken: &'a dyn Fn(&str) -> bool,
+    seen: HashSet<String>,
+    active: HashMap<String, String>,
+    serial: usize,
+}
+
+impl<'a> LocalNames<'a> {
+    fn new(taken: &'a dyn Fn(&str) -> bool) -> Self {
+        Self {
+            taken,
+            seen: HashSet::new(),
+            active: HashMap::new(),
+            serial: 0,
+        }
+    }
+
+    fn resolve(f: &mut Func, taken: &'a dyn Fn(&str) -> bool) -> R<()> {
+        let mut names = Self::new(taken);
+        if all_locals(f)
+            .iter()
+            .all(|l| names.seen.insert(l.name.clone()))
+        {
+            return Ok(());
+        }
+        names.seen.clear();
+        for local in &mut f.locals {
+            if let Some(init) = &mut local.init {
+                names.expr(init)?;
+            }
+        }
+        names
+            .block(&mut f.body)
+            .map_err(|e| format!("in fn {}: {e}", f.name))
+    }
+
+    fn expr(&mut self, e: &mut Expr) -> R<()> {
+        let (mut uses, mut children) = (vec![], vec![]);
+        crate::place::expr_parts(e, &mut uses, &mut children);
+        self.parts(uses, children)
+    }
+
+    fn parts(&mut self, uses: Vec<&mut String>, children: Vec<(&mut Block, bool)>) -> R<()> {
+        for name in uses {
+            if let Some(alias) = self.active.get(name) {
+                name.clone_from(alias);
+            }
+        }
+        for (child, _) in children {
+            self.block(child)?;
+        }
+        Ok(())
+    }
+
+    fn block(&mut self, b: &mut Block) -> R<()> {
+        let mut declared = vec![];
+        for stmt in &mut b.stmts {
+            if let Stmt::Local(l) = stmt {
+                if self.active.contains_key(&l.name) {
+                    return Err(format!("'{}' is declared twice", l.name));
+                }
+                if let Some(init) = &mut l.init {
+                    self.expr(init)?;
+                }
+                let source = l.name.clone();
+                if !self.seen.insert(source.clone()) {
+                    loop {
+                        self.serial += 1;
+                        let alias = format!("{source}__{}", self.serial);
+                        if !(self.taken)(&alias) {
+                            l.name = alias;
+                            break;
+                        }
+                    }
+                }
+                self.active.insert(source.clone(), l.name.clone());
+                declared.push(source);
+            } else {
+                let (uses, children) = crate::place::stmt_parts(stmt);
+                self.parts(uses, children)?;
+            }
+        }
+        if let Some(tail) = &mut b.tail {
+            self.expr(tail)?;
+        }
+        for name in declared {
+            self.active.remove(&name);
+        }
+        Ok(())
+    }
 }
 
 struct Parser {
@@ -125,7 +248,13 @@ struct TemplateParam {
 }
 
 /// The libraries `use` can bring in, built into the compiler.
-const LIBRARIES: &[(&str, &str)] = &[("std/types", include_str!("../std/types.vn"))];
+const LIBRARIES: &[(&str, &str)] = &[
+    ("std/buffer", include_str!("../std/buffer.vn")),
+    ("std/types", include_str!("../std/types.vn")),
+    ("std/math", include_str!("../std/math.vn")),
+    ("std/vector", include_str!("../std/vector.vn")),
+    ("std/matrix", include_str!("../std/matrix.vn")),
+];
 
 /// The words of a `for f in words("a b:3 c")` in a type with parameters: each name, its place, its width (after
 /// a colon, else 1) and where it starts (the widths before it added up).

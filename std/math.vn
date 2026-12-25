@@ -1,0 +1,30 @@
+// Scalar helpers for double precision graphics. Angles are in radians.
+const double MATH_PI = 3.141592653589793;
+
+fn math_clamp(double x, double lo, double hi) : double {
+  f64.min(hi, f64.max(lo, x))
+}
+
+fn math_lerp(double a, double b, double t) : double {
+  (1.0 - t) * a + t * b
+}
+
+// Reduce to [-pi/2, pi/2] before evaluating the odd Taylor polynomial.
+// Intended for bounded game angles, not large-argument range reduction.
+fn math_sin(double angle) : double {
+  double x = angle - (2.0 * MATH_PI) * f64.nearest(angle / (2.0 * MATH_PI));
+  if x > MATH_PI * 0.5 { x = MATH_PI - x; }
+  if x < -MATH_PI * 0.5 { x = -MATH_PI - x; }
+  double q = x * x;
+  double p = 1.0 / 6227020800.0;
+  p = p * q - 1.0 / 39916800.0;
+  p = p * q + 1.0 / 362880.0;
+  p = p * q - 1.0 / 5040.0;
+  p = p * q + 1.0 / 120.0;
+  p = p * q - 1.0 / 6.0;
+  x * (1.0 + q * p)
+}
+
+fn math_cos(double angle) : double {
+  math_sin(angle + MATH_PI * 0.5)
+}
