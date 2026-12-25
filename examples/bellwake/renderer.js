@@ -45,12 +45,12 @@ function buildGround({heights:y,paint,theme}){
           {vertices:new Float32Array(tufts),indices:new Uint32Array(blades)}]
 }
 
-export function createRenderer(canvas){
+export function createRenderer(canvas,{sceneVertex=vertex,sceneFragment=fragment,fadeTrees=false}={}){
   const mobile=matchMedia('(pointer: coarse)').matches
   const gl=canvas.getContext('webgl2',{alpha:false,antialias:!mobile,powerPreference:'high-performance'})
   if(!gl)throw Error('Bellwake needs a WebGL 2 browser.')
   const program=gl.createProgram()
-  for(const [type,src] of [[gl.VERTEX_SHADER,vertex],[gl.FRAGMENT_SHADER,fragment]]){
+  for(const [type,src] of [[gl.VERTEX_SHADER,sceneVertex],[gl.FRAGMENT_SHADER,sceneFragment]]){
     const shader=gl.createShader(type)
     gl.shaderSource(shader,src);gl.compileShader(shader)
     if(!gl.getShaderParameter(shader,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(shader))
@@ -137,7 +137,7 @@ export function createRenderer(canvas){
       const x=a[i+1],y=a[i+2],z=a[i+3]
       if(kind===0)hero=[x,y,z]
       // Hide passable arches and broad foliage while they cover the courier.
-      if(kind===6||kind===1){
+      if(kind===6||(kind===1&&!fadeTrees)){
         const along=((x-eye[0])*ax+(z-eye[2])*az)/span
         const side=Math.abs((x-eye[0])*az-(z-eye[2])*ax)/span
         const width=a[i+4]*(kind===1?3.62:1.19)

@@ -16,6 +16,8 @@ The [Klondike example](examples/klondike/) is a playable browser game with a sma
 [Tideglass](examples/reef/) uses multiple WasmVeneer files to simulate a reef.
 [Bellwake](examples/bellwake/) is a third-person platformer with a harbor, 12 islands,
 a level editor, a Blender asset converter and deterministic campaign replays.
+The separate [Bellwake Field Labs](examples/bellwake-labs/) let you compare
+movement and camera settings on 12 practice courses without changing campaign saves.
 
 ## Projects and optional libraries
 

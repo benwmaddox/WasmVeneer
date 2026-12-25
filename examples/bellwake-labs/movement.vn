@@ -1,0 +1,283 @@
+use "game/collision";
+use "game/camera";
+global mut double px = 0.0;
+global mut double py = 0.0;
+global mut double pz = 0.0;
+global mut double vx = 0.0;
+global mut double vy = 0.0;
+global mut double vz = 0.0;
+global mut double face = 0.0;
+global mut double stride = 0.0;
+global mut double grace = 0.0;
+global mut double buffer = 0.0;
+global mut bool grounded = false;
+global mut bool swimming = false;
+global mut bool gliding = false;
+global mut bool sliding = false;
+global mut int riding = 0;
+global mut double oldX = 0.0;
+global mut double oldY = 0.0;
+global mut double oldZ = 0.0;
+const double STEP = 0.008333333333333333;
+fn finishPose() { oldX = px; oldY = py; oldZ = pz; }
+
+// Tuning survives respawns. Acceleration, braking and air control are response rates per second.
+global mut double runRate = 8.8;
+global mut double accelRate = 16.0;
+global mut double brakeRate = 21.0;
+global mut double jumpRate = 11.8;
+global mut double fallRate = 27.0;
+global mut double airRate = 5.4;
+export fn tuneMovement(double runSpeed,double acceleration,double braking,double jumpSpeed,double gravity,double airControl) {
+  runRate = math_clamp(runSpeed,1.0,24.0);
+  accelRate = math_clamp(acceleration,0.1,60.0);
+  brakeRate = math_clamp(braking,0.1,60.0);
+  jumpRate = math_clamp(jumpSpeed,2.0,30.0);
+  fallRate = math_clamp(gravity,2.0,80.0);
+  airRate = math_clamp(airControl,0.0,40.0);
+}
+
+global mut bool wantsSprint = false;
+global mut bool sprinting = false;
+global mut bool extraJump = true;
+global mut bool cuttable = false;
+global mut int aerial = 1;
+global mut double wallGrace = 0.0;
+global mut double wallX = 0.0;
+global mut double wallZ = 0.0;
+global mut double detachTime = 0.0;
+global mut bool hanging = false;
+global mut double mantle = 0.0;
+global mut double lip = 0.0;
+global mut double gripX = 0.0;
+global mut double gripY = 0.0;
+global mut double gripZ = 0.0;
+
+export fn sprint(bool active) { wantsSprint = active; }
+export fn resetMovement() {
+  wantsSprint = false; sprinting = false; extraJump = true;
+  aerial = 1; cuttable = false;
+  wallGrace = 0.0; detachTime = 0.0; hanging = false; mantle = 0.0;
+  buffer = 0.0; grace = 0.11;
+}
+
+fn solidHeight(int kind,double r) : double {
+  if kind == 1 { 12.0 } else if kind == 2 { r*1.6 } else if kind == 7 { 0.6 } else { r*2.0 }
+}
+fn footprint(int kind,double dx,double dz,double extent) : bool {
+  if kind == 9 { f64.max(f64.abs(dx),f64.abs(dz)) < extent }
+  else { collision_overlap(dx,dz,extent) }
+}
+
+// A stacked crate can have a visible seam but no usable landing on top.
+// Check clearance only when a grab would otherwise succeed.
+fn clearLip(int support,double x,double y,double z) : bool {
+  double pad = widest+0.42;
+  int a = cell(x-pad);
+  int b = cell(x+pad);
+  int end = cell(z+pad);
+  while a <= b {
+    int j = cell(z-pad);
+    while j <= end {
+      int p = head(a,j);
+      while p != 0 {
+        int kind = Object[p].kind;
+        if p != support && (kind == 1 || kind == 2 || kind == 9) {
+          double dx = x-Object[p].x;
+          double dz = z-Object[p].z;
+          double r = Object[p].radius;
+          double base = Object[p].y;
+          double top = base+solidHeight(kind,r);
+          bool hit = footprint(kind,dx,dz,r+0.41);
+          if hit && y < top && y+1.55 > base { return false; }
+        }
+        p = Object[p].next;
+      }
+      j = j+1;
+    }
+    a = a+1;
+  }
+  true
+}
+
+fn wallContact(int support,double nx,double nz,double top,bool climbable) {
+  double inward = vx*nx + vz*nz;
+  if inward < 0.0 {
+    vx = vx - nx*inward; vz = vz - nz*inward;
+  }
+  if detachTime > 0.0 || hanging || grounded || swimming { return; }
+  wallX = nx; wallZ = nz; wallGrace = 0.12;
+  // Require intent into the lip. Brushing past a wall should not steal control.
+  if climbable && inward < -0.12 && vy <= 0.0 && top-py > 0.10 && top-py <= 1.42 &&
+      clearLip(support,px-nx*0.72,top,pz-nz*0.72) {
+    gripX = px; gripY = py; gripZ = pz; lip = top;
+    hanging = true; mantle = 0.0; sliding = false; gliding = false;
+    vx = 0.0; vy = 0.0; vz = 0.0;
+    grace = 0.0; cuttable = false;
+  }
+}
+
+fn resolve(int p,int kind,double dx,double dz,double r) {
+  double base = Object[p].y;
+  double top = base+solidHeight(kind,r);
+  if collision_landing(oldY,py,top,vy) {
+    py = top; vy = 0.0; grounded = true;
+    if kind == 7 { riding = p; }
+  } else if kind != 7 && py < top && py+1.55 > base {
+    if kind == 9 {
+      // The crate is an axis-aligned box expanded by the courier's half-width.
+      if oldY+1.55 <= base && vy > 0.0 {
+        py = base-1.55; vy = 0.0; cuttable = false;
+      } else if f64.abs(dx) > f64.abs(dz) {
+        double nx = if dx >= 0.0 { 1.0 } else { -1.0 };
+        px = Object[p].x + nx*(r+0.41);
+        wallContact(p,nx,0.0,top,true);
+      } else {
+        double nz = if dz >= 0.0 { 1.0 } else { -1.0 };
+        pz = Object[p].z + nz*(r+0.41);
+        wallContact(p,0.0,nz,top,true);
+      }
+    } else {
+      if dx == 0.0 && dz == 0.0 { dx = 0.001; }
+      double push = collision_push(dx,dz,r+0.41);
+      px = px+dx*push; pz = pz+dz*push;
+      let normalX, normalZ = vec2_normalize(dx,dz);
+      wallContact(p,normalX,normalZ,top,kind == 2);
+    }
+  }
+}
+fn contacts(int p) {
+  while p != 0 && !hanging {
+    int k = Object[p].kind;
+    double r = Object[p].radius;
+    double dx = px-Object[p].x;
+    double dz = pz-Object[p].z;
+    if k != 0 && k != 8 && Object[p].hp > 0 && footprint(k,dx,dz,r+0.42) {
+      if k == 1 || k == 2 || k == 7 || k == 9 { resolve(p,k,dx,dz,r); }
+      else { encounter(p,k,dx,dz,r); }
+    }
+    p = Object[p].next;
+  }
+}
+
+// A jump lifts the courier clear before translating across the edge.
+fn climb(bool drop) {
+  if mantle == 0.0 {
+    if drop {
+      hanging = false; wallGrace = 0.0; detachTime = 0.36;
+      vx = 2.0*wallX; vz = 2.0*wallZ; vy = -1.0;
+      return;
+    }
+    if buffer <= 0.0 { return; }
+    buffer = 0.0; sound(1,px,pz);
+  }
+  mantle = f64.min(1.0,mantle+STEP*3.6);
+  double lift = math_clamp(mantle/0.6,0.0,1.0);
+  double over = math_clamp((mantle-0.6)/0.4,0.0,1.0);
+  py = math_lerp(gripY,lip,lift);
+  px = gripX - wallX*over*0.72;
+  pz = gripZ - wallZ*over*0.72;
+  if mantle >= 1.0 {
+    hanging = false; grounded = true; mantle = 0.0;
+    wallGrace = 0.0; extraJump = true; aerial = 1;
+  }
+}
+
+fn launch(double dx,double dz,double force,bool slide) {
+  if grace > 0.0 {
+    aerial = 1;
+    vy = if swimming { jumpRate*0.7 } else { jumpRate };
+    if slide && !swimming && force > 0.2 {
+      aerial = 6; vy = jumpRate*0.84;
+      vx = dx*runRate*1.85; vz = dz*runRate*1.85;
+    }
+  } else if wallGrace > 0.0 {
+    aerial = 7; detachTime = 0.22;
+    vx = wallX*runRate*1.1; vz = wallZ*runRate*1.1;
+    vy = jumpRate;
+  } else if extraJump && !(vy < 0.0 && py-ground(px,pz) < 0.25) {
+    aerial = 5; extraJump = false; vy = jumpRate*0.91;
+  } else { return; }
+  cuttable = true; grounded = false; swimming = false; riding = 0;
+  buffer = 0.0; grace = 0.0; wallGrace = 0.0;
+  sound(1,px,pz);
+}
+
+fn move(double direction,double force,bool jump,bool slide) {
+  finishPose();
+  wallGrace = wallGrace-STEP;
+  detachTime = detachTime-STEP;
+  if hanging { climb(slide); return; }
+  double dx = math_sin(direction+yaw);
+  double dz = math_cos(direction+yaw);
+  if grounded || swimming {
+    grace = 0.11; extraJump = true; aerial = 1; cuttable = false;
+  } else { grace = grace-STEP; }
+  if buffer > 0.0 { launch(dx,dz,force,slide); }
+  buffer = buffer-STEP;
+  // Only cut jumps issued by the player, never spring pads or enemy bounces.
+  if cuttable && (!jump || vy <= 0.0) {
+    if vy > 0.0 { vy = vy*0.55; }
+    cuttable = false;
+  }
+  sliding = slide && grounded && !swimming;
+  gliding = jump && !grounded && vy < -1.0 && !swimming;
+  sprinting = wantsSprint && force > 0.45 && grounded && !sliding;
+  if force > 0.01 { face = camera_turn(face,direction+yaw,STEP*13.0); }
+  double speed = force*runRate*(if swimming { 0.66 } else if sliding { 1.35 } else if sprinting { 1.45 } else { 1.0 });
+  double response = if swimming { 6.0 } else if sliding { 2.9 }
+    else if grounded { if force < 0.01 || vx*dx+vz*dz < 0.0 { brakeRate } else { accelRate } }
+    else if aerial == 6 { airRate*0.15 } else if aerial == 7 && detachTime > 0.0 { 0.0 }
+    else { airRate };
+  vx = math_lerp(vx,speed*dx,STEP*response);
+  vz = math_lerp(vz,speed*dz,STEP*response);
+  if sliding && riding == 0 && py <= ground(px,pz)+0.2 {
+    vx = vx+STEP*22.0*(ground(px-0.5,pz)-ground(px+0.5,pz));
+    vz = vz+STEP*22.0*(ground(px,pz-0.5)-ground(px,pz+0.5));
+  }
+  px = math_clamp(px+STEP*vx,-62.0,62.0);
+  pz = math_clamp(pz+STEP*vz,-62.0,62.0);
+  vy = f64.max(if gliding { -2.7 } else { -28.0 },vy-STEP*fallRate);
+  py = py+vy*STEP;
+  double floor = ground(px,pz);
+  swimming = floor < -0.6 && py <= -0.6;
+  if swimming { py = -0.6; vy = 0.0; }
+  double snap = if grounded && riding == 0 && vy <= 0.0 { 0.17 } else { 0.0 };
+  riding = 0; grounded = false;
+  if py <= floor+snap && vy <= 0.0 { py = floor; vy = 0.0; grounded = true; }
+  contacts(movers);
+  double reach = widest+0.5;
+  int a = cell(px-reach);
+  int b = cell(px+reach);
+  int end = cell(pz+reach);
+  while a <= b {
+    int j = cell(pz-reach);
+    while j <= end { contacts(head(a,j)); j = j+1; }
+    a = a+1;
+  }
+  if swimming || grounded { stride = stride+STEP*vec2_length(vx,vz)*1.8; }
+}
+export fn update(double dt,double direction,double force,double turn,double tilt,bool pressed,bool held,bool slide) {
+  steerCamera(dt,turn,tilt,direction,force);
+  if pressed { buffer = 0.15; }
+  debt = debt+math_clamp(dt,0.0,0.1);
+  while debt >= STEP {
+    debt = debt-STEP; clock = clock+STEP;
+    advance();
+    move(direction,math_clamp(force,0.0,1.0),held,slide);
+    if life <= 0 { spawn(); resetMovement(); resetCamera(); sound(5,px,pz); }
+  }
+  view(dt);
+}
+export fn position() : (double,double,double) { (px,py,pz) }
+export fn heading() : double { yaw }
+export fn seconds() : double { clock }
+export fn health() : int { life }
+export fn locomotion() : int {
+  if hanging { 8 } else if swimming { 2 } else if !grounded {
+    if gliding { 3 } else { aerial }
+  } else if sliding { 4 } else if sprinting { 9 } else { 0 }
+}
+export fn motion() : (double,double,int) {
+  (vec2_length(vx,vz),vy,locomotion())
+}

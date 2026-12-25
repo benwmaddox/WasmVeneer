@@ -1,0 +1,355 @@
+use "game/camera";
+// tx/tz are the interpolated courier, not the attention point. Framing can
+// change while the rendered actor and its collision body stay in agreement.
+global mut double yaw = 0.0;
+global mut double pitch = 0.37;
+global mut double boom = 7.4;
+global mut double focusY = 0.0;
+global mut double tx = 0.0;
+global mut double tz = 0.0;
+global mut double ex = 0.0;
+global mut double ey = 0.0;
+global mut double ez = 0.0;
+global mut int visible = 0;
+global mut double reach = 0.0;
+global mut double across = 0.0;
+global mut double fx = 0.0;
+global mut double fz = 1.0;
+
+global mut double camDistance = 7.4;
+global mut double camFollow = 8.0;
+global mut double camDamping = 4.8;
+global mut double camLead = 1.0;
+global mut double camLag = 1.15;
+global mut bool camAuto = true;
+global mut double manualTime = 0.0;
+global mut double wantedPitch = 0.37;
+global mut double inputYaw = 0.0;
+global mut double priorYaw = 0.0;
+global mut double autoHeading = 0.0;
+global mut double centreTime = 0.0;
+global mut double centreDuration = 0.0;
+global mut double centreYaw = 0.0;
+global mut double centrePitch = 0.0;
+global mut double savedDirection = 0.0;
+global mut bool stickHeld = false;
+global mut double aimX = 0.0;
+global mut double aimZ = 0.0;
+global mut double leadX = 0.0;
+global mut double leadZ = 0.0;
+global mut double shotWidth = 0.0;
+global mut double extraPitch = 0.0;
+
+export fn tuneCamera(double distance,double follow,double damping,double lead,double heightLag,bool autoTurn) {
+  camDistance = math_clamp(distance,3.0,13.0);
+  camFollow = math_clamp(follow,3.0,20.0);
+  camDamping = math_clamp(damping,1.0,14.0);
+  camLead = math_clamp(lead,0.0,3.0);
+  camLag = math_clamp(heightLag,0.0,2.5);
+  camAuto = autoTurn;
+}
+export fn cameraStats() : (double,double,double) { (boom,yaw,pitch) }
+export fn recenter() {
+  centreYaw = yaw;
+  centrePitch = wantedPitch;
+  autoHeading = camera_turn(yaw,face,MATH_PI);
+  centreDuration = f64.max(0.52,f64.abs(autoHeading-yaw)*0.47);
+  centreTime = centreDuration;
+  manualTime = 0.0;
+}
+
+// Third-order approximation to 1 - exp(-rate * dt). Stable on uneven frames.
+fn easeCamera(double rate, double dt) : double {
+  double x = rate*dt;
+  1.0-1.0/(1.0+x*(1.0+x*(0.5+x/6.0)))
+}
+fn steerCamera(double dt,double turn,double tilt,double direction,double force) {
+  dt = math_clamp(dt,0.0,0.1);
+  manualTime = f64.max(0.0,manualTime-dt);
+  if f64.abs(turn)+f64.abs(tilt) > 0.000001 {
+    manualTime = 1.6;
+    centreTime = 0.0;
+    yaw = yaw+turn;
+    wantedPitch = math_clamp(wantedPitch+tilt,0.08,1.1);
+    autoHeading = yaw;
+    savedDirection = direction;
+  }
+  if centreTime > 0.0 {
+    centreTime = f64.max(0.0,centreTime-dt);
+    double t = 1.0-centreTime/centreDuration;
+    double blend = t*t*(3.0-2.0*t);
+    yaw = math_lerp(centreYaw,autoHeading,blend);
+    wantedPitch = math_lerp(centrePitch,0.37,blend);
+  } else if manualTime <= 0.0 && camAuto && force > 0.14 {
+    // Lock to a world heading at the start of a gesture. Following face every
+    // frame would feed the camera's own yaw back into camera-relative steering.
+    if !stickHeld || f64.abs(direction-savedDirection) > 0.55 {
+      savedDirection = direction;
+      double a = direction-2.0*MATH_PI*f64.nearest(direction/(2.0*MATH_PI));
+      autoHeading = yaw+(if f64.abs(a) < 2.3 { 0.55*a } else { 0.0 });
+    }
+    yaw = camera_turn(yaw,autoHeading,dt*0.72*math_clamp(force,0.0,1.0));
+  }
+  stickHeld = force > 0.14;
+  inputYaw = yaw;
+}
+
+// Slab intervals are distances measured backwards from the pivot. The
+// parallel case is explicit so axis-aligned shots never divide by zero.
+fn camSlab(double delta,double dir,double extent) : (double,double) {
+  if f64.abs(dir) < 0.000001 {
+    if f64.abs(delta) > extent { return (1000.0,-1000.0); }
+    return (-1000.0,1000.0);
+  }
+  double t = delta/dir;
+  double r = extent/f64.abs(dir);
+  (t-r,t+r)
+}
+fn cameraSolids(int p,double x,double z,double y,double limit,double slope) : double {
+  while p != 0 {
+    int k = Object[p].kind;
+    // Thin one-way pads and foliage fade in the renderer. A pad crossing the
+    // pivot from above must not drive the entire boom into the courier.
+    if k == 2 || k == 9 {
+      double dx = x-Object[p].x;
+      double dz = z-Object[p].z;
+      double r = Object[p].radius;
+      double pad = r+0.22;
+      double low = Object[p].y-0.19;
+      double high = Object[p].y+0.19+(if k == 2 { 1.6*r } else { 2.0*r });
+      double entry = 0.0;
+      double exit = 0.0;
+      if k == 9 {
+        let x0,x1 = camSlab(dx,fx,pad);
+        let z0,z1 = camSlab(dz,fz,pad);
+        entry = f64.max(x0,z0);
+        exit = f64.min(x1,z1);
+      } else {
+        double along = dx*fx+dz*fz;
+        double side = dx*fz-dz*fx;
+        double d2 = pad*pad-side*side;
+        if d2 < 0.0 { p = Object[p].next; continue; }
+        double half = f64.sqrt(d2);
+        entry = along-half;
+        exit = along+half;
+      }
+      entry = f64.max(entry,(low-y)/slope);
+      exit = f64.min(exit,(high-y)/slope);
+      if entry <= exit && exit > 0.0 && entry > 0.0 {
+        limit = f64.min(limit,entry-0.035);
+      }
+    }
+    p = Object[p].next;
+  }
+  limit
+}
+fn cameraClearance(double x,double z,double y,double span,double slope) : double {
+  double d = 0.0;
+  double limit = span;
+  while d < span {
+    double next = f64.min(span,d+0.145);
+    double gap = y+next*slope-ground(x-next*fx,z-next*fz)-0.31;
+    if gap <= 0.0 {
+      limit = f64.min(limit,d);
+      break;
+    }
+    // A tangential skim of the ridge should pull in gradually. Ignore the
+    // near end where the pivot itself can be quite close to level ground.
+    double margin = f64.min(2.0,next*0.37);
+    if gap < margin {
+      double t = gap/margin;
+      limit = f64.min(limit,math_lerp(d,span,t*t*(3.0-2.0*t)));
+    }
+    d = next;
+  }
+  double pad = widest*1.42+0.38;
+  int a = cell(x-f64.max(0.0,fx*limit)-pad);
+  int last = cell(x-f64.min(0.0,fx*limit)+pad);
+  int finish = cell(z-f64.min(0.0,fz*limit)+pad);
+  while a <= last {
+    int b = cell(z-f64.max(0.0,fz*limit)-pad);
+    while b <= finish {
+      limit = cameraSolids(head(a,b),x,z,y,limit,slope);
+      b = b+1;
+    }
+    a = a+1;
+  }
+  f64.max(0.08,limit)
+}
+
+// Return an attention offset and extra framing room. A nearby boss has
+// priority; behind-the-back threats widen the shot without forcing a turn.
+fn cameraThreat() : (double,double,double) {
+  int p = movers;
+  double strength = 0.0;
+  double a = 0.0;
+  double b = 0.0;
+  while p != 0 {
+    if Object[p].kind == 5 && Object[p].hp > 0 {
+      double x = Object[p].x-tx;
+      double z = Object[p].z-tz;
+      bool boss = Object[p].variant >= 30;
+      double radius = if boss { 14.0 } else { 6.5 };
+      double weight = math_clamp(1.0-(x*x+z*z)/(radius*radius),0.0,1.0);
+      weight = weight*(if boss { 2.2 } else { 0.58 });
+      if weight > strength {
+        strength = weight;
+        a = x*weight*0.117;
+        b = z*weight*0.117;
+      }
+    }
+    p = Object[p].next;
+  }
+  (a,b,strength)
+}
+
+fn view(double dt) {
+  dt = math_clamp(dt,0.0,0.1);
+  if dt == 0.0 && clock == 0.0 {
+    manualTime = 0.0;
+    centreTime = 0.0;
+    stickHeld = false;
+    wantedPitch = pitch;
+    inputYaw = yaw;
+    autoHeading = yaw;
+    leadX = 0.0;
+    leadZ = 0.0;
+    shotWidth = 0.0;
+    extraPitch = 0.0;
+    boom = camDistance;
+  }
+  // Encounter zones write yaw during fixed steps. Manual input wins, and
+  // once the zone steers us, retire any stale stick target.
+  if manualTime > 0.0 || centreTime > 0.0 { yaw = inputYaw; }
+  else if f64.abs(yaw-inputYaw) > 0.000001 { autoHeading = yaw; }
+  fx = math_sin(yaw); fz = math_cos(yaw);
+  tx = math_lerp(oldX,px,debt/STEP);
+  tz = math_lerp(oldZ,pz,debt/STEP);
+  double y = math_lerp(oldY,py,debt/STEP);
+  double air = if grounded || swimming { 0.0 } else { 1.0 };
+  double floor = ground(tx,tz);
+  double targetY = y+1.06;
+  double gain = easeCamera(camFollow*(1.0-0.61*air),dt);
+  focusY = math_clamp(math_lerp(focusY,targetY,gain),targetY-camLag,targetY+camLag);
+  focusY = f64.max(focusY,f64.max(floor+0.49,0.37));
+  if grounded { focusY = f64.max(focusY,y+0.39); }
+  let enemyX,enemyZ,space = cameraThreat();
+  double descent = air*math_clamp(-vy/8.0,0.0,1.0);
+  double opening = math_clamp((y-ground(tx+0.34*vx,tz+0.34*vz))/4.0,0.0,1.0);
+  double assist = if manualTime > 0.0 { 0.0 } else { 1.0 };
+  double bias = assist*(0.11*descent+0.13*opening+space*0.036);
+  extraPitch = math_lerp(extraPitch,bias,easeCamera(4.25,dt));
+  pitch = math_clamp(wantedPitch+extraPitch,0.08,1.16);
+  double anticipation = camLead*(1.0+0.27*descent)/10.0;
+  double follow = easeCamera(camFollow,dt);
+  leadX = math_lerp(leadX,vx*anticipation+enemyX*assist,follow);
+  leadZ = math_lerp(leadZ,vz*anticipation+enemyZ*assist,follow);
+  shotWidth = math_lerp(shotWidth,space*assist+opening*0.72,easeCamera(3.2,dt));
+
+  double c = math_cos(pitch);
+  double slope = math_sin(pitch)/c;
+  double span = (camDistance+shotWidth)*c;
+  double safe = cameraClearance(tx,tz,focusY,span,slope);
+  // A falling pivot can clear a rock at the start of a frame and meet its
+  // top a few frames later. Sample the combined orbit, travel and descent.
+  double wanted = safe;
+  double delta = yaw-priorYaw;
+  double angular = if dt > 0.0 && f64.abs(delta) < 0.26 { math_clamp(delta/dt,-3.0,3.0) } else { 0.0 };
+  priorYaw = yaw;
+  if vx*vx+vz*vz+vy*vy+angular*angular > 0.001 || focusY > targetY+0.1 {
+    double savedX = fx;
+    double savedZ = fz;
+    int i = 1;
+    while i <= 7 {
+      double t = (i as double)*0.055;
+      double x = tx+vx*t;
+      double z = tz+vz*t;
+      double projected = focusY+f64.min(0.0,vy)*t+(targetY-focusY)*easeCamera(camFollow,t);
+      double height = f64.max(0.37,f64.max(ground(x,z)+0.55,projected));
+      fx = math_sin(yaw+angular*t); fz = math_cos(yaw+angular*t);
+      double next = cameraClearance(x,z,height,span,slope);
+      wanted = f64.min(wanted,math_lerp(next,span,t*t*3.0));
+      i = i+1;
+    }
+    fx = savedX; fz = savedZ;
+  }
+  double rate = if wanted < boom*c { 22.0 } else { camDamping };
+  double response = math_lerp(boom,wanted/c,easeCamera(rate,dt));
+  boom = f64.min(safe/c,f64.max(boom-30.0*dt,response));
+  double length = boom*c;
+  ex = tx-length*fx; ey = focusY+length*slope; ez = tz-length*fz;
+  double weight = f64.min(1.0,length*0.18/f64.max(0.18,vec2_length(leadX,leadZ)));
+  aimX = tx+leadX*weight;
+  aimZ = tz+leadZ*weight;
+}
+export fn resetCamera() {
+  yaw = face; pitch = 0.37; wantedPitch = pitch;
+  inputYaw = yaw; autoHeading = yaw;
+  manualTime = 0.0; centreTime = 0.0; stickHeld = false;
+  leadX = 0.0; leadZ = 0.0;
+  shotWidth = 0.0; extraPitch = 0.0;
+  boom = camDistance; focusY = py+1.06;
+  view(0.0);
+}
+export fn cameraPose() : (double,double,double,double,double,double) {
+  (ex,ey,ez,aimX,focusY,aimZ)
+}
+fn draw(int k,double x,double y,double z,double r,double angle,double phase,int variant) {
+  int p = DRAW+visible*Instance.size;
+  Instance[p].kind = k as float;
+  Instance[p].x = x as float; Instance[p].y = y as float; Instance[p].z = z as float;
+  Instance[p].radius = r as float; Instance[p].yaw = angle as float;
+  Instance[p].phase = phase as float; Instance[p].variant = variant as float;
+  visible = visible+1;
+}
+fn batch(int p) {
+  while p != 0 {
+    int k = Object[p].kind;
+    if k > 0 && k <= 12 && Object[p].hp > 0 {
+      double x = Object[p].x; double z = Object[p].z;
+      double a = x-ex; double c = z-ez;
+      double r = Object[p].radius;
+      double along = a*fx+c*fz;
+      double width = if k == 1 { 4.5 } else { r*2.0+1.0 };
+      int lod = render_lod(a*a+c*c,reach*0.5,reach);
+      if (lod < 2 || k == 6) && (k != 8 || lod == 0) && along > -width &&
+         f64.abs(a*fz-c*fx) < (along+width)*across+width {
+        int v = Object[p].variant;
+        if k == 6 && total < requirement(v) { v = -v; }
+        double y = Object[p].y;
+        if k == 3 || k == 4 { y = y+0.11*math_sin(clock*2.7+x); }
+        draw(k,x,y,z,r,Object[p].yaw,clock+x,v);
+      }
+    }
+    p = Object[p].next;
+  }
+}
+export fn scene(double aspect,double quality) : int {
+  visible = 0;
+  reach = 34.0+quality*32.0;
+  across = f64.max(0.85,aspect*0.88)+pitch*0.65;
+  int x = cell(ex-reach);
+  int endX = cell(ex+reach);
+  int endZ = cell(ez+reach);
+  while x <= endX {
+    int z = cell(ez-reach);
+    while z <= endZ { batch(head(x,z)); z = z+1; }
+    x = x+1;
+  }
+  batch(movers);
+  if boom > 0.47 {
+    double phase = if swimming { -2.0 } else if gliding { -3.0 } else if !grounded { -1.0 } else { stride };
+    draw(0,tx,math_lerp(oldY,py,debt/STEP),tz,0.45,face,phase,0);
+  }
+  if burst > 0.0 {
+    int j = 0;
+    while j < 18 {
+      double angle = (j as double)*2.4;
+      double d = (0.55-burst)*3.4;
+      draw(13,burstX+math_sin(angle)*d,burstY+d*(1.4-0.5*d+0.4*math_cos(angle*3.1)),
+        burstZ+math_cos(angle)*d,burst*0.19,angle,clock,0);
+      j = j+1;
+    }
+  }
+  visible
+}

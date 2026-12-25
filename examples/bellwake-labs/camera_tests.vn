@@ -1,0 +1,93 @@
+test "camera clears square crate corners and releases smoothly" {
+  begin(0,0);
+  // At this offset a circular approximation would miss the near corner.
+  add(9,0.96,0.0,-3.0,1.0,0.0,0,0.0,0.0,false);
+  spawn(); resetCamera();
+  assert(ez > -1.78 && ez < -1.6);
+  double first = boom;
+  update(0.016,0.0,0.0,MATH_PI,0.0,false,false,false);
+  assert(boom > first && boom < first+0.5);
+  assert(ez > 0.0);
+}
+
+test "trees rely on renderer fading and rocks constrain the boom" {
+  begin(0,0);
+  add(1,0.0,0.0,-2.0,0.6,0.0,0,0.0,0.0,false);
+  spawn(); resetCamera();
+  assert(boom > 7.3);
+  add(2,0.0,0.0,-3.0,1.45,0.0,0,0.0,0.0,false);
+  view(0.016);
+  assert(ez > -1.33 && ez < -1.15);
+}
+
+test "predictive clearance compresses before reaching a wall" {
+  begin(0,0);
+  add(9,0.0,0.0,-3.0,1.0,0.0,0,0.0,0.0,false);
+  add(0,-2.0,0.0,0.0,0.45,0.0,0,0.0,0.0,false);
+  spawn(); resetCamera();
+  double far = boom;
+  vx = 8.0;
+  view(0.033);
+  assert(boom < far && boom > 2.0 && aimX > tx);
+}
+
+test "camera cannot pass through a terrain ridge" {
+  begin(0,0);
+  f32.store(GROUND+4*(30*65+32),4.0f);
+  spawn(); resetCamera();
+  assert(ez > -3.4 && ez < -2.0);
+  assert(ey > ground(ex,ez)+0.29);
+}
+
+test "held strafe has bounded auto rotation, manual look wins, recenter is smooth" {
+  begin(0,0); spawn(); resetCamera();
+  int i = 0;
+  while i < 90 {
+    steerCamera(0.05,0.0,0.0,1.57,1.0);
+    i = i+1;
+  }
+  assert(yaw > 0.8 && yaw < 0.9);
+  double old = yaw;
+  steerCamera(0.05,0.5,0.0,-1.2,1.0);
+  steerCamera(0.05,0.0,0.0,1.2,1.0);
+  assert(f64.abs(yaw-old-0.5) < 0.00001);
+  recenter();
+  steerCamera(0.05,0.0,0.0,0.0,0.0);
+  assert(yaw < old+0.5 && yaw > 0.0);
+  tuneCamera(6.0,8.0,5.0,0.0,0.0,false);
+  resetCamera();
+  steerCamera(0.1,0.0,0.0,1.0,1.0);
+  assert(yaw == 0.0 && boom == 6.0);
+}
+
+test "manual look suspends a designer camera zone" {
+  begin(0,0);
+  add(14,0.0,0.0,0.0,3.0,1.4,0,0.0,0.0,false);
+  spawn(); resetCamera();
+  update(0.05,0.0,0.0,0.0,0.0,false,false,false);
+  assert(yaw > 0.0 && yaw < 0.05);
+  double old = yaw;
+  update(0.05,0.0,0.0,-0.25,0.0,false,false,false);
+  assert(f64.abs(yaw-old+0.25) < 0.00001);
+}
+
+test "centering eases pitch and rotation, and stops on new input" {
+  begin(0,0); spawn(); resetCamera();
+  steerCamera(0.016,3.0,0.55,0.0,0.0);
+  recenter();
+  update(0.016,0.0,0.0,0.0,0.0,false,false,false);
+  assert(yaw < 3.0 && yaw > 2.99 && pitch > 0.91);
+  update(0.016,0.0,0.0,0.12,0.0,false,false,false);
+  assert(centreTime == 0.0 && yaw > 3.1);
+}
+
+test "a nearby boss widens the shot and falling reveals the landing" {
+  begin(0,0); spawn(); resetCamera();
+  add(5,5.0,0.0,3.0,1.4,0.0,30,0.0,0.0,false);
+  view(0.1);
+  assert(aimX > tx && aimZ > tz && boom > 7.4);
+  double before = pitch;
+  grounded = false; py = 3.0; vy = -8.0; finishPose();
+  view(0.1);
+  assert(pitch > before && focusY < py+1.06 && focusY >= py+1.06-1.15);
+}
