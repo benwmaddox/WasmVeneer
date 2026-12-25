@@ -22,11 +22,11 @@ For an offline copy, run `node examples/minigolf/bundle.mjs` after the build. Op
 
 ## Camera
 
-The camera swings upward to see over a bumper, rail or hill and moves in front of
-nearby pines. It eases back as the obstruction clears. The ball stays at the same
-screen position as the angle changes. The flagstick comes out within two metres
-of the cup or when it would block the camera. The aim and ball physics are independent
-of this adjustment.
+The camera follows the ball at a fixed angle and distance. Shoreline pines sit
+outside its orbit. A gold outline marks the part of the ball hidden by scenery.
+The flagstick comes out within two metres of the cup or when it would block the
+view. After a putt the camera pauses briefly and turns smoothly toward the pin.
+Drag, aim with the arrow keys or press Space to take control mid-turn.
 
 ## Rendering
 

@@ -70,13 +70,14 @@ const draw=(pass,size)=>{
   gl.uniform1i(uniform('pass'),pass)
   gl.drawArrays(gl.TRIANGLES,0,size/16)
 }
-let fixed, yaw, camera, back, drag, charge, last=0, was=0
+const back=4.25, height=2.33, pitch=Math.atan2(height,back)-.292
+let fixed, yaw, turn, drag, charge, last=0, was=0
 function begin(advance){
   canvas.focus()
   fixed=g.reset(advance)
   gl.uniform1i(uniform('course'),g.number())
-  camera=yaw=was=0
-  back=4.25
+  yaw=was=0
+  turn=null
   drag=charge=null
   $('section').hidden=true
   $('#name').textContent=['Beacon Bay','Pine Ridge','Twin Peaks'][g.number()-1]
@@ -96,6 +97,7 @@ $('#next').onclick=()=>begin(true)
 canvas.onpointerdown=e=>{
   if(g.status()||drag||charge||e.button) return
   canvas.focus()
+  turn=null
   canvas.setPointerCapture(e.pointerId)
   drag={x:e.clientX,y:e.clientY,yaw,id:e.pointerId}
 }
@@ -108,6 +110,7 @@ canvas.onpointerup=e=>{if(drag?.id===e.pointerId){drag=null;g.shoot()}}
 canvas.onpointercancel=window.onblur=()=>{drag=charge=null;g.aim(yaw,0)}
 window.onkeydown=e=>{
   if(g.status()||drag||e.target.tagName==='BUTTON')return
+  if(e.code==='Space'||e.key.startsWith('Arrow'))turn=null
   if(e.code==='Space'){e.preventDefault();charge??=performance.now()}
   if(e.key.startsWith('Arrow'))yaw+=({ArrowLeft:-1,ArrowRight:1}[e.key]||0)*(e.shiftKey?.005:.035)
 }
@@ -121,7 +124,16 @@ function render(now){
   g.tick(dt)
   last=now
   const state=g.status(), n=g.number()
-  if(was===1&&!state)yaw=Math.atan2(g.targetX(),g.targetZ())
+  if(was===1&&!state){
+    const delta=Math.atan2(g.targetX(),g.targetZ())-yaw
+    turn={start:yaw,angle:Math.atan2(Math.sin(delta),Math.cos(delta)),elapsed:0}
+  }
+  if(turn){
+    turn.elapsed+=Math.min(dt,.05)
+    const progress=g.turnProgress(turn.angle,turn.elapsed)
+    yaw=turn.start+turn.angle*progress
+    if(progress===1)turn=null
+  }
   if(!state)g.aim(yaw,charge?(now-charge)/1300:g.strength())
   if(state===2&&was!==2){
     $('#result').textContent='Hole 0'+n+' complete'
@@ -140,19 +152,14 @@ function render(now){
   gl.viewport(0,0,w,h)
   const zoom=Math.max(.56,Math.min(.85,.418*h/w))
   gl.uniform2f(uniform('scale'),zoom*w/h,zoom)
-  const delta=yaw-camera
-  camera+=Math.atan2(Math.sin(delta),Math.cos(delta))*(drag||state?1:1-Math.exp(-dt*10))
-  const sx=Math.sin(camera),sz=Math.cos(camera)
-  // Move out of danger immediately, then ease back to the usual follow view.
-  back=Math.min(g.cameraBack(-sx,-sz),4.25-(4.25-back)*Math.exp(-dt*4))
-  const height=Math.sqrt(4.25**2+2.33**2-back**2)
-  const pitch=Math.atan2(height,back)-.292
+  const sx=Math.sin(yaw),sz=Math.cos(yaw)
   gl.uniform2f(uniform('heading'),sx,sz)
   gl.uniform4f(uniform('view'),back,height,Math.cos(pitch),Math.sin(pitch))
   const behind=-(sx*g.targetX()+sz*g.targetZ())
   const across=Math.abs(sz*g.targetX()-sx*g.targetZ())
   const pullPin=g.distance()<2 || (behind>0 && behind<back+1.6 && across<1.6)
   gl.uniform1i(uniform('pullPin'),pullPin)
+  gl.uniform1i(uniform('showBall'),state!==2)
   gl.uniform3f(uniform('ball'),g.ballX(),g.ballY(),g.ballZ())
   gl.uniform1f(uniform('time'),now/1000)
   const bytes=g.frame()

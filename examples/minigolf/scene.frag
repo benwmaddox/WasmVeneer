@@ -4,6 +4,7 @@ precision highp int;
 precision highp sampler2DShadow;
 uniform sampler2DShadow depthMap;
 uniform vec3 ball;
+uniform bool showBall;
 uniform float time;
 uniform int course;
 uniform vec2 heading;
@@ -179,6 +180,12 @@ void main(){
     if(kind==2||kind==3||kind==4)air=lit;
     if((kind==7||kind==0||kind==9)&&color.r>.94&&color.g>.61)air=vec3(1.,.74,.29);
     if(kind==8)air+=vec3(.04,.1,.18)*max(n.y,0.);
+  }
+  // Mark only the hidden part of the ball on the surface blocking it.
+  if(showBall && kind!=2 && length(ray)<length(view.xy)){
+    vec3 centre=vec3(heading.x*view.x,-view.y,heading.y*view.x);
+    float radius=length(centre-d*dot(centre,d))/.145;
+    if(radius<1.)air=mix(air,vec3(1.,.86,.39),.18+.82*smoothstep(.68,.84,radius));
   }
   pixel=vec4(air,1);
 }

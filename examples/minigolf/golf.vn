@@ -119,11 +119,7 @@ export fn tick(double elapsed) {
 
 // Interleaved WebGL vertices. Static scenery stays on the GPU between shots.
 record Vertex { float x; float y; float z; int tint; }
-// The final memory page stores the positions of shoreline pines, off the GPU.
-record Pine { double x; double y; double z; double height; }
-const int TREES = 159 * 65536;
-type Mesh = Buffer(Vertex.size, TREES / Vertex.size);
-global mut int trees = 0;
+type Mesh = Buffer(Vertex.size, 160 * 65536 / Vertex.size);
 global mut int cursor = 0;
 global mut int fixed = 0;
 global mut int material = 0;
@@ -267,13 +263,9 @@ fn shore() {
     ring(a+0.72,b+0.35,t,0.49,0.0,0.19,7,0xc5ad89);
     if i%4 < 2 && sign*a > 5.55 && (sign > 0.0 || t < 3.0 || t > 14.0) {
       double height = 2.2+rand()*3.6;
-      int tree = TREES+trees*Pine.size;
-      Pine[tree].x = a;
-      Pine[tree].y = b;
-      Pine[tree].z = t;
-      Pine[tree].height = height;
-      trees = trees+1;
-      pine(a,b,t,height);
+      double trunk = pineOffset(sign,height);
+      island(trunk,t,1.65,b-0.73);
+      pine(trunk,b,t,height);
     }
     int j = 0;
     while j < 32 {
@@ -391,7 +383,6 @@ fn beginHole(bool advance) {
 export fn reset(bool advance) : int {
   beginHole(advance);
   cursor = 0;
-  trees = 0;
   material = 6;
   scenery();
   material = 0;
@@ -400,61 +391,18 @@ export fn reset(bool advance) : int {
   fixed * Vertex.size
 }
 
-// Swing up on a fixed-radius arc. For a blocker at horizontal distance d,
-// either keep the eye in front of it or clear its top along the whole sightline.
+// Keep the entire camera orbit outside the widest branches, even at a rail.
 const double BACK = 4.25;
-const double ARM = 4.846793;
-fn clearance(double d,double height) : double {
-  if height <= 0.0 || d >= BACK { return BACK; }
-  double near = f64.max(0.0,d);
-  f64.min(BACK,f64.max(near,ARM*near/vec2_length(near,height)))
+fn pineOffset(double sign,double height) : double {
+  double bendLimit = if hole == 0 { -1.15*sign } else if hole == 1 { 2.7*sign } else { 2.2 };
+  sign*(f64.max(0.0,bendLimit)+W+BACK+height*0.27+0.25)
 }
 
-// Intersect a horizontal ray with a padded footprint. Ease into near misses
-// so that turning past a trunk doesn't snap the view to a steep angle.
-fn column(double u,double v,double a,double c,double r,double top) : double {
-  double along = (a-x)*u+(c-z)*v;
-  double side = f64.abs((a-x)*v-(c-z)*u);
-  if along <= 0.0 || side > r+0.6 || along > BACK+r { return BACK; }
-  double entry = along-f64.sqrt(f64.max(0.0,r*r-side*side));
-  double limit = clearance(entry,top-ballY());
-  double fade = math_clamp((side-r)/0.6,0.0,1.0);
-  math_lerp(limit,BACK,f64.max(fade,1.0-math_clamp(along/0.12,0.0,1.0)))
-}
-export fn cameraBack(double u,double v) : double {
-  double limit = BACK;
-  int i = 0;
-  while i < count() {
-    double t = postZ(i);
-    limit = f64.min(limit,column(u,v,postX(i),t,radius(i)+0.115,hill(t)+0.84));
-    i = i+1;
-  }
-  i = 0;
-  while i < trees {
-    int p = TREES+i*Pine.size;
-    double h = Pine[p].height;
-    double a = Pine[p].x;
-    double c = Pine[p].z;
-    double b = Pine[p].y;
-    // Lower boughs spread wider than the crown.
-    limit = f64.min(limit,column(u,v,a,c,h*0.27+0.16,b+h*0.7+0.18));
-    limit = f64.min(limit,column(u,v,a,c,h*0.15+0.16,b+h*1.04+0.18));
-    i = i+1;
-  }
-  // Sample more finely than the narrowest rail, including its raised studs.
-  double d = 0.04;
-  double y = ballY();
-  while d <= limit {
-    double t = z+d*v;
-    double side = f64.abs(x+d*u-bend(t));
-    double edge = f64.max(side-W,f64.max(-2.0-t,t-finish()-2.0));
-    if edge <= 0.5 {
-      double height = hill(t)-y+0.07+0.48*math_clamp((edge+0.13)/0.085,0.0,1.0);
-      limit = f64.min(limit,clearance(d-0.02,height));
-    }
-    d = d+0.04;
-  }
-  limit
+// Pause at rest, then ease through the shortest turn at up to 1.8 radians/s.
+export fn turnProgress(double radians,double elapsed) : double {
+  double duration = f64.max(0.55,f64.abs(radians)/1.2);
+  double t = math_clamp((elapsed-0.24)/duration,0.0,1.0);
+  t*t*(3.0-2.0*t)
 }
 
 export fn ballX() : double { x }
@@ -540,40 +488,32 @@ test "static and dynamic meshes expose byte counts for WebGL" {
   assert(Vertex[bytes].tint >> 24 == 4);
 }
 
-test "the camera clears both end and side rails without changing the shot" {
-  beginHole(false);
-  assert(cameraBack(0.0,-1.0) == BACK);
-  x = W-R;
-  double right = cameraBack(1.0,0.0);
-  assert(right < 1.0 && cameraBack(-1.0,0.0) == BACK);
-  x = 0.0;
-  z = finish()+2.0-R;
-  assert(cameraBack(0.0,1.0) < 1.0);
-  assert(z == finish()+2.0-R && strokes() == 0);
-}
-
-test "a bumper between the ball and eye raises the view on every hole" {
-  int i = 0;
-  while i < 3 {
-    hole = i;
-    z = postZ(0);
-    x = postX(0)+radius(0)+R;
-    double back = cameraBack(-1.0,0.0);
-    assert(back >= 0.0 && back < 0.5);
-    assert(cameraBack(1.0,0.0) > back);
-    i = i+1;
+test "shore pines clear the camera on both banks of every hole" {
+  hole = 0;
+  while hole < 3 {
+    double t = -2.0;
+    while t <= finish()+2.0 {
+      double clearance = W+BACK+5.8*0.27;
+      assert(pineOffset(1.0,5.8)-bend(t) > clearance);
+      assert(bend(t)-pineOffset(-1.0,5.8) > clearance);
+      t = t+0.1;
+    }
+    hole = hole+1;
   }
 }
 
-test "a tree obstructs the sightline even with the eye beyond its trunk" {
-  beginHole(false);
-  trees = 1;
-  Pine[TREES].x = 0.0;
-  Pine[TREES].y = 0.0;
-  Pine[TREES].z = -3.0;
-  Pine[TREES].height = 4.0;
-  assert(cameraBack(0.0,-1.0) < 3.0);
-  assert(cameraBack(0.0,1.0) == BACK);
+test "the return turn pauses, eases and limits speed even for a reversal" {
+  assert(turnProgress(0.1,0.24) == 0.0);
+  assert(turnProgress(-0.1,0.8) == 1.0);
+  double t = 0.0;
+  double previous = 0.0;
+  while t < 3.0 {
+    double next = turnProgress(-MATH_PI,t)*MATH_PI;
+    assert(next >= previous && next-previous <= 0.03001);
+    previous = next;
+    t = t+1.0/60.0;
+  }
+  assert(previous == MATH_PI);
 }
 
 test "a weak tap and a shot in flight" {
