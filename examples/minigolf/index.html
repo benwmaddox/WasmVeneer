@@ -4,18 +4,19 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Cape Pines · Mini Golf</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#122e37;color:white;font:600 15px system-ui;user-select:none}
+*{box-sizing:border-box}body{margin:0;background:#122e37;color:white;font:600 15px "Segoe UI",sans-serif;user-select:none}
 canvas{outline:none;width:100%;height:100dvh;display:block;touch-action:none;cursor:grab}
 canvas:active{cursor:grabbing}
 header,aside,footer,section{position:fixed;display:flex;align-items:center;gap:18px}
-header,aside{top:24px;background:#09232ee8;border:1px solid #ffffff40;border-radius:18px;padding:13px 21px;height:82px;box-shadow:0 5px 22px #13223926}
-header{left:3%}aside{right:3%}b{display:block;font-size:23px;letter-spacing:-.7px}
+header,aside{top:24px;background:linear-gradient(125deg,#071f2bf5,#102935db);border:1px solid #ffffff40;border-radius:15px;padding:13px 21px;height:82px;box-shadow:0 5px 22px #13223926}
+header{left:3%}aside{right:3%}b{display:block;font-size:23px;font-weight:700;letter-spacing:-.7px}
 small{font-size:10px;letter-spacing:2px;text-transform:uppercase;color:#ffda80;font-weight:800}
 i{width:1px;height:36px;background:#ffffff40}button{cursor:pointer;border:none;color:inherit;background:transparent;font:inherit;padding:8px}
 button:hover{color:#ffda80}aside{text-align:center}aside button{font-size:26px;padding:0}
 footer{bottom:0;width:100%;flex-direction:column;gap:10px;padding:60px 0 4vh;background:linear-gradient(transparent,#031c28bd);pointer-events:none;text-shadow:0 1px 4px #152525}
-#bar{width:min(320px,70vw);height:10px;background:#0b2635b3;outline:2px solid #ffffffa1;border-radius:8px;overflow:hidden}
-#fill{height:100%;background:#ffce57;transform-origin:left;transform:scaleX(0)}
+#bar{width:min(320px,70vw);height:10px;background:#0b2635b3;outline:2px solid #ffffffa1;border-radius:8px;overflow:hidden;position:relative}
+#bar:after{content:"";position:absolute;inset:0;background:repeating-linear-gradient(90deg,transparent 0 calc(10% - 2px),#081f2b99 calc(10% - 2px) 10%)}
+#fill{height:100%;background:linear-gradient(90deg,#ffe895,#ffa143);transform-origin:left;transform:scaleX(0)}
 section{inset:0;background:#08252b99;justify-content:center;flex-direction:column;backdrop-filter:blur(6px)}
 [hidden]{display:none}h1{font-size:clamp(36px,6vw,72px);margin:0;letter-spacing:-2px}
 section button{color:#112d31;background:#ffda80;border-radius:40px;padding:14px 32px}section button:hover{color:#112d31;background:white}
@@ -73,6 +74,7 @@ let fixed, yaw, camera, drag, charge, last=0, was=0
 function begin(advance){
   canvas.focus()
   fixed=g.reset(advance)
+  gl.uniform1i(uniform('course'),g.number())
   camera=yaw=was=0
   drag=charge=null
   $('section').hidden=true
@@ -108,7 +110,7 @@ window.onkeydown=e=>{
   if(e.code==='Space'){e.preventDefault();charge??=performance.now()}
   if(e.key.startsWith('Arrow'))yaw+=({ArrowLeft:-1,ArrowRight:1}[e.key]||0)*(e.shiftKey?.005:.035)
 }
-window.onkeyup=e=>{if(e.code==='Space'&&charge){charge=null;g.shoot()}}
+window.onkeyup=e=>{if(e.code==='Space'&&charge){g.aim(yaw,(performance.now()-charge)/1300);charge=null;g.shoot()}}
 function label(id,value){
   const el=$(id)
   if(el.textContent!==String(value))el.textContent=value
@@ -145,8 +147,8 @@ function render(now){
   const bytes=g.frame()
   gl.bufferSubData(gl.ARRAY_BUFFER,fixed,new Uint8Array(g.memory.buffer,fixed,bytes))
   gl.clear(gl.DEPTH_BUFFER_BIT)
-  draw(1,48)
   draw(2,fixed+bytes)
+  draw(1,48)
   requestAnimationFrame(render)
 }
 begin(false)

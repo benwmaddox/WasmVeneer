@@ -11,6 +11,8 @@ python -m http.server 8000 --bind 127.0.0.1 --directory examples/minigolf
 
 Open [Cape Pines](http://127.0.0.1:8000/). Run the physics and round tests with `cargo run -- test examples/minigolf/golf.vn`.
 
+For an offline copy, run `node examples/minigolf/bundle.mjs` after the build. Open `target/Cape-Pines.html` directly in a browser. The optional packaging script checks that the standalone file stays under 1 MB.
+
 ## Playing
 
 - Press anywhere on the course and drag left or right to turn. Pull down to increase power. Release to putt. Return to the starting height before releasing to turn without shooting.

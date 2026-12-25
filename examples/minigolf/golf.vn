@@ -166,17 +166,33 @@ fn drum(double a,double b,double c,double r,double h,int color) {
   ring(a,b,c,r,r,h,32,color);
   ring(a,b+h,c,r,0.0,0.0,32,color);
 }
+// Broken tiers of boughs. Vary the tips independently of the course seed.
 fn pine(double a,double b,double c,double h) {
-  ring(a,b,c,h*0.046,h*0.022,h*0.7,7,0x583833);
+  ring(a,b,c,h*0.029,h*0.01,h*0.88,7,0x583833);
+  material = 8;
   int i = 0;
-  while i < 5 {
-    double t = (i as double)*0.145;
-    double r = h*(0.235-0.22*t);
-    double y = b+h*(0.18+t);
-    ring(a,y-h*0.06,c,0.0,r,h*0.06,9,0x123d39);
-    ring(a,y,c,r,0.0,h*(0.40-0.2*t),9,0x176150+i*0x060802);
+  while i < 10 {
+    double t = (i as double)*0.084;
+    double y = b+h*(0.12+t);
+    double r = h*(0.205-0.199*t);
+    int j = 0;
+    while j < 13 {
+      double u = (j as double)*0.48332+t*31.0+a;
+      double v = u+0.48332;
+      double reach = r*(1.1+0.21*sin(u*17.0+c));
+      double drop = r*(0.22+0.2*cos(v*24.0));
+      int tint = 0x084339+i*0x040703;
+      point(a,y+r*1.72,c,tint+0x152314);
+      point(a+cos(u)*r*0.57,y,c+sin(u)*r*0.57,0x082f30);
+      point(a+cos(u+0.24)*reach,y-drop,c+sin(u+0.24)*reach,tint);
+      point(a,y+r*1.72,c,tint+0x152314);
+      point(a+cos(v)*r*0.57,y,c+sin(v)*r*0.57,0x092f30);
+      point(a+cos(u+0.24)*reach,y-drop,c+sin(u+0.24)*reach,tint);
+      j = j+1;
+    }
     i = i+1;
   }
+  material = 6;
 }
 fn beacon(double a,double b,double c) {
   int i = 0;
@@ -184,6 +200,13 @@ fn beacon(double a,double b,double c) {
     double r = 1.65-(i as double)*0.14;
     ring(a,b+(i as double)*1.65,c,r,r-0.14,1.65,16,if i%2 == 0 { 0xffefd2 } else { 0xdc4930 });
     i = i+1;
+  }
+  drum(a,b+7.99,c,1.17,0.26,0x404054);
+  int floor = 0;
+  while floor < 3 {
+    double y = b+1.1+(floor as double)*2.51;
+    drum(a,y,c-1.50+(floor as double)*0.21,0.17,0.55,0x192137);
+    floor = floor+1;
   }
   drum(a,b+8.25,c,1.39,0.27,0x263444);
   drum(a,b+8.52,c,0.82,1.38,0xffbd4a);
@@ -203,15 +226,10 @@ fn island(double a,double c,double r,double b) {
 }
 fn scenery() {
   seed = 91u;
-  int i = 0;
-  while i < 95 {
-    double t = (i as double)*2.4;
-    double r = 55.0+rand()*60.0;
-    ring(cos(t)*r,-5.0,sin(t)*r,10.0+rand()*24.0,rand()*5.0,4.0+rand()*8.0,7,0x505476);
-    i = i+1;
-  }
   island(-12.0,43.0,7.4,0.2);
+  material = 9;
   beacon(-12.0,0.94,43.0);
+  material = 6;
   forest();
   shore();
 }
@@ -222,11 +240,11 @@ fn forest() {
     double d = 24.0+rand()*31.0;
     double a = cos(t)*d;
     double c = sin(t)*d;
-    if a > 19.0 || a < -19.0 || c < -12.0 {
+    if a > 26.0 || a < -26.0 || c < -12.0 {
       double b = rand()*4.0-2.1;
       island(a,c,6.0,b);
       int j = 0;
-      while j < 8 {
+      while j < 6 {
         pine(a+rand()*6.0-3.0,b+0.7,c+rand()*5.0-2.5,1.5+rand()*3.6);
         j = j+1;
       }
@@ -242,16 +260,18 @@ fn shore() {
     double a = bend(t)+sign*(4.6+rand()*2.7);
     double b = hill(t)-rand()*1.55-0.48;
     island(a,t,1.35+rand()*1.45,b-0.73);
+    ring(a+0.72,b-0.54,t,0.85,0.49,0.89,7,0x796e69);
+    ring(a+0.72,b+0.35,t,0.49,0.0,0.19,7,0xc5ad89);
     if i%4 < 2 && sign*a > 5.55 && (sign > 0.0 || t < 3.0 || t > 14.0) {
-      pine(a,b,t,1.6+rand()*3.4);
+      pine(a,b,t,2.2+rand()*3.6);
     }
     int j = 0;
-    while j < 15 {
+    while j < 32 {
       double u = a+rand()*1.7-0.85;
       double v = t+rand()*1.7-0.85;
       double h = 0.14+rand()*0.45;
-      ring(u,b,v,0.12,0.0,h,5,0x769535);
-      if j%3 == 0 { ring(u,b+h*0.65,v,0.105,0.04,0.11,6,if i%3 == 0 { 0xff7643 } else { 0xffcc43 }); }
+      ring(u,b,v,0.086,0.0,h,4,0x89b134);
+      if j%2 == 0 { ring(u,b+h*0.65,v,0.095,0.0,0.125,6,if i%3 == 0 { 0xff5926 } else if i%3 == 1 { 0xffca32 } else { 0xffeee1 }); }
       j = j+1;
     }
     i = i+1;
@@ -282,8 +302,14 @@ fn course() {
     while s <= 1.0 {
       double a = s*W;
       strip(t,e,a,-0.02,a,0.19,0x713a29);
-      strip(t,e,a,0.19,a,0.23,0xffc779);
-      strip(t,e,a,0.23,a+s*0.38,0.23,if i%8 == 0 { 0xdba35f } else { 0xb56839 });
+      strip(t,e,a,0.19,a+s*0.035,0.23,0xffc779);
+      if i%8 == 0 {
+        double u = t+0.125;
+        double p = bend(u)+a+s*0.19;
+        drum(p,hill(u)+0.228,u,0.091,0.019,0x34282a);
+        drum(p,hill(u)+0.247,u,0.062,0.006,0xffe6a1);
+      }
+      strip(t,e,a+s*0.035,0.23,a+s*0.38,0.23,if i%8 == 0 { 0x935633 } else { 0xa65a31 });
       strip(t,e,a+s*0.38,0.23,a+s*0.38,-4.0,0x633c37);
       s = s+2.0;
     }
@@ -312,8 +338,9 @@ fn obstacles() {
     double b = hill(c);
     double r = radius(i);
     material = 7;
-    drum(a,b-0.45,c,r,0.95,0x184451);
-    drum(a,b+0.29,c,r+0.012,0.075,0xffc35e);
+    drum(a,b-0.45,c,r,0.95,0x236278);
+    drum(a,b+0.10,c,r+0.008,0.028,0xffb646);
+    drum(a,b+0.29,c,r+0.012,0.075,0xffcd60);
     drum(a,b+0.5,c,r,0.11,0xe79649);
     drum(a,b+0.61,c,r-0.09,0.016,0x214555);
     drum(a,b+0.63,c,r*0.64,0.012,0xffc05a);
