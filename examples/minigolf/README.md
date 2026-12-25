@@ -22,6 +22,6 @@ For an offline copy, run `node examples/minigolf/bundle.mjs` after the build. Op
 
 ## Rendering
 
-`golf.vn` builds the terrain, obstacles, scenery and moving meshes in exported memory. Its fixed 5 ms simulation uses the same centre line and height functions as the mesh. Each vertex occupies 16 bytes with three little-endian floats followed by blue, green, red and a material ID.
+`golf.vn` builds the terrain, obstacles, scenery and moving meshes in exported memory. Its fixed 5 ms simulation uses the same centre line and height functions as the mesh. The game uses `std/math` for angles and clamping, `std/vector` for distances and reflections, and `std/buffer` for checked vertex indexing. The cursor counts vertices internally. The exported `reset` and `frame` functions return byte counts for WebGL. Each vertex occupies 16 bytes with three little-endian floats followed by blue, green, red and a material ID.
 
 `index.html` handles browser input, the score display and WebGL calls. It uploads the static mesh and builds the shadow map once per hole. Each frame it updates the dynamic tail of the vertex buffer. The two GLSL shaders handle projection, lighting, surface detail, sky and water.

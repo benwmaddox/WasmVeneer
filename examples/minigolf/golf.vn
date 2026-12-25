@@ -1,6 +1,8 @@
 // Coordinates are metres. Positive z points down the fairway.
 export memory 160;
-const double PI = 3.141592654;
+use "std/math";
+use "std/vector";
+use "std/buffer";
 const double R = 0.145;
 const double W = 3.5;
 global mut int hole = 0;
@@ -17,29 +19,20 @@ global mut double debt = 0.0;
 global mut bool rolling = false;
 global mut bool sunk = false;
 
-fn sin(double a) : double {
-  double b = a - 2.0 * PI * f64.nearest(a / (2.0 * PI));
-  if b > PI * 0.5 { b = PI - b; }
-  if b < -PI * 0.5 { b = -PI - b; }
-  double q = b * b;
-  b * (1.0 - q * (0.166666667 - q * (0.008333333 - q * (0.000198413 - q * 0.000002756))))
-}
-fn cos(double a) : double { sin(a + PI * 0.5) }
-fn length(double a, double b) : double { f64.sqrt(a*a + b*b) }
-fn clamp(double a) : double { f64.min(1.0, f64.max(0.0, a)) }
 fn finish() : double { 16.0 + 3.0 * (hole as double) }
 fn bend(double t) : double {
-  double s = sin(PI * clamp(t / finish()));
+  double phase = MATH_PI * math_clamp(t / finish(), 0.0, 1.0);
+  double s = math_sin(phase);
   if hole == 0 { -1.15*s*s }
   else if hole == 1 { 2.7*s*s }
-  else { 2.2*sin(2.0*PI*clamp(t/finish()))*s }
+  else { 2.2*math_sin(2.0*phase)*s }
 }
 fn hill(double t) : double {
-  double u = clamp((t - 2.0) / (finish() - 4.0));
-  double s = sin(PI*u);
+  double u = math_clamp((t - 2.0) / (finish() - 4.0), 0.0, 1.0);
+  double s = math_sin(MATH_PI*u);
   if hole == 0 { 0.88*s*s + 0.45*u }
   else if hole == 1 { 1.35*s*s - 0.7*u }
-  else { 1.1*sin(2.0*PI*u)*s + 0.8*u }
+  else { 1.1*math_sin(2.0*MATH_PI*u)*s + 0.8*u }
 }
 fn cup() : double { if hole == 1 { -1.4 } else { 1.1 } }
 fn count() : int { 2 + hole }
@@ -53,18 +46,18 @@ export fn status() : int { if sunk { 2 } else { rolling as int } }
 export fn number() : int { hole + 1 }
 export fn strokes() : int { shots }
 export fn score() : int { total + shots }
-export fn distance() : double { length(cup()-x, finish()-z) }
+export fn distance() : double { vec2_length(cup()-x, finish()-z) }
 export fn strength() : double { power }
 export fn aim(double yaw, double force) {
-  if status() == 0 { angle = yaw; power = clamp(force); }
+  if status() == 0 { angle = yaw; power = math_clamp(force, 0.0, 1.0); }
 }
 export fn shoot() {
   if status() != 0 || power < 0.025 { return; }
   shots = shots + 1;
   debt = 0.0;
   rolling = true;
-  vx = sin(angle)*power*12.0;
-  vz = cos(angle)*power*12.0;
+  vx = math_sin(angle)*power*12.0;
+  vz = math_cos(angle)*power*12.0;
   power = 0.0;
 }
 
@@ -72,7 +65,7 @@ export fn shoot() {
 fn bounce(double nx, double nz, double depth) {
   x = x + nx*depth;
   z = z + nz*depth;
-  double d = 1.74*f64.min(0.0, vx*nx + vz*nz);
+  double d = 1.74*f64.min(0.0, vec2_dot(vx, vz, nx, nz));
   vx = vx - nx*d;
   vz = vz - nz*d;
 }
@@ -85,7 +78,7 @@ fn step(double dt) {
   if z > finish()+2.0-R { bounce(0.0, -1.0, z-finish()-2.0+R); }
   double side = x-bend(z);
   double tangent = (bend(z+0.01)-bend(z-0.01))*50.0;
-  double norm = length(1.0,tangent);
+  double norm = vec2_length(1.0,tangent);
   double overlap = (f64.abs(side)-W)/norm + R;
   if overlap > 0.0 {
     double nx = (if side > 0.0 { -1.0 } else { 1.0 })/norm;
@@ -95,11 +88,11 @@ fn step(double dt) {
   while i < count() {
     double dx = x-postX(i);
     double dz = z-postZ(i);
-    double d = length(dx,dz);
+    double d = vec2_length(dx,dz);
     if d < radius(i)+R && d > 0.0 { bounce(dx/d,dz/d,radius(i)+R-d); }
     i = i+1;
   }
-  double speed = length(vx,vz);
+  double speed = vec2_length(vx,vz);
   if distance() < 0.245 && speed < 5.4 {
     sunk = true;
     x = cup();
@@ -125,6 +118,8 @@ export fn tick(double elapsed) {
 }
 
 // Interleaved WebGL vertices. Static scenery stays on the GPU between shots.
+record Vertex { float x; float y; float z; int tint; }
+type Mesh = Buffer(Vertex.size, memory.size() * 65536 / Vertex.size);
 global mut int cursor = 0;
 global mut int fixed = 0;
 global mut int material = 0;
@@ -134,11 +129,13 @@ fn rand() : double {
   (seed as double)/4294967296.0
 }
 fn point(double a,double b,double c,int color) {
-  f32.store(cursor,a as float);
-  f32.store(cursor+4,b as float);
-  f32.store(cursor+8,c as float);
-  i32.store(cursor+12,color | (material << 24));
-  cursor = cursor+16;
+  Mesh mesh = 0;
+  int p = mesh.at(cursor);
+  Vertex[p].x = a as float;
+  Vertex[p].y = b as float;
+  Vertex[p].z = c as float;
+  Vertex[p].tint = color | (material << 24);
+  cursor = cursor+1;
 }
 // A tapered ring, including cones and discs.
 fn ring(double a,double b,double c,double r,double top,double h,int n,int color) {
@@ -147,9 +144,9 @@ fn ring(double a,double b,double c,double r,double top,double h,int n,int color)
   double v = 0.0;
   while i < n {
     i = i+1;
-    double theta = 2.0*PI*(i as double)/(n as double);
-    double p = cos(theta);
-    double q = sin(theta);
+    double theta = 2.0*MATH_PI*(i as double)/(n as double);
+    double p = math_cos(theta);
+    double q = math_sin(theta);
     point(a+u*r,b,c+v*r,color);
     point(a+p*r,b,c+q*r,color);
     point(a+p*top,b+h,c+q*top,color);
@@ -179,15 +176,17 @@ fn pine(double a,double b,double c,double h) {
     while j < 13 {
       double u = (j as double)*0.48332+t*31.0+a;
       double v = u+0.48332;
-      double reach = r*(1.1+0.21*sin(u*17.0+c));
-      double drop = r*(0.22+0.2*cos(v*24.0));
+      double reach = r*(1.1+0.21*math_sin(u*17.0+c));
+      double drop = r*(0.22+0.2*math_cos(v*24.0));
+      double tipX = a+math_cos(u+0.24)*reach;
+      double tipZ = c+math_sin(u+0.24)*reach;
       int tint = 0x084339+i*0x040703;
       point(a,y+r*1.72,c,tint+0x152314);
-      point(a+cos(u)*r*0.57,y,c+sin(u)*r*0.57,0x082f30);
-      point(a+cos(u+0.24)*reach,y-drop,c+sin(u+0.24)*reach,tint);
+      point(a+math_cos(u)*r*0.57,y,c+math_sin(u)*r*0.57,0x082f30);
+      point(tipX,y-drop,tipZ,tint);
       point(a,y+r*1.72,c,tint+0x152314);
-      point(a+cos(v)*r*0.57,y,c+sin(v)*r*0.57,0x092f30);
-      point(a+cos(u+0.24)*reach,y-drop,c+sin(u+0.24)*reach,tint);
+      point(a+math_cos(v)*r*0.57,y,c+math_sin(v)*r*0.57,0x092f30);
+      point(tipX,y-drop,tipZ,tint);
       j = j+1;
     }
     i = i+1;
@@ -212,8 +211,8 @@ fn beacon(double a,double b,double c) {
   drum(a,b+8.52,c,0.82,1.38,0xffbd4a);
   i = 0;
   while i < 12 {
-    double t = (i as double)*PI/6.0;
-    ring(a+0.84*cos(t),b+8.52,c+0.84*sin(t),0.052,0.052,1.4,5,0x273346);
+    double t = (i as double)*MATH_PI/6.0;
+    ring(a+0.84*math_cos(t),b+8.52,c+0.84*math_sin(t),0.052,0.052,1.4,5,0x273346);
     i = i+1;
   }
   ring(a,b+9.9,c,1.27,0.14,0.99,16,0x963331);
@@ -238,8 +237,8 @@ fn forest() {
   while i < 46 {
     double t = rand()*6.28;
     double d = 24.0+rand()*31.0;
-    double a = cos(t)*d;
-    double c = sin(t)*d;
+    double a = math_cos(t)*d;
+    double c = math_sin(t)*d;
     if a > 26.0 || a < -26.0 || c < -12.0 {
       double b = rand()*4.0-2.1;
       island(a,c,6.0,b);
@@ -357,7 +356,7 @@ fn obstacles() {
     i = i+1;
   }
 }
-export fn reset(bool advance) : int {
+fn beginHole(bool advance) {
   if advance && sunk && hole < 2 {
     total = total+shots;
     hole = hole+1;
@@ -374,18 +373,18 @@ export fn reset(bool advance) : int {
   angle = 0.0;
   rolling = false;
   sunk = false;
+}
+
+export fn reset(bool advance) : int {
+  beginHole(advance);
   cursor = 0;
   material = 6;
   scenery();
   material = 0;
   course();
   fixed = cursor;
-  fixed
+  fixed * Vertex.size
 }
-
-
-
-
 
 export fn ballX() : double { x }
 export fn ballY() : double { hill(z)+R }
@@ -393,22 +392,22 @@ export fn ballZ() : double { z }
 export fn targetX() : double { cup()-x }
 export fn targetZ() : double { finish()-z }
 fn cloth(double t,double v) {
-  point(cup()+t*1.23,hill(finish())+2.87-v*0.81+0.06*t*sin(7.0*t-clock*4.0),
-        finish()+0.18*t*sin(9.0*t-clock*4.0),0xff3823);
+  point(cup()+t*1.23,hill(finish())+2.87-v*0.81+0.06*t*math_sin(7.0*t-clock*4.0),
+        finish()+0.18*t*math_sin(9.0*t-clock*4.0),0xff3823);
 }
 export fn frame() : int {
   cursor = fixed;
   material = 4;
   int i = 0;
   while i < 16 {
-    double a = (i as double)/16.0;
-    double b = a+0.0625;
-    cloth(a,0.0);
-    cloth(b,0.0);
-    cloth(a,1.0);
-    cloth(b,0.0);
-    cloth(a,1.0);
-    cloth(b,1.0);
+    double t = (i as double)/16.0;
+    double e = t+0.0625;
+    cloth(t,0.0);
+    cloth(e,0.0);
+    cloth(t,1.0);
+    cloth(e,0.0);
+    cloth(t,1.0);
+    cloth(e,1.0);
     i = i+1;
   }
   // A flock glides over the bay.
@@ -416,10 +415,10 @@ export fn frame() : int {
   int bird = 0;
   while bird < 7 {
     double k = bird as double;
-    double bx = 7.0 + k*0.93 + 4.0*sin(clock*0.14);
-    double by = 6.0 + sin(k*1.3) + 0.4*cos(clock*0.41+k);
-    double w = 36.0+2.0*cos(k);
-    double wing = 0.19*sin(clock*3.4+k);
+    double bx = 7.0 + k*0.93 + 4.0*math_sin(clock*0.14);
+    double by = 6.0 + math_sin(k*1.3) + 0.4*math_cos(clock*0.41+k);
+    double w = 36.0+2.0*math_cos(k);
+    double wing = 0.19*math_sin(clock*3.4+k);
     double side = -1.0;
     while side < 2.0 {
       point(bx,by,w,0x283242);
@@ -433,9 +432,10 @@ export fn frame() : int {
     material = 2;
     i = -12;
     while i < 12 {
-      double t = (i as double)*PI/24.0;
-      double e = t+PI/24.0;
-      ring(x,ballY()+R*sin(t),z,R*cos(t),R*cos(e),R*(sin(e)-sin(t)),48,0xffffff);
+      double t = (i as double)*MATH_PI/24.0;
+      double e = t+MATH_PI/24.0;
+      double s = math_sin(t);
+      ring(x,ballY()+R*s,z,R*math_cos(t),R*math_cos(e),R*(math_sin(e)-s),48,0xffffff);
       i = i+1;
     }
     if !rolling {
@@ -443,12 +443,12 @@ export fn frame() : int {
       i = 0;
       while i < 14 {
         double d = 0.38+(i as double)*0.28;
-        double u = x+d*sin(angle);
-        double v = z+d*cos(angle);
+        double u = x+d*math_sin(angle);
+        double v = z+d*math_cos(angle);
         if f64.abs(u-bend(v)) > W || v < -2.0 || v > finish()+2.0 { break; }
         int j = 0;
         while j < count() {
-          if length(u-postX(j),v-postZ(j)) < radius(j) { break; }
+          if vec2_length(u-postX(j),v-postZ(j)) < radius(j) { break; }
           j = j+1;
         }
         if j < count() { break; }
@@ -458,14 +458,19 @@ export fn frame() : int {
     }
   }
   material = 0;
-  cursor-fixed
+  (cursor-fixed) * Vertex.size
 }
 
-
-
+test "static and dynamic meshes expose byte counts for WebGL" {
+  int bytes = reset(false);
+  int tail = frame();
+  assert(Vertex.size == 16 && bytes > 0 && tail > 0);
+  assert(bytes % 48 == 0 && tail % 48 == 0);
+  assert(Vertex[bytes].tint >> 24 == 4);
+}
 
 test "a weak tap and a shot in flight" {
-  assert(reset(false) > 0);
+  beginHole(false);
   aim(0.0,0.01);
   shoot();
   assert(strokes() == 0);
@@ -487,7 +492,7 @@ test "the rail reflects an outgoing ball and absorbs energy" {
 }
 
 test "a complete round, including a downhill bank and a short return putt" {
-  assert(reset(false) > 0);
+  beginHole(false);
   int i = 0;
   while i < 4 {
     if i == 0 { aim(0.14,0.74); }
@@ -504,7 +509,7 @@ test "a complete round, including a downhill bank and a short return putt" {
     if i == 2 { assert(!sunk && distance() < 1.3); }
     else {
       assert(sunk);
-      assert(reset(true) > 0);
+      beginHole(true);
     }
     i = i+1;
   }
