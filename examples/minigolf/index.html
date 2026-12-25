@@ -70,12 +70,13 @@ const draw=(pass,size)=>{
   gl.uniform1i(uniform('pass'),pass)
   gl.drawArrays(gl.TRIANGLES,0,size/16)
 }
-let fixed, yaw, camera, drag, charge, last=0, was=0
+let fixed, yaw, camera, back, drag, charge, last=0, was=0
 function begin(advance){
   canvas.focus()
   fixed=g.reset(advance)
   gl.uniform1i(uniform('course'),g.number())
   camera=yaw=was=0
+  back=4.25
   drag=charge=null
   $('section').hidden=true
   $('#name').textContent=['Beacon Bay','Pine Ridge','Twin Peaks'][g.number()-1]
@@ -141,7 +142,17 @@ function render(now){
   gl.uniform2f(uniform('scale'),zoom*w/h,zoom)
   const delta=yaw-camera
   camera+=Math.atan2(Math.sin(delta),Math.cos(delta))*(drag||state?1:1-Math.exp(-dt*10))
-  gl.uniform2f(uniform('heading'),Math.sin(camera),Math.cos(camera))
+  const sx=Math.sin(camera),sz=Math.cos(camera)
+  // Move out of danger immediately, then ease back to the usual follow view.
+  back=Math.min(g.cameraBack(-sx,-sz),4.25-(4.25-back)*Math.exp(-dt*4))
+  const height=Math.sqrt(4.25**2+2.33**2-back**2)
+  const pitch=Math.atan2(height,back)-.292
+  gl.uniform2f(uniform('heading'),sx,sz)
+  gl.uniform4f(uniform('view'),back,height,Math.cos(pitch),Math.sin(pitch))
+  const behind=-(sx*g.targetX()+sz*g.targetZ())
+  const across=Math.abs(sz*g.targetX()-sx*g.targetZ())
+  const pullPin=g.distance()<2 || (behind>0 && behind<back+1.6 && across<1.6)
+  gl.uniform1i(uniform('pullPin'),pullPin)
   gl.uniform3f(uniform('ball'),g.ballX(),g.ballY(),g.ballZ())
   gl.uniform1f(uniform('time'),now/1000)
   const bytes=g.frame()

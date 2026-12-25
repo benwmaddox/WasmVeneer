@@ -20,6 +20,14 @@ For an offline copy, run `node examples/minigolf/bundle.mjs` after the build. Op
 - White dots show the initial direction. Hills and banks change the path. A fast shot can skip the cup. The camera turns toward the pin when the ball stops.
 - Finish all three holes in 12 strokes for par. The circular arrow restarts the round.
 
+## Camera
+
+The camera swings upward to see over a bumper, rail or hill and moves in front of
+nearby pines. It eases back as the obstruction clears. The ball stays at the same
+screen position as the angle changes. The flagstick comes out within two metres
+of the cup or when it would block the camera. The aim and ball physics are independent
+of this adjustment.
+
 ## Rendering
 
 `golf.vn` builds the terrain, obstacles, scenery and moving meshes in exported memory. Its fixed 5 ms simulation uses the same centre line and height functions as the mesh. The game uses `std/math` for angles and clamping, `std/vector` for distances and reflections, and `std/buffer` for checked vertex indexing. The cursor counts vertices internally. The exported `reset` and `frame` functions return byte counts for WebGL. Each vertex occupies 16 bytes with three little-endian floats followed by blue, green, red and a material ID.

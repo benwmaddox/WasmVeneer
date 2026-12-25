@@ -7,6 +7,7 @@ uniform vec3 ball;
 uniform float time;
 uniform int course;
 uniform vec2 heading;
+uniform vec4 view;
 uniform int pass;
 in vec3 world,color,ray,light;
 flat in int kind;
@@ -83,7 +84,7 @@ vec3 sky(vec3 d){
       }
     }
   }else{
-    vec2 p=d.xz*(-6.-ball.y)/min(d.y,-.001)+ball.xz-heading*4.25;
+    vec2 p=d.xz*(-3.67-ball.y-view.y)/min(d.y,-.001)+ball.xz-heading*view.x;
     float wave=noise(p*vec2(.42,3.)+time*.45)*.73+.27*noise(p*vec2(1.,10.)-time*.58);
     float shine=pow(max(0.,dot(normalize(d.xz),normalize(sun.xz))),72.);
     c=mix(vec3(.15,.39,.52),vec3(.04,.69,.68),smoothstep(.025,.55,-d.y));
@@ -106,7 +107,6 @@ void main(){
   if(pass==0){pixel=vec4(1);return;}
   vec3 d=normalize(ray);
   if(kind==5){pixel=vec4(sky(d),1);return;}
-  if(((kind==6||kind==8) && length(ray)<4.3)||(kind==7 && length(ray)<4.5 && abs(d.y+.48)<.18)) discard;
   vec3 n=normalize(cross(dFdy(world),dFdx(world)));
   vec3 l=normalize(vec3(.94,1,.62));
   vec3 c=color;
