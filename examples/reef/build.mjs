@@ -6,7 +6,7 @@ process.chdir(fileURLToPath(new URL('../../',import.meta.url)))
 const read=name=>readFileSync('examples/reef/'+name,'utf8')
 mkdirSync('target',{recursive:true})
 const path='target/tideglass'
-writeFileSync(path+'.vn',['ocean','scene','animals','habitat','tests'].map(n=>read(n+'.vn')).join('\n'))
+writeFileSync(path+'.vn',['ocean','collision','scene','animals','habitat','tests'].map(n=>read(n+'.vn')).join('\n'))
 const run=(...args)=>execFileSync('cargo',['run','--quiet','--release','--',...args],{stdio:'inherit'})
 run('build',path+'.vn','-o',path+'.wasm')
 if(process.argv.includes('--test'))run('test',path+'.vn')

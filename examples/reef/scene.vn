@@ -31,7 +31,20 @@ fn shoal(int species,double a,double b,double c,double r,int n,double size,doubl
     double v = c+r*math_sin(t)+math_cos(k*4.9)*1.8;
     if visible(u,v,size,f64.min(24.0,reach+size*5.0)) {
       double h = f64.max(bed(u,v)+1.25,b+math_cos(k*2.4+time*0.47)*0.87);
-      place(species,u,h,v,size*(0.93+0.16*math_cos(k*3.1)),-t,0.13*math_sin(time+k),k,0.92+0.1*math_sin(k));
+      double scale = size*(0.93+0.16*math_cos(k*3.1));
+      double radius = animalRadius(species)*scale;
+      h = clearHeight(u,v,radius,h);
+      double separation = radius+0.72;
+      double gap = (u-px)*(u-px)+(v-pz)*(v-pz);
+      if gap < separation*separation {
+        double lift = f64.sqrt(separation*separation-gap);
+        if h >= py { h = f64.max(h,py+lift); }
+        else if h > py-lift {
+          double below = clearHeight(u,v,radius,py-lift);
+          h = if below > py-lift { py+lift } else { below };
+        }
+      }
+      place(species,u,h,v,scale,-t,0.13*math_sin(time+k),k,0.92+0.1*math_sin(k));
     }
     j = j+1;
   }

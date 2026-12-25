@@ -55,6 +55,7 @@ gl.uniform1i(u.pass,1);gl.viewport(0,0,2048,2048);gl.clear(gl.DEPTH_BUFFER_BIT)
 for(let i=7;i<=18;i++)draw(i)
 gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.bindTexture(gl.TEXTURE_2D,tex)
 gl.uniform1i(u.pass,0)
+let boom=1,showFish=true
 let quality=innerWidth<800?.82:1,last=0,frames=0,sample=0
 let mode=0,turn=0,tilt=0,cruise=false,drag=null,press=0,lastTap=0,muted=true
 const keys=new Set(), touches=new Set()
@@ -167,17 +168,16 @@ function frame(now){
  if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}
  gl.viewport(0,0,w,h)
  gl.uniform1f(u.time,t);gl.uniform1f(u.aspect,w/h);gl.uniform1f(u.range,radius);gl.uniform1f(u.swim,g.velocity())
- let back=w<h?3.25:2.78
- for(let i=0;i<6;i++){
-   const ex=x-s*(back*b+.54*a),ez=z-c*(back*b+.54*a),ey=y-back*a+.54*b
-   if(ey>g.floorAt(ex,ez)+.29&&ey<13.98)break
-   back*=.82
- }
+ const back=w<h?3.25:2.78
+ const dx=-s*(back*b+.54*a),dy=-back*a+.54*b,dz=-c*(back*b+.54*a)
+ // Retract immediately, ease back out. Switch to the fish's view in tight spaces.
+ boom=Math.min(g.camera(dx,dy,dz),boom+dt*1.4)
+ showFish=boom*back>(showFish?1.08:1.38)
  gl.uniform3f(u.player,x,y,z)
- gl.uniform3f(u.eye,x-s*(back*b+.54*a),Math.min(13.97,y-back*a+.54*b),z-c*(back*b+.54*a))
+ gl.uniform3f(u.eye,x+dx*boom,y+dy*boom,z+dz*boom)
  gl.uniform3f(u.look,s*b,a,c*b);gl.uniform3f(u.up,-s*a,b,-c*a);gl.uniform3f(u.right,c,0,-s)
  gl.clear(gl.DEPTH_BUFFER_BIT)
- draw(0)
+ if(showFish)draw(0)
  for(let i=1;i<=20;i++)draw(i)
  gl.uniform1i(u.kind,22);gl.drawArrays(gl.TRIANGLES,0,3)
  gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);draw(21);gl.disable(gl.BLEND)

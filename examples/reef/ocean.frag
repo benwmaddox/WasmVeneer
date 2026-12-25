@@ -52,7 +52,6 @@ void main(){
    frag=vec4(.71,1.,.98,a);return;
  }
  vec3 n=normalize(cross(dFdy(P),dFdx(P)));
- if(kind>=7&&kind<=18&&(dist<2.32||length(P-player)<.85))discard;
  vec2 q=P.xz-.35*P.y*vec2(1.,.69);
  float shadow=texture(shadows,vec3(q/92.+.5,.5-P.y/40.-.0018));
  float caustic=lace(q*.82+time*.047)+.42*lace(q*1.52-time*.055);

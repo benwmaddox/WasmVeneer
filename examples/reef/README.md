@@ -20,6 +20,8 @@ code, and checks the gzip size against 4,000,000 bytes. No asset server is neede
   animate the fish and plants and shade the reef, particles and water surface.
 - `tests.vn` checks challenge transitions in exact and optimized WebAssembly.
 
-The seabed limits swimming depth. Coral and decorative rocks are scenery, so the fish
-can swim through dense formations. The mobile quality setting reduces distant colonies
+The swimmer slides around solid reef formations and over their tops. The game
+uses rounded contact against columns measured from each mesh, including plant sway.
+The camera retracts when blocked and switches to first person in narrow gaps.
+Schooling animals give the swimmer room. The mobile quality setting reduces distant colonies
 and render resolution as frame time rises.

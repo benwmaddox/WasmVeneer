@@ -18,3 +18,33 @@ test "a stationary swimmer encounters the shark" {
   restart(0);
   assert(life() == 1.0 && collected() == 0 && outcome() == 0);
 }
+
+test "dash stops at a reef wall and a clear far endpoint does not fool the camera" {
+  // A single known column in the camera path, with water beyond it.
+  plant(14,0.0,1.6,1.0);
+  Colony[GARDEN].radius = 0.45;
+  Colony[GARDEN].top = 4.0;
+  double fraction = camera(0.0,0.54,3.25);
+  assert(fraction > 0.2 && fraction < 0.3);
+  swimStep(5.0);
+  assert(pz > 0.4 && pz < 0.48);
+  fx = 1.0;
+  fz = 0.0;
+  swimStep(2.0);
+  assert(px > 1.99);
+  assert(camera(0.0,0.54,3.25) == 1.0);
+}
+test "swimming over a formation and diving onto its cap" {
+  plant(7,0.0,1.0,1.0);
+  Colony[GARDEN].radius = 0.6;
+  Colony[GARDEN].top = 2.3;
+  swimStep(1.0);
+  pitch = -MATH_PI*0.5;
+  swimStep(2.0);
+  assert(py >= 2.3+BODY && py < 3.0);
+}
+test "camera clears wildlife and seabed" {
+  place(3,0.0,3.1,-1.5,1.0,0.0,0.0,0.0,1.0);
+  assert(camera(0.0,0.0,-3.0) < 0.25);
+  assert(camera(0.0,-3.1,0.1) < 1.0);
+}

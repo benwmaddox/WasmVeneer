@@ -1,0 +1,175 @@
+// Vertical bounds include the full sway of flexible plants in ocean.vert.
+fn measure(int kind) {
+  double radius = 0.0;
+  double height = 0.0;
+  int i = 0;
+  while i < vertices {
+    int p = MODEL+i*Vertex.size;
+    double a = Vertex[p].x as double;
+    double b = Vertex[p].y as double;
+    double c = Vertex[p].z as double;
+    double sway = if kind == 11 || kind == 12 || kind == 13 || kind == 16 { 0.15*f64.abs(b) } else { 0.0 };
+    radius = f64.max(radius,f64.sqrt(a*a+c*c)+sway);
+    height = f64.max(height,b);
+    i = i+1;
+  }
+  int addr = BOUNDS+(kind-7)*16;
+  f64.store(addr,radius);
+  f64.store(addr+8,height);
+}
+
+// Six-metre cells. Only the immediate neighbours can intersect a swimmer.
+fn gridCell(double a,double c) : int {
+  GRID+4*((((c+48.0)/6.0) as int)*16+(((a+48.0)/6.0) as int))
+}
+fn neighbour(int cell,int i) : int {
+  i32.load(cell+4*((i/3-1)*16+i%3-1))
+}
+fn animalRadius(int kind) : double {
+  if kind == 20 { 1.0 } else if kind == 4 { 0.82 } else if kind == 3 { 0.63 } else { 0.57 }
+}
+
+// Keep pearls and wildlife above the local canopy. Taper the extra clearance
+// beyond the footprint so schools rise smoothly when approaching a colony.
+fn clearHeight(double a,double c,double margin,double base) : double {
+  double h = base;
+  int cell = gridCell(a,c);
+  int i = 0;
+  while i < 9 {
+    int p = neighbour(cell,i);
+    while p != 0 {
+      double top = Colony[p].top+margin*0.58;
+      if top > h {
+        double u = a-Colony[p].x;
+        double v = c-Colony[p].z;
+        double r = Colony[p].radius+margin;
+        if u*u+v*v < (r+2.0)*(r+2.0) {
+          h = f64.max(h,top-1.6*f64.max(0.0,f64.sqrt(u*u+v*v)-r));
+        }
+      }
+      p = Colony[p].next;
+    }
+    i = i+1;
+  }
+  h
+}
+
+// Sphere against a capped cylinder rooted in the seabed. Project out along
+// the contact normal, leaving tangential motion free for sliding.
+const double BODY = 0.68;
+fn resolveReef() : bool {
+  int cell = gridCell(px,pz);
+  bool hit = false;
+  int i = 0;
+  while i < 9 {
+    int p = neighbour(cell,i);
+    while p != 0 {
+      double h = f64.max(0.0,py-Colony[p].top);
+      if h < BODY {
+        double a = px-Colony[p].x;
+        double c = pz-Colony[p].z;
+        double r = Colony[p].radius;
+        double d = f64.sqrt(a*a+c*c);
+        double side = f64.max(0.0,d-r);
+        double gap = f64.sqrt(side*side+h*h);
+        if gap < BODY {
+          hit = true;
+          if gap < 0.000001 {
+            py = Colony[p].top+BODY+0.001;
+          } else {
+            double push = (BODY+0.001-gap)/gap;
+            double outward = push*side/f64.max(d,0.000001);
+            px = px+a*outward;
+            pz = pz+c*outward;
+            py = py+h*push;
+          }
+        }
+      }
+      p = Colony[p].next;
+    }
+    i = i+1;
+  }
+  hit
+}
+fn swimStep(double travel) {
+  double flat = math_cos(pitch);
+  double rise = math_sin(pitch);
+  while travel > 0.0 {
+    double step = f64.min(travel,0.16);
+    travel = travel-step;
+    double oldX = px;
+    double oldY = py;
+    double oldZ = pz;
+    px = px+step*fx*flat;
+    pz = pz+step*fz*flat;
+    py = py+step*rise;
+    int i = 0;
+    while i < 5 {
+      double r = f64.sqrt(px*px+pz*pz);
+      if r > 34.0 { px = px*34.0/r; pz = pz*34.0/r; }
+      py = math_clamp(py,bed(px,pz)+1.1,12.8);
+      if !resolveReef() { break; }
+      i = i+1;
+    }
+    if i == 5 { px = oldX; py = oldY; pz = oldZ; return; }
+  }
+}
+
+// Intersect the entire camera boom with nearby columns, including the near
+// plane's margin. A clear endpoint alone can be on the far side of a rock.
+fn clipColumn(double u,double v,double w,double a,double c,double top,double radius,double limit) : double {
+  double x0 = px-a;
+  double z0 = pz-c;
+  double q = u*u+w*w;
+  double dot = x0*u+z0*w;
+  double det = dot*dot-q*(x0*x0+z0*z0-radius*radius);
+  if det < 0.0 { return limit; }
+  double root = f64.sqrt(det);
+  double enter = f64.max(0.0,(-dot-root)/q);
+  double leave = f64.min(limit,(-dot+root)/q);
+  if v < 0.0 { enter = f64.max(enter,(top-py)/v); }
+  if enter <= leave && py+v*enter <= top+0.00001 { return enter; }
+  limit
+}
+export fn camera(double u,double v,double w) : double {
+  double limit = 1.0;
+  int cell = gridCell(px,pz);
+  int i = 0;
+  while i < 9 {
+    int p = neighbour(cell,i);
+    while p != 0 {
+      limit = clipColumn(u,v,w,Colony[p].x,Colony[p].z,Colony[p].top+0.24,Colony[p].radius+0.24,limit);
+      p = Colony[p].next;
+    }
+    i = i+1;
+  }
+  double len = f64.sqrt(u*u+v*v+w*w);
+  int k = 1;
+  while k <= 20 {
+    if k == 7 { k = 20; }
+    int n = i32.load(COUNTS+k*4);
+    int j = 0;
+    while j < n {
+      int addr = POSES+(k*256+j)*Pose.size;
+      double a = (Pose[addr].x as double)-px;
+      double b = (Pose[addr].y as double)-py;
+      double c = (Pose[addr].z as double)-pz;
+      double r = (Pose[addr].scale as double)*animalRadius(k)+0.21;
+      double along = (u*a+v*b+w*c)/len;
+      double disc = r*r-a*a-b*b-c*c+along*along;
+      if disc > 0.0 && along > 0.0 {
+        limit = f64.min(limit,f64.max(0.0,(along-f64.sqrt(disc))/len));
+      }
+      j = j+1;
+    }
+    k = k+1;
+  }
+  i = 1;
+  while i <= 24 {
+    double t = (i as double)*limit/24.0;
+    double h = py+t*v;
+    if h < bed(px+t*u,pz+t*w)+0.38 || h > 13.91 { return limit*((i-1) as double)/24.0; }
+    i = i+1;
+  }
+  limit
+}
