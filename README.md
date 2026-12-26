@@ -296,6 +296,15 @@ worked out, the compiler checks that each region fits in the first memory (its m
 one), and that no data, written with `data` or by a `build` block, starts in a region and runs on
 into bytes no region holds. (Zero bytes need no data, so a stray write of zeros is not seen.)
 
+Each layout block starts at zero. Give later blocks an explicit base with `at`.
+The compiler rejects overlapping nonempty regions across blocks.
+
+For typed addresses, declare `type WeekdayRef = &Weekday;` after the record.
+For example, `WeekdayRef p = WeekdayRef.unchecked(WEEKDAYS);` allows a read
+or write through `Weekday[p]`. Using that reference to address a different
+record is a compile error. References store an ordinary memory32 offset.
+Raw integer addresses remain available. Check bounds and lifetime separately.
+
 **Records** name the fields of something kept in memory. Fields follow one another with no
 padding, so a record is exactly as written. `Weekday[p].rest` reads a field and
 `Weekday[p].rest = r;` writes it: each is one load or store with the field's offset in

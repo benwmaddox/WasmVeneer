@@ -52,6 +52,7 @@ fn parse_all(src: &str) -> Result<(Module, Vec<TestInfo>, Vec<RecordInfo>), Stri
         datas: 0,
         elems: 0,
         records: HashMap::new(),
+        has_record_refs: false,
         regions: HashSet::new(),
         user_types: HashMap::new(),
         templates: HashMap::new(),
@@ -216,6 +217,7 @@ struct Parser {
     regions: HashSet<String>,
     /// The `record`s declared so far, by name: their fields in order.
     records: HashMap<String, Vec<RecordField>>,
+    has_record_refs: bool,
     /// The types defined in source so far (`type Lane { ... }`), by name: the name as `Ty::User` holds it, and
     /// the word for its stored type (`uint8`, say), which a record field of the type is stored as.
     user_types: HashMap<String, (&'static str, String)>,
@@ -711,6 +713,38 @@ impl Parser {
                 self.template()?;
                 continue;
             }
+            // A nominal memory32 address. Its target is checked at record
+            // accesses before lowering to the same loads and stores as an int.
+            if self.is_kw("type")
+                && matches!(self.peek_at(1), Tok::Ident(_))
+                && matches!(self.peek_at(2), Tok::Punct("="))
+                && matches!(self.peek_at(3), Tok::Punct("&"))
+            {
+                self.next();
+                let name = self.ident()?;
+                if self.user_types.contains_key(&name) || self.records.contains_key(&name) {
+                    return self.err(format!("{name} is declared twice"));
+                }
+                self.expect_punct("=")?;
+                self.expect_punct("&")?;
+                let target = self.ident()?;
+                if !self.records.contains_key(&target) {
+                    return self.err(format!(
+                        "{name} requires a previously declared record, got {target}"
+                    ));
+                }
+                self.expect_punct(";")?;
+                self.has_record_refs = true;
+                let ty: &'static str = Box::leak(name.clone().into_boxed_str());
+                self.user_types.insert(name.clone(), (ty, "int".into()));
+                items.push(Item::UserType(UserType {
+                    name,
+                    stored: Ty::Int,
+                    record: Some(target),
+                    members: vec![],
+                }));
+                continue;
+            }
             // `type Lane = Range(0, 64);`: an instance, which becomes `type Lane { ... }` right here
             if self.is_kw("type")
                 && matches!(self.peek_at(1), Tok::Ident(_))
@@ -949,6 +983,7 @@ impl Parser {
         Ok(UserType {
             name,
             stored,
+            record: None,
             members,
         })
     }
@@ -1424,7 +1459,10 @@ impl Parser {
         let fields = self.records.get(&record).cloned().unwrap_or_default();
         self.next();
         self.expect_punct("[")?;
-        let at = self.expr()?;
+        let mut at = self.expr()?;
+        if self.has_record_refs {
+            at = Expr::Call(format!("address:{record}"), vec![at]);
+        }
         self.expect_punct("]")?;
         self.expect_punct(".")?;
         // `Entry[p].flags.lane()`: the field is `flags`, and `.lane()` a method on it (split from the one name the

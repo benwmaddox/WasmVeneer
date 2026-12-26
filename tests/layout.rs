@@ -169,3 +169,55 @@ fn layout_sizes_and_checks() {
         "{e}"
     );
 }
+
+#[test]
+fn typed_record_addresses_keep_nominal_identity_and_erase_to_offsets() {
+    let defs = "memory 1; record Health { int hp; } record Mana { int mp; }
+                type HeartPtr = &Health; type ManaPtr = &Mana;";
+    let functions = "fn heal(HeartPtr p) { Health[p].hp = Health[p].hp + 2; }
+                     export fn f(int p):int {
+                         HeartPtr h = HeartPtr.unchecked(p);
+                         Health[h].hp = 40; heal(h); Health[p].hp
+                     }";
+    for mode in [Mode::Exact, Mode::Optimize] {
+        let bytes = compile_source(&format!("{defs}{functions}"), mode).unwrap();
+        let (mut store, inst) = instance(&bytes);
+        assert_eq!(
+            inst.get_typed_func::<i32, i32>(&store, "f")
+                .unwrap()
+                .call(&mut store, 16)
+                .unwrap(),
+            42
+        );
+        for bad in [
+            "fn bad(ManaPtr p):int { Health[p].hp }",
+            "fn bad(ManaPtr p) { Health[p].hp = 3; }",
+            "fn bad(ManaPtr p) { heal(p); }",
+        ] {
+            let error = compile_source(&format!("{defs}{functions}{bad}"), mode).unwrap_err();
+            assert!(error.contains("ManaPtr"), "{error}");
+        }
+    }
+    assert!(
+        compile_source("type Unknown = &Missing;", Mode::Exact)
+            .unwrap_err()
+            .contains("record")
+    );
+}
+
+#[test]
+fn independent_layout_blocks_cannot_alias_or_wrap() {
+    for mode in [Mode::Exact, Mode::Optimize] {
+        let first = "memory 1; layout { A at 64: 16; }";
+        compile_source(&format!("{first} layout {{ B at 32: 32; }}"), mode).unwrap();
+        compile_source(&format!("{first} layout {{ EMPTY at 65: 0; }}"), mode).unwrap();
+        let err = compile_source(&format!("{first} layout {{ B at 63: 2; }}"), mode).unwrap_err();
+        assert!(
+            err.contains("overlaps") && err.contains("A") && err.contains("B"),
+            "{err}"
+        );
+        for bad in ["at 8: -1", "at -1: 1", "at 2147483647: 10"] {
+            assert!(compile_source(&format!("memory 1; layout {{ BAD {bad}; }}"), mode).is_err());
+        }
+    }
+}

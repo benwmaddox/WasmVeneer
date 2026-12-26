@@ -123,6 +123,30 @@ fn check_layout(m: &Module, kept: &[(String, Ty, i128)]) -> Result<(), String> {
             Some((n.as_str(), *start, end))
         })
         .collect();
+    // Each layout block has its own placement cursor. Validate all
+    // occupied ranges together, even when they came from separate files.
+    let mut occupied = Vec::new();
+    for &(name, start, end) in &regions {
+        let size = value(&format!("{name}.size")).unwrap();
+        if start < 0 || size < 0 || start + size != end {
+            return Err(format!(
+                "layout: {name} has a negative or overflowing address or size"
+            ));
+        }
+        if size > 0 {
+            occupied.push((start, end, name));
+        }
+    }
+    occupied.sort_unstable();
+    for pair in occupied.windows(2) {
+        let (_, end, earlier) = pair[0];
+        let (start, _, later) = pair[1];
+        if start < end {
+            return Err(format!(
+                "layout: {later} at {start} overlaps {earlier}, which ends at {end}"
+            ));
+        }
+    }
     if regions.is_empty() {
         return Ok(());
     }

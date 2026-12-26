@@ -111,6 +111,7 @@ struct Lower {
     /// the value of each plain const set to a whole number (`const int NONE = 7;`), so ranges can use it
     values: HashMap<String, i128>,
     globals: HashMap<String, Ty>,
+    record_refs: HashMap<String, String>,
     /// consts made for literals used as a type, to place before the item that uses them
     made: Vec<Item>,
     count: usize,
@@ -130,6 +131,7 @@ impl Lower {
             consts: HashMap::new(),
             values: HashMap::new(),
             globals: HashMap::new(),
+            record_refs: HashMap::new(),
             made: vec![],
             count: 0,
             func: String::new(),
@@ -1187,6 +1189,18 @@ impl Lower {
             text_byte(e, proved);
             return Ok(Vt::Plain);
         }
+        if let Some(record) = name.strip_prefix("address:") {
+            let mut address = args.pop().unwrap();
+            // Keep raw offsets for existing low-level kernels. A typed
+            // address, though, must name exactly the requested record.
+            if let Vt::User(t) = self.expr(&mut address, env, None)?
+                && self.record_refs.get(t).map(String::as_str) != Some(record)
+            {
+                return self.err(format!("cannot address record {record} with {t}"));
+            }
+            *e = address;
+            return Ok(Vt::Plain);
+        }
         // the parser's marks on record fields of a type: a read gives one, a store must be given one
         if let Some(t) = name.strip_prefix("claim:") {
             let t: &'static str = self.types.get_key_value(t).map(|k| *k.0).unwrap();
@@ -1858,6 +1872,9 @@ pub(crate) fn lower_module(m: &mut Module, reporting: bool) -> R<(HashSet<String
             continue;
         };
         let name: &'static str = Box::leak(t.name.clone().into_boxed_str());
+        if let Some(record) = t.record {
+            l.record_refs.insert(t.name.clone(), record);
+        }
         let mut info = Info {
             stored: t.stored,
             has_check: false,

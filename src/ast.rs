@@ -365,6 +365,8 @@ pub struct Const {
 /// are inlined where they are used (operators and methods). See usertypes.rs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UserType {
+    /// Nominal target of a typed memory32 record address.
+    pub record: Option<String>,
     pub name: String,
     pub stored: Ty,
     pub members: Vec<Member>,
