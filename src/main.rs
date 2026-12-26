@@ -17,6 +17,8 @@ const USAGE: &str = "usage:
                                              region REGION
   wasmveneer wat <file.vn|file.wasm> [--exact] [--goal balanced|speed|size] [--offsets]
                                              compile (or read) and print wat text
+  wasmveneer inspect <file.vn>
+  wasmveneer codec <file.vn> <Record>
   wasmveneer report <file.vn|file.wasm> [--goal balanced|speed|size] [--against earlier.vn|earlier.wasm]
                     [--verbose] [--proofs] [--json]
                     [--wasm-opt] [--counts counts.txt] [--compare-goals] [--trial-out experiment.wasm]
@@ -172,6 +174,15 @@ fn run(args: &[String]) -> Result<(), String> {
         );
     }
     match cmd.as_str() {
+        "inspect" | "codec" => {
+            let project = wasmveneer::Project::load(file)?;
+            let result = match (cmd.as_str(), rest) {
+                ("inspect", [_]) => wasmveneer::inspect::report(project.source()),
+                ("codec", [_, name]) => wasmveneer::inspect::codec(project.source(), name),
+                _ => return Err(USAGE.into()),
+            };
+            print!("{}", result.map_err(|e| project.diagnostic(&e))?);
+        }
         "build" => {
             let mut wasm = if rest.iter().any(|a| a == "--count") {
                 if mode == wasmveneer::Mode::Exact {

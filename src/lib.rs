@@ -10,6 +10,7 @@ pub mod decompile;
 pub mod glue;
 pub mod instr;
 mod layout_trials;
+pub mod inspect;
 pub mod lexer;
 pub mod loops;
 pub mod op_table;

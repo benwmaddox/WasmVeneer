@@ -5,7 +5,7 @@ use crate::lexer::{Tok, Token, lex};
 use std::collections::{HashMap, HashSet};
 
 pub fn parse(src: &str) -> Result<Module, String> {
-    let (mut m, tests) = parse_with_tests(src)?;
+    let (mut m, tests, _) = parse_all(src, false)?;
     // a build leaves the tests out
     if !tests.is_empty() {
         m.items
@@ -29,21 +29,26 @@ pub struct TestInfo {
 
 /// Like `parse`, keeping the tests: each a function (see `TestInfo`), not exported.
 pub fn parse_with_tests(src: &str) -> Result<(Module, Vec<TestInfo>), String> {
-    parse_all(src).map(|(m, tests, _)| (m, tests))
+    parse_all(src, true).map(|(m, tests, _)| (m, tests))
 }
 
 /// A `record`'s fields, for the report: each one's name, bytes, and the type defined in source it holds, if any.
 pub struct RecordInfo {
+    /// Parallel to fields: true only for a plain, full-width signed int.
+    pub plain_int: Vec<bool>,
     pub name: String,
     pub fields: Vec<(String, u32, Option<&'static str>)>,
 }
 
 /// The records `src` declares (they make no item of their own), in the order written.
 pub fn records(src: &str) -> Result<Vec<RecordInfo>, String> {
-    parse_all(src).map(|r| r.2)
+    parse_all(src, false).map(|r| r.2)
 }
 
-fn parse_all(src: &str) -> Result<(Module, Vec<TestInfo>, Vec<RecordInfo>), String> {
+fn parse_all(
+    src: &str,
+    keep_tests: bool,
+) -> Result<(Module, Vec<TestInfo>, Vec<RecordInfo>), String> {
     let toks = lex(src)?;
     let mut p = Parser {
         toks,
@@ -52,7 +57,11 @@ fn parse_all(src: &str) -> Result<(Module, Vec<TestInfo>, Vec<RecordInfo>), Stri
         datas: 0,
         elems: 0,
         records: HashMap::new(),
-        has_record_refs: false,
+        record_refs: HashMap::new(),
+        ref_bindings: vec![],
+        arrays: HashSet::new(),
+        checked_accessors: HashSet::new(),
+        keep_tests,
         regions: HashSet::new(),
         user_types: HashMap::new(),
         templates: HashMap::new(),
@@ -64,6 +73,14 @@ fn parse_all(src: &str) -> Result<(Module, Vec<TestInfo>, Vec<RecordInfo>), Stri
         asserts: None,
     };
     let mut m = p.module()?;
+    // Keep capacity checks for all views. Only a requested checked operation
+    // introduces an accessor, even in exact mode and with test-only usage.
+    if !p.arrays.is_empty() {
+        m.items.retain(|item| {
+            !matches!(item, Item::Func(f)
+            if f.name.starts_with("array:") && !p.checked_accessors.contains(&f.name))
+        });
+    }
     // Only index source identifiers if a local actually needs a new name.
     let reserved = std::cell::LazyCell::new(|| {
         p.toks
@@ -97,6 +114,10 @@ fn parse_all(src: &str) -> Result<(Module, Vec<TestInfo>, Vec<RecordInfo>), Stri
         .records
         .into_iter()
         .map(|(name, fields)| RecordInfo {
+            plain_int: fields
+                .iter()
+                .map(|f| f.ty == Ty::Int && f.size == 4 && f.user.is_none())
+                .collect(),
             name,
             fields: fields
                 .into_iter()
@@ -217,7 +238,12 @@ struct Parser {
     regions: HashSet<String>,
     /// The `record`s declared so far, by name: their fields in order.
     records: HashMap<String, Vec<RecordField>>,
-    has_record_refs: bool,
+    record_refs: HashMap<String, String>,
+    /// Explicitly typed parameters, locals and globals currently in scope, with their target records.
+    ref_bindings: Vec<(String, String)>,
+    arrays: HashSet<String>,
+    checked_accessors: HashSet<String>,
+    keep_tests: bool,
     /// The types defined in source so far (`type Lane { ... }`), by name: the name as `Ty::User` holds it, and
     /// the word for its stored type (`uint8`, say), which a record field of the type is stored as.
     user_types: HashMap<String, (&'static str, String)>,
@@ -688,6 +714,13 @@ impl Parser {
                 self.record(&items)?;
                 continue;
             }
+            if self.is_kw("array")
+                && matches!(self.peek_at(1), Tok::Ident(_))
+                && matches!(self.peek_at(2), Tok::Punct(":"))
+            {
+                items.extend(self.record_array()?);
+                continue;
+            }
             if self.is_kw("layout") && matches!(self.peek_at(1), Tok::Punct("{")) {
                 items.extend(self.layout()?);
                 continue;
@@ -734,7 +767,7 @@ impl Parser {
                     ));
                 }
                 self.expect_punct(";")?;
-                self.has_record_refs = true;
+                self.record_refs.insert(name.clone(), target.clone());
                 let ty: &'static str = Box::leak(name.clone().into_boxed_str());
                 self.user_types.insert(name.clone(), (ty, "int".into()));
                 items.push(Item::UserType(UserType {
@@ -1344,7 +1377,24 @@ impl Parser {
     fn func_rest(&mut self, name: String) -> R<Func> {
         let params = self.params()?;
         let results = self.results()?;
+        let (locals, body) = self.function_body(&params)?;
+        Ok(Func {
+            export: None,
+            name,
+            ty: None,
+            params,
+            results,
+            locals,
+            body,
+        })
+    }
+
+    fn function_body(&mut self, params: &[Param]) -> R<(Vec<Local>, Block)> {
         self.expect_punct("{")?;
+        let scope = self.ref_bindings.len();
+        for p in params {
+            self.bind_ref(&p.name, p.ty);
+        }
         let mut locals = Vec::new();
         while self.peek_ty().is_some() {
             let ty = self.ty()?;
@@ -1355,6 +1405,7 @@ impl Parser {
                 None
             };
             self.expect_punct(";")?;
+            self.bind_ref(&lname, ty);
             locals.push(Local {
                 ty,
                 name: lname,
@@ -1363,15 +1414,8 @@ impl Parser {
         }
         let body = self.block_rest()?;
         self.text_params.clear();
-        Ok(Func {
-            export: None,
-            name,
-            ty: None,
-            params,
-            results,
-            locals,
-            body,
-        })
+        self.ref_bindings.truncate(scope);
+        Ok((locals, body))
     }
 
     /// `layout { MONTHS: 128; INPUT at 1024: 65536; VECTORS align 16: 64; }`: regions of memory, each a const
@@ -1451,8 +1495,171 @@ impl Parser {
         Ok(items)
     }
 
+    /// A typed view of a named layout region. Keep the bounds check in a
+    /// helper so that even a side-effecting index is evaluated exactly once.
+    fn record_array(&mut self) -> R<[Item; 2]> {
+        self.next();
+        let name = self.ident()?;
+        if !self.arrays.insert(name.clone()) || self.records.contains_key(&name) {
+            return self.err(format!("array {name} is declared twice"));
+        }
+        self.expect_punct(":")?;
+        let ty = self.ident()?;
+        let Some(target) = self.record_refs.get(&ty) else {
+            return self.err(format!(
+                "array {name} needs a reference to a record, got {ty}"
+            ));
+        };
+        let stride: u32 = self.records[target].iter().map(|f| f.size).sum();
+        self.expect_punct("[")?;
+        let count = self.expr()?;
+        self.expect_punct("]")?;
+        if !self.eat_kw("at") {
+            return self.err("a record array needs 'at' and a layout region");
+        }
+        let region = self.ident()?;
+        if !self.regions.contains(&region) {
+            return self.err(format!(
+                "array {name} needs a previously declared layout region, got {region}"
+            ));
+        }
+        self.expect_punct(";")?;
+        let lit = |n: u32| Expr::Lit(LitVal::Int(n.into()), None);
+        let bin = |op, a: Expr, b: Expr| Expr::Binary(op, Box::new(a), Box::new(b));
+        let count_name = format!("{name}.count");
+        let len = || Expr::Var(count_name.clone());
+        let capacity = bin(BinOp::Div, Expr::Var(format!("{region}.size")), lit(stride));
+        let valid = bin(
+            BinOp::AndAlso,
+            bin(BinOp::Ge, len(), lit(0)),
+            bin(BinOp::Le, len(), capacity),
+        );
+        let size = Item::Const(Const {
+            name: count_name.clone(),
+            ty: Ty::Int,
+            value: count,
+            check: Some((
+                valid,
+                format!("array {name} count must be nonnegative and fit in {region}"),
+            )),
+        });
+        // A source-inaccessible name cannot collide with a user const named index.
+        let slot = "array:index";
+        let i = || Expr::Var(slot.into());
+        let invalid = bin(
+            BinOp::OrElse,
+            bin(BinOp::Lt, i(), lit(0)),
+            bin(BinOp::Ge, i(), len()),
+        );
+        let guard = Stmt::Expr(Expr::If {
+            label: None,
+            params: vec![],
+            cond: Box::new(invalid),
+            results: None,
+            ty: None,
+            then: Block {
+                stmts: vec![Stmt::Unreachable],
+                tail: None,
+            },
+            els: None,
+        });
+        let address = bin(
+            BinOp::Add,
+            Expr::Var(region),
+            bin(BinOp::Mul, i(), lit(stride)),
+        );
+        let ptr = Expr::Call(format!("{ty}.unchecked"), vec![address]);
+        let accessor = Item::Func(Func {
+            export: None,
+            name: format!("array:{name}:checked"),
+            ty: None,
+            params: vec![Param {
+                ty: Ty::Int,
+                name: slot.into(),
+            }],
+            results: vec![Ty::User(self.user_types[&ty].0)],
+            locals: vec![],
+            body: Block {
+                stmts: vec![guard],
+                tail: Some(Box::new(ptr)),
+            },
+        });
+        Ok([size, accessor])
+    }
+
+    fn bind_ref(&mut self, name: &str, ty: Ty) {
+        if let Ty::User(t) = ty
+            && let Some(record) = self.record_refs.get(t)
+        {
+            self.ref_bindings.push((name.into(), record.clone()));
+        }
+    }
+
+    fn direct_field(&self) -> Option<(&str, &str, &str)> {
+        let Tok::Ident(n) = self.peek() else {
+            return None;
+        };
+        let (base, field) = n.split_once('.')?;
+        let (_, record) = self.ref_bindings.iter().rev().find(|(n, _)| n == base)?;
+        Some((base, record, field))
+    }
+
+    fn store_field(field: &RecordField, at: Expr, mut value: Expr) -> Stmt {
+        if let Some(u) = field.user {
+            value = Expr::Call(format!("expect:{u}"), vec![value]);
+        }
+        if field.stored != field.ty {
+            value = Expr::Cast(Box::new(value), field.stored);
+        }
+        Stmt::Expr(Self::field_op(field.store, field, vec![at, value]))
+    }
+
+    fn init_record(&mut self, base: String, record: String, stmts: &mut Vec<Stmt>) -> R<()> {
+        self.next();
+        self.expect_punct("(")?;
+        let mut fields = self.records[&record].clone();
+        if !self.eat_punct(")") {
+            loop {
+                let name = self.ident()?;
+                let Some(i) = fields.iter().position(|f| f.name == name) else {
+                    return self.err(format!(
+                        "{record} initializer has unknown or repeated field {name}"
+                    ));
+                };
+                let field = fields.remove(i);
+                self.expect_punct("=")?;
+                let value = self.expr()?;
+                let at = Expr::Call(format!("address:{record}"), vec![Expr::Var(base.clone())]);
+                stmts.push(Self::store_field(&field, at, value));
+                if self.eat_punct(")") {
+                    break;
+                }
+                self.expect_punct(",")?;
+            }
+        }
+        if let Some(missing) = fields.first() {
+            return self.err(format!(
+                "{record} initializer is missing field {}",
+                missing.name
+            ));
+        }
+        self.expect_punct(";")
+    }
+
     /// `Weekday[p].rest` after the record's name: the field, and the address expression.
     fn record_place(&mut self) -> R<(RecordField, Expr)> {
+        if let Some((base, record, field)) = self.direct_field() {
+            let Some(f) = self.records[record]
+                .iter()
+                .find(|f| f.name == field)
+                .cloned()
+            else {
+                return self.err(format!("record {record} has no field {field}"));
+            };
+            let at = Expr::Call(format!("address:{record}"), vec![Expr::Var(base.into())]);
+            self.next();
+            return Ok((f, at));
+        }
         let Tok::Ident(record) = self.peek().clone() else {
             return self.err("expected a record");
         };
@@ -1460,7 +1667,7 @@ impl Parser {
         self.next();
         self.expect_punct("[")?;
         let mut at = self.expr()?;
-        if self.has_record_refs {
+        if !self.record_refs.is_empty() {
             at = Expr::Call(format!("address:{record}"), vec![at]);
         }
         self.expect_punct("]")?;
@@ -1682,6 +1889,7 @@ impl Parser {
             };
             self.expect_punct(";")?;
             let export = named(export, &name);
+            self.bind_ref(&name, ty);
             return Ok(Item::Global(Global {
                 export,
                 import,
@@ -1725,21 +1933,7 @@ impl Parser {
                     results,
                 }));
             }
-            self.expect_punct("{")?;
-            let mut locals = Vec::new();
-            while self.peek_ty().is_some() {
-                let ty = self.ty()?;
-                let name = self.ident()?;
-                let init = if self.eat_punct("=") {
-                    Some(self.expr()?)
-                } else {
-                    None
-                };
-                self.expect_punct(";")?;
-                locals.push(Local { ty, name, init });
-            }
-            let body = self.block_rest()?;
-            self.text_params.clear();
+            let (locals, body) = self.function_body(&params)?;
             let export = named(export, &name);
             return Ok(Item::Func(Func {
                 export,
@@ -2114,6 +2308,13 @@ impl Parser {
     }
 
     fn block_rest(&mut self) -> R<Block> {
+        let scope = self.ref_bindings.len();
+        let result = self.statements();
+        self.ref_bindings.truncate(scope);
+        result
+    }
+
+    fn statements(&mut self) -> R<Block> {
         let mut stmts = Vec::new();
         loop {
             if self.eat_punct("}") {
@@ -2159,6 +2360,7 @@ impl Parser {
                     None
                 };
                 self.expect_punct(";")?;
+                self.bind_ref(&name, ty);
                 stmts.push(Stmt::Local(Local { ty, name, init }));
                 continue;
             }
@@ -2179,21 +2381,22 @@ impl Parser {
                 stmts.push(self.keyword_stmt()?);
                 continue;
             }
-            // `Weekday[p].rest = r;`: a store into a record field
-            if self.at_record_place() {
+            if let Some((base, record, "init")) = self.direct_field()
+                && matches!(self.peek_at(1), Tok::Punct("("))
+            {
+                self.init_record(base.into(), record.into(), &mut stmts)?;
+                continue;
+            }
+            // Store either through a typed reference or an explicit record address.
+            if self.at_record_place()
+                || (self.direct_field().is_some() && matches!(self.peek_at(1), Tok::Punct("=")))
+            {
                 let save = self.pos;
                 let (field, at) = self.record_place()?;
                 if self.eat_punct("=") {
-                    let mut v = self.expr()?;
+                    let value = self.expr()?;
                     self.expect_punct(";")?;
-                    if let Some(u) = field.user {
-                        // (usertypes::lower checks the value is one)
-                        v = Expr::Call(format!("expect:{u}"), vec![v]);
-                    }
-                    if field.stored != field.ty {
-                        v = Expr::Cast(Box::new(v), field.stored);
-                    }
-                    stmts.push(Stmt::Expr(Self::field_op(field.store, &field, vec![at, v])));
+                    stmts.push(Self::store_field(&field, at, value));
                     continue;
                 }
                 self.pos = save;
@@ -2622,8 +2825,41 @@ impl Parser {
                 }
             });
         }
-        // `Weekday[p].rest`: a field read
-        if self.at_record_place() {
+        if let Tok::Ident(name) = self.peek().clone() {
+            if self.arrays.contains(&name) && matches!(self.peek_at(1), Tok::Punct("[" | "(")) {
+                return self.err(format!("array {name} requires explicit {name}.checked(index), which traps on an out-of-range index"));
+            }
+            if let Some((base, member)) = name.split_once('.')
+                && self.arrays.contains(base)
+            {
+                self.next();
+                match member {
+                    "count" => return Ok(Expr::Var(name)),
+                    "checked" => {
+                        let args = self.args()?;
+                        if args.len() != 1 {
+                            return self.err(format!("{base}.checked takes exactly one index"));
+                        }
+                        let accessor = format!("array:{base}:checked");
+                        if self.keep_tests || self.asserts.is_none() {
+                            self.checked_accessors.insert(accessor.clone());
+                        }
+                        return Ok(Expr::Call(accessor, args));
+                    }
+                    _ => {
+                        return self.err(format!(
+                            "array {base} has {base}.count and {base}.checked(index)"
+                        ));
+                    }
+                }
+            }
+        }
+        // Leave chains such as p.flags.lane() to the existing member splitter below.
+        if self.at_record_place()
+            || self
+                .direct_field()
+                .is_some_and(|(_, _, field)| !field.contains('.'))
+        {
             let (field, at) = self.record_place()?;
             let load = Self::field_op(field.load, &field, vec![at]);
             let read = if field.stored != field.ty {

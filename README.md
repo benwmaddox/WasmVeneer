@@ -1053,3 +1053,11 @@ these shapes, so it mostly comes back plain.
 ## License
 
 Copyright 2026 Maddox Labs LLC. Licensed under the [Apache License, Version 2.0](LICENSE).
+
+## Record views and source inspection
+
+[Record arrays and initialization](docs/record-arrays.md) describe the checked operation, its cost and store order. Ordinary references keep their existing raw-address representation.
+
+Run `wasmveneer inspect game.vn` for an address-sorted list of declared regions, gaps, record offsets and possible unused symbols. The analysis runs ordinary compile-time blocks in the compiler interpreter. Gaps may hold data addressed by hand. The unused hints count source mentions, including tests, and treat equal field names conservatively. They can miss dead code or flag fields accessed through raw offsets. They never change the build.
+
+Run `wasmveneer codec schema.vn Loadout` to print VN column accessors for a record of plain signed int fields. Declare `type LoadoutRef = &Loadout;` and import the schema before the emitted source. The functions read or write one zero-based column in declaration order. An invalid column traps. Validate incoming values and column numbers before calling them. Reordering fields changes the format. The tool emits source only when requested and never edits a file. Review and version the output with its schema.
