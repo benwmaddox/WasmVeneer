@@ -2033,6 +2033,13 @@ pub(crate) fn lower_module(m: &mut Module, reporting: bool) -> R<(HashSet<String
         }
     }
     // Signatures and the types of consts and globals, as written.
+    let global_exports: HashSet<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Export(x) if x.kind == ExportKind::Global => Some(x.target.as_str()),
+            _ => None,
+        })
+        .collect();
     let mut bool_imports = HashSet::new();
     for item in &items {
         match item {
@@ -2084,9 +2091,15 @@ pub(crate) fn lower_module(m: &mut Module, reporting: bool) -> R<(HashSet<String
                 }
             }
             Item::Global(g) => {
-                if user(g.ty).is_some() {
+                // A host can supply an arbitrary import or overwrite a mutable
+                // export without running the type's check.
+                if user(g.ty).is_some()
+                    && (g.import.is_some()
+                        || (g.mutable
+                            && (g.export.is_some() || global_exports.contains(g.name.as_str()))))
+                {
                     return Err(format!(
-                        "global {}: a global of a type defined here is not supported yet",
+                        "global {}: imported globals and mutable exports require a plain wasm type",
                         g.name
                     ));
                 }
@@ -2220,7 +2233,13 @@ pub(crate) fn lower_module(m: &mut Module, reporting: bool) -> R<(HashSet<String
             Item::Global(g) => {
                 if let Some(e) = &mut g.init {
                     let mut env = HashMap::new();
-                    l.plain(e, &mut env)?;
+                    l.func.clear();
+                    if user(g.ty).is_some() {
+                        l.expr(e, &mut env, Some(g.ty))
+                            .map_err(|err| format!("global {}: {err}", g.name))?;
+                    } else {
+                        l.plain(e, &mut env)?;
+                    }
                 }
             }
             Item::Const(c) => {
@@ -2284,6 +2303,12 @@ pub(crate) fn lower_module(m: &mut Module, reporting: bool) -> R<(HashSet<String
                 .params
                 .iter_mut()
                 .for_each(|p| erase_ty(&mut p.ty, &l.types)),
+            Item::Global(g) => {
+                erase_ty(&mut g.ty, &l.types);
+                if let Some(e) = &mut g.init {
+                    erase_expr(e, &l.types);
+                }
+            }
             Item::Build(b) => erase_block(b, &l.types),
             _ => {}
         }

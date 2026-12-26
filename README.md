@@ -363,10 +363,24 @@ int n = (a + b) as int;      // back to a plain number, always with `as`
 - Operators and methods are always inlined, in every mode, and `check` and `from` run only while
   compiling (or inside `T.check`), so no member is left as a function.
 - Inside its members a type is its stored value: they are how it is made.
-- Params, results, locals, consts and record fields can be of a type (a field is stored as the
-  type's stored word); globals and imports cannot yet. Build blocks follow the same rules. An
+- Params, results, locals, consts, module-defined globals and record fields can use a user type.
+  Globals use the type's stored word. Initializers and assignments follow the same type checks as locals.
+  You can export immutable typed globals. Imported globals and mutable global exports need plain Wasm
+  types because the host can supply unchecked values. For writable state, expose a checked setter.
+  Build blocks follow the same rules. An
   exported function tests its typed params when it starts (see Ranges in signatures, below).
 - `x.method()` works on any expression of a type: `(q * r).floor()`.
+
+For example, this module keeps the phase private. Calling `set_phase` from the host checks the
+argument before storing it. Inside the module a different enum cannot be assigned to `phase`.
+
+```vn
+use "std/types";
+type Phase = Enum(int, "Ready Running Finished");
+global mut Phase phase = Phase.Ready;
+export fn set_phase(Phase next) { phase = next; }
+export fn is_running() : bool { phase == Phase.Running }
+```
 
 A plain number is taken as a value of a type, with no test when it runs, when every value it can
 have passes the type's check. The compiler works out a range for each number, from literals,

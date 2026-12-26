@@ -1041,3 +1041,64 @@ export fn f(int(0 to 6) d, int x) : int {
     assert!(!report.contains("`while j < 5`"), "{report}");
     assert!(!report.contains("`while k < 5`"), "{report}");
 }
+
+#[test]
+fn module_globals_keep_their_type_and_lower_to_wasm_storage() {
+    let src = format!(
+        "{TYPES}
+global mut Lane lane = Lane.MAX;
+global Fixed16 half = 0.5;
+export global Lane limit = 64;
+export fn f(int raw):int {{
+    Lane old = lane;
+    lane = Lane.check(raw);
+    (old as int) + (lane as int) + (half as int)
+}}"
+    );
+    for mode in [Mode::Exact, Mode::Optimize] {
+        let wasm = compile_source(&src, mode).unwrap();
+        assert_eq!(run_i32(&wasm, "f", 2), Ok(64 + 2 + 32768));
+        assert!(run_i32(&wasm, "f", 65).is_err());
+    }
+}
+
+#[test]
+fn globals_reject_invalid_initializers_writes_and_host_mutation() {
+    fails("global mut Lane bad = 65;", "Lane");
+    fails("global mut Lane n = 0; fn bad() { n = 90; }", "Lane");
+    fails(
+        "global mut Lane n = 0; fn bad(Fixed16 x) { n = x; }",
+        "Lane",
+    );
+    fails("global Lane n = 0; fn bad():Fixed16 { n }", "Fixed16");
+    fails("export global mut Lane n = 0;", "plain wasm type");
+    fails(
+        r#"global mut Lane n = 0; export "alias" global n;"#,
+        "plain wasm type",
+    );
+    fails(
+        r#"export "alias" global n; global mut Lane n = 0;"#,
+        "plain wasm type",
+    );
+    fails(r#"import "env" "n" global Lane n;"#, "plain wasm type");
+}
+
+#[test]
+fn enum_globals_survive_calls_and_keep_nominal_identity() {
+    let wasm = std_build(
+        "global mut Month current = Month.Jan;
+         fn advance() { current = Month.Mar; }
+         export fn f(int ignored):int {
+             Month before = current;
+             advance();
+             (before as int) * 100 + (current as int)
+         }",
+    )
+    .unwrap();
+    assert_eq!(run_i32(&wasm, "f", 0), Ok(103));
+    std_fails(
+        "global mut Month current = Month.Jan; fn bad(Lane n) { current = n; }",
+        "Month",
+    );
+    std_fails("global Month current = Flags.NONE;", "Month");
+}
